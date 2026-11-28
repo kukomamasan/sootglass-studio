@@ -1,4 +1,4 @@
-SOOTGLASS STUDIO (v0.3.45)
+SOOTGLASS STUDIO (v0.3.46)
 ===========================
 Generate images with the open MOSS-Image model on your own computer - with
 one download, one window, and zero command line.
@@ -92,8 +92,11 @@ installing an app - and as private as keeping a diary.
  * UPDATES WITHOUT FEAR
    Engine updates are backed up and rolled back automatically on failure;
    the two newest engine builds stay cached, and Repair files... restores a
-   lost engine file without downloading. App updates verify the ZIP's
-   SHA-256 digest before installing and keep your config, models and images.
+   lost engine file without downloading. The engine panel names every build
+   the same way (master-1148-58d1126), shows what actually changed in a
+   release, and lets you go back to a build you already have without
+   downloading anything. App updates verify the ZIP's SHA-256 digest
+   before installing and keep your config, models and images.
 
 ____________________________________________________________________________
 
