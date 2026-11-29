@@ -1,15 +1,35 @@
-# Sootglass Studio - portable hardware setup foundation
+﻿# Sootglass Studio - portable hardware setup foundation
 # Windows PowerShell 5.1 | All paths are resolved relative to this script.
 [CmdletBinding()]
 param([switch]$SetupOnly,[switch]$ReturnToGenerator)
 
 $ErrorActionPreference = 'Stop'
 $script:AppRoot = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+# v0.3.49 (audit): Add-Type compiles C# and the compiler drops a randomly
+# named, UNSIGNED dll into %TEMP% while it works. An AV that scans that
+# folder (Avast) flags the fresh dll as a trojan and either deletes it or
+# BLOCKS the whole compile. The Layout editor (paint tools), the cut/blend
+# helpers and the native window helper are compiled at RUNTIME, so a blocked
+# compile took the editor - and its resize handles - down with it. The
+# compiler's temp folder is redirected to a folder next to the app, so the
+# scratch dll never lands in %TEMP% where the scanners watch first. This is
+# only a safety net now: nothing is compiled at startup any more.
+$script:SgCompileTemp = $null
+try {
+    $sgTempCandidates = @()
+    if(Test-Path -LiteralPath 'X:\'){ $sgTempCandidates += 'X:\deepai-tmp\temp' }
+    $sgTempCandidates += (Join-Path $script:AppRoot 'tmp')
+    foreach($sgCand in $sgTempCandidates){
+        try { if(-not (Test-Path -LiteralPath $sgCand)){ New-Item -ItemType Directory -Path $sgCand -Force | Out-Null } } catch { continue }
+        if(Test-Path -LiteralPath $sgCand){ $script:SgCompileTemp = $sgCand; break }
+    }
+    if($script:SgCompileTemp){ $env:TEMP = $script:SgCompileTemp; $env:TMP = $script:SgCompileTemp }
+} catch {}
 # The launcher console is hidden at the end of the definitions (just before
 # any UI appears), so the password prompt and every window run without a
 # visible console. Startup problems still surface: a top-level try/catch
 # shows a message box and writes a log file.
-$script:AppVersion = '0.3.48'
+$script:AppVersion = '0.3.49'
 $script:ConfigDir = Join-Path $script:AppRoot 'config'
 $script:ConfigFile = Join-Path $script:ConfigDir 'settings.json'
 $script:Settings = [ordered]@{ Backend = 'Auto'; BackendSelectionSaved = $false; EnginePath = (Join-Path $script:AppRoot 'bin\sd-cli.exe'); HardwareSetupComplete = $false; ImageStyle = 'Photorealistic'; PreferredGpuIndex = -1; PreferredGpuName = ''; ShowEngineCommandLine = '1'; SafeMode = $false; PowerSaver = 'Off'; KeepRestore = 'Full' }
@@ -167,20 +187,29 @@ if (-not $instanceAcquired) {
 }
 
 function Hide-SgConsoleWindow {
-    if(-not ('Sg.SgNativeWindow' -as [type])) {
-        # v0.2.3: -MemberDefinition instead of -TypeDefinition. -TypeDefinition
-        # launches the C# compiler as a separate process: ~310 ms on EVERY
-        # Sootglass start. -MemberDefinition compiles the same three P/Invoke
-        # signatures in ~60 ms.
-        Add-Type -Namespace Sg -Name SgNativeWindow -MemberDefinition @'
-    [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
-    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    # v0.3.49 (audit): NO C# helper here any more. The P/Invoke version
+    # compiled a small dll on EVERY start, and AV software flags a freshly
+    # compiled unsigned dll as a trojan (Avast even blocked the compile,
+    # which killed the Layout editor's resize handles). The console is
+    # shrunk to nothing with the built-in RawUI instead - no compiler, no
+    # dll, nothing for the scanner to find. The .bat and .vbs launchers
+    # start Sootglass without a console window anyway.
+    try {
+        $raw=$Host.UI.RawUI
+        $raw.WindowTitle=''
+        $raw.BufferSize=New-Object System.Management.Automation.Host.Size(1,1)
+        $raw.WindowSize=New-Object System.Management.Automation.Host.Size(1,1)
+    } catch {}
+}
 
-'@ | Out-Null
-    }
-    $consoleHandle=[Sg.SgNativeWindow]::GetConsoleWindow()
-    if($consoleHandle -ne [IntPtr]::Zero){[void][Sg.SgNativeWindow]::ShowWindow($consoleHandle,0)}
+function Show-SgHelperBlocked([string]$Feature) {
+    # v0.3.49: the helper library is compiled ONLY when a feature needs it,
+    # so a blocked compiler costs exactly one feature - not the whole app.
+    # Say which one, instead of failing silently.
+    try {
+        [void][System.Windows.Forms.MessageBox]::Show('Sootglass could not compile its small helper library, so '+$Feature+' is unavailable. Security software most likely blocked the C# compiler.'+"`r`n`r`n"+'In Avast: Settings > Virus Protection > Exclusions > add the Sootglass folder, then try again. Everything else keeps working.','Sootglass Studio',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning)
+    } catch {}
+    try { [void](Write-SgErrorLog 'Sootglass helper compile blocked' $Feature) } catch {}
 }
 
 function Get-SgHistoryPassphrase([bool]$Create,[string]$Purpose='history',[System.Windows.Forms.Form]$Owner=$null) {
@@ -212,7 +241,7 @@ function Get-SgHistoryPassphrase([bool]$Create,[string]$Purpose='history',[Syste
         $n++
         $dialog.Tag=$n
         if($first.Focused -or $n -gt 30){ $focusTimer.Stop(); return }
-        try { [void][Sg.SgNativeWindow]::SetForegroundWindow($dialog.Handle) } catch {}
+        try { $dialog.Activate() } catch {}
         try { $dialog.Activate() } catch {}
         [void]$first.Focus(); $first.Select()
     }.GetNewClosure())
@@ -1660,7 +1689,7 @@ namespace SgBlend {
     }
 }
 '@ -ReferencedAssemblies 'System.Drawing' -PassThru
-        } catch { $script:SgBlendTools=$null }
+        } catch { $script:SgBlendTools=$null; Show-SgHelperBlocked 'blending a mask' }
     }
     return $script:SgBlendTools
 }
@@ -1846,7 +1875,7 @@ namespace SgCut {
     }
 }
 '@ -ReferencedAssemblies 'System.Drawing' -PassThru)[0]
-        } catch { $script:SgCutTools=$null }
+        } catch { $script:SgCutTools=$null; Show-SgHelperBlocked 'cutting a background' }
     }
     return $script:SgCutTools
 }
@@ -3216,7 +3245,7 @@ namespace SgPaint {
     }
 }
 '@ -ReferencedAssemblies 'System.Drawing' -PassThru
-        } catch { $script:SgPaintTools=$null }
+        } catch { $script:SgPaintTools=$null; Show-SgHelperBlocked 'the Fill tool in the Layout editor' }
     }
     function New-SgPaintBmp {
         if($L.PaintBmp){ try { $L.PaintBmp.Dispose() } catch {} }
@@ -6649,11 +6678,10 @@ function Show-GeneratorWindow {
     # directly at its saved bounds instead of visibly resizing after startup.
     # Update-SgWorkspaceLayout sizes the panels once all controls exist.
     try { Restore-SgWindowBounds $f } catch {}
-    # v0.3.45 (fix): SgScreenFit was defined but never invoked - on a 175%
-    # DPI display whose working area is smaller than the minimum window the
-    # generator could extend beyond the screen. Fit once now; the Resize
-    # handler re-runs it on every size change.
-    try { & $script:SgScreenFit } catch {}
+    # v0.3.49 (audit): SgScreenFit is defined further down in this function,
+    # so this call did NOTHING (the script block did not exist yet and the
+    # error was swallowed). The real startup call sits right after the
+    # definition; the resize handler must never call it again.
     # v0.3.46 (fix, user: 'maximise from a small window, press restore and
     # it comes back ALMOST FULL SCREEN instead of the small window'):
     # the screen-fit code ran on every Resize. A maximized window is always
@@ -6670,9 +6698,12 @@ function Show-GeneratorWindow {
     # could not be dragged. Windows restores the pre-maximize bounds on its
     # own once SgScreenFit leaves maximized windows alone, so the Resize
     # handler must never force a size.
-    $f.Add_Resize({
-        try { & $script:SgScreenFit } catch {}
-    })
+    # v0.3.49 (audit): the resize path must NOT set the window size and must
+    # NOT move it. Doing that while the user drags a border fights the mouse:
+    # the window jumps, the drag snaps back, and the restore bounds are lost
+    # (the 'restore comes back almost full screen' bug). The screen fit runs
+    # ONCE at startup (below) and the window is capped to the work area with
+    # MaximumSize, so nothing has to be clamped while the user drags.
     # v0.2.3: the window is shown EARLY (frame + header + the two card
     # panels) and the controls are added while the user already looks at it.
     # The old code built every control first and only then showed the
@@ -6700,6 +6731,17 @@ function Show-GeneratorWindow {
             $f.Location = New-Object System.Drawing.Point(($wa.Left+[int](($wa.Width - $nw) / 2)), ($wa.Top+[int](($wa.Height - $nh) / 2)))
         }
     }
+    # v0.3.49 (audit): fit the window into the work area ONCE, at startup.
+    # The resize handler never sets Size/Location again - that is what made
+    # the window jump while it was dragged and what destroyed the restore
+    # bounds after a maximize/restore.
+    try { & $script:SgScreenFit } catch {}
+    # Cap the window to the work area so it cannot be dragged bigger than the
+    # screen: then no clamping is ever needed in the middle of a drag.
+    try {
+        $wa2 = [System.Windows.Forms.Screen]::FromControl($f).WorkingArea
+        $f.MaximumSize = New-Object System.Drawing.Size($wa2.Width, $wa2.Height)
+    } catch {}
     # v0.3.13: the page background used to be a distinct darker tone
     # (18,22,31), which read as stray 'stripes' at the sides and bottom
     # wherever the card panels left a margin. The main window background is
@@ -8435,12 +8477,38 @@ $fileList.HorizontalScrollbar=$true
     # bottom. Only controls that are NOT explicitly positioned below belong
     # in the flow.
     $fixedLeftFlow=@($generate,$layoutBtn,$layoutClear,$openOut,$alphaCutBtn,$cancel,$btnPause,$btnSkip,$status,$prog)
-    $elasticLeftControls=@($left.Controls | Where-Object { $_.Top -ge 134 -and ($fixedLeftFlow -notcontains $_) } | ForEach-Object { [pscustomobject]@{Control=$_;Top=$_.Top} })
+    # v0.3.49 (audit): the elastic row baseline is remembered PER CONTROL.
+    # The old code captured the whole list once, at build time: a control
+    # created later never joined the flow, so it stayed at its old y while
+    # the rows below it moved - another source of the overlapping mess.
+    $script:SgElasticBase=@{}
+    function Get-SgElasticLeftControls {
+        $out=@()
+        foreach($ctrl in @($left.Controls)){
+            if($fixedLeftFlow -contains $ctrl){ continue }
+            if(-not $script:SgElasticBase.ContainsKey($ctrl)){
+                $b=[int]$ctrl.Top
+                if($b -lt 134){ $b=-1 }
+                $script:SgElasticBase[$ctrl]=$b
+            }
+            $base=[int]$script:SgElasticBase[$ctrl]
+            if($base -lt 0){ continue }
+            $out += [pscustomobject]@{Control=$ctrl;Top=$base}
+        }
+        return $out
+    }
     function Get-SgPromptExtra([int]$PanelHeight) {
         return [Math]::Max(-16, ($PanelHeight - 442))
     }
+    # v0.3.49 (audit): ONE layout at a time. A resize event can arrive
+    # while the layout is still running; the nested pass only fought itself
+    # and left half-moved controls behind.
+    $script:SgLayoutBusy=$false
     function Update-SgWorkspaceLayout {
         if($f.ClientSize.Width -le 0){return}
+        if($script:SgLayoutBusy){return}
+        if($f.WindowState -eq [System.Windows.Forms.FormWindowState]::Minimized){return}
+        $script:SgLayoutBusy=$true
         # v0.3.47 (user: 'when resize vertically, generate and the ones below
         # flickers a lot, layout and cut background ghosting almost at the end
         # of the window'): one buffered pass. Without SuspendLayout every moved
@@ -8459,15 +8527,36 @@ $fileList.HorizontalScrollbar=$true
             # even when the header was already in front (busy cursor during
             # maximize/restore). Only re-order when it actually is not front.
             if($f.Controls.GetChildIndex($head) -ne 0){ $head.BringToFront() }
+            # v0.3.49 (audit): the panels always start under the docked header.
+            # The old 'maximized AND taller than 1000 px' special case was a
+            # magic constant: it put the panels 8 px lower on a 4K screen and
+            # in the normal place on every other one.
             $top=$head.Bottom+10
-            if($f.WindowState -eq [System.Windows.Forms.FormWindowState]::Maximized -and $f.ClientSize.Height -gt 1000){$top=68}
-            $usableWidth=[Math]::Max(798,$f.ClientSize.Width-(2*$margin)-$gap)
-            $columnWidth=[Math]::Max(552,[Math]::Min(660,[int]($usableWidth*0.58)))
-            $columnWidth=[Math]::Min($columnWidth,$usableWidth-232)
+            $clientW=[int]$f.ClientSize.Width
+            $fullWidth=[Math]::Max(320,$clientW-(2*$margin))
+            $usableWidth=[Math]::Max(320,$fullWidth-$gap)
+            # The editor column has a HARD content minimum: prompt 360 + gap +
+            # the button stack 150 (Generate/Layout/Open/Cut). The old code
+            # could shrink it below that (the 'usableWidth-232' cap), and the
+            # stack then hung outside the panel and overlapped the rows under
+            # it - the overlapping mess.
+            $leftMin=552
+            $rightMin=220
             $panelHeight=[Math]::Max(320,$f.ClientSize.Height-$top-12)
-            $left.SetBounds($margin,$top,$columnWidth,$panelHeight)
-            $rightX=$left.Right+$gap
-            $right.SetBounds($rightX,$top,[Math]::Max(220,($f.ClientSize.Width-$rightX-$margin)),$panelHeight)
+            if($usableWidth -ge ($leftMin+$rightMin)){
+                $columnWidth=[Math]::Max($leftMin,[Math]::Min(660,[int]($usableWidth*0.58)))
+                $columnWidth=[Math]::Max($leftMin,[Math]::Min($columnWidth,$usableWidth-$rightMin))
+                $left.SetBounds($margin,$top,$columnWidth,$panelHeight)
+                $rightX=$left.Right+$gap
+                $right.SetBounds($rightX,$top,[Math]::Max($rightMin,($clientW-$rightX-$margin)),$panelHeight)
+            } else {
+                # Too narrow for two columns: the preview panel moves UNDER the
+                # editor instead of being squeezed until things overlap.
+                $leftHeight=[Math]::Max(320,[int]($panelHeight*0.62))
+                $left.SetBounds($margin,$top,$fullWidth,$leftHeight)
+                $rightTop=$left.Bottom+$gap
+                $right.SetBounds($margin,$rightTop,$fullWidth,[Math]::Max(160,$f.ClientSize.Height-$rightTop-12))
+            }
             # The main workspace is laid out explicitly below. AutoScroll on the
             # left panel created a distracting blank scrollbar at minimum size,
             # because hidden state-holder controls extend beyond the visible form.
@@ -8479,6 +8568,7 @@ $fileList.HorizontalScrollbar=$true
             # windows shrink it, taller windows grow it; Generate/Layout/Open/
             # Cut stay pinned in the stack beside it.
             $promptExtra=Get-SgPromptExtra ([int]$left.ClientSize.Height)
+            $elasticLeftControls=Get-SgElasticLeftControls
             foreach($entry in $elasticLeftControls){
                 $newTop=$entry.Top+$promptExtra
                 if($entry.Control.Top -ne $newTop){ $entry.Control.Top=$newTop }
@@ -8516,6 +8606,7 @@ $fileList.HorizontalScrollbar=$true
             Update-SgLeftActionLayout $promptExtra
             Update-SgRightLayout
         } finally {
+            $script:SgLayoutBusy=$false
             if($layoutSuspended){
                 try { $right.ResumeLayout($false) } catch {}
                 try { $left.ResumeLayout($false) } catch {}
