@@ -1,7 +1,7 @@
 ﻿# Sootglass Studio - portable hardware setup foundation
 # Windows PowerShell 5.1 | All paths are resolved relative to this script.
 [CmdletBinding()]
-param([switch]$SetupOnly,[switch]$ReturnToGenerator)
+param([switch]$SetupOnly,[switch]$ReturnToGenerator,[switch]$SgHiddenConsole)
 
 $ErrorActionPreference = 'Stop'
 $script:AppRoot = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
@@ -14,6 +14,35 @@ $script:AppRoot = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent
 # compiler's temp folder is redirected to a folder next to the app, so the
 # scratch dll never lands in %TEMP% where the scanners watch first. This is
 # only a safety net now: nothing is compiled at startup any more.
+# v0.3.49 (audit): no black console box behind the window. The P/Invoke that
+# used to hide it needs the C# compiler, and AV software blocks that compile
+# (the compiler's fresh dll in %TEMP% is flagged as a trojan). So the
+# console is hidden the way the .vbs launcher does it: relaunch ourselves
+# without a console window and let this process exit. No compiler, no dll,
+# nothing for the scanner to find.
+#   SGSG_SHOW_CONSOLE=1  keeps the console (for debugging)
+if(-not $SgHiddenConsole -and $env:SGSG_SHOW_CONSOLE -ne '1' -and $env:SGSG_HIDDEN -ne '1'){
+    try {
+        $sgSelf=[string]$PSCommandPath
+        if($sgSelf -and (Test-Path -LiteralPath $sgSelf)){
+            $sgExe=$null
+            try { $sgExe=[string][System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName } catch {}
+            if(-not $sgExe){ try { $sgExe=(Join-Path $PSHOME 'powershell.exe') } catch {} }
+            if($sgExe -and (Test-Path -LiteralPath $sgExe)){
+                $env:SGSG_HIDDEN='1'
+                # -SgHiddenConsole also goes on the command line: an argument
+                # cannot get lost like an environment variable, so the hidden
+                # copy can never relaunch itself in a loop.
+                # Minimized, NOT hidden: a console app's windows are owned by
+                # the console window, so a hidden console (SW_HIDE) makes
+                # Sootglass's own window invisible as well. A minimized console
+                # keeps the black box off the desktop and the window visible.
+                Start-Process -FilePath $sgExe -ArgumentList '-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-STA','-File',$sgSelf,'-SgHiddenConsole' -WindowStyle Minimized | Out-Null
+                exit 0
+            }
+        }
+    } catch {}
+}
 $script:SgCompileTemp = $null
 try {
     $sgTempCandidates = @()
@@ -194,6 +223,12 @@ function Hide-SgConsoleWindow {
     # shrunk to nothing with the built-in RawUI instead - no compiler, no
     # dll, nothing for the scanner to find. The .bat and .vbs launchers
     # start Sootglass without a console window anyway.
+    # v0.3.49: the console is only ever MINIMIZED, never hidden (a hidden
+    # console also hides Sootglass's own window - Windows treats a console
+    # app's windows as owned by the console window). PowerShell's own startup
+    # resize un-minimizes the console into a small visible box, so the shrink
+    # below always runs and parks the console at 1x1 - a dot in the corner,
+    # not a black box behind the app.
     try {
         $raw=$Host.UI.RawUI
         $raw.WindowTitle=''
@@ -8568,6 +8603,12 @@ $fileList.HorizontalScrollbar=$true
             # windows shrink it, taller windows grow it; Generate/Layout/Open/
             # Cut stay pinned in the stack beside it.
             $promptExtra=Get-SgPromptExtra ([int]$left.ClientSize.Height)
+            # v0.3.49 (user: 'i wanted the prompt box to only be like 3 or 4
+            # lines deep, not full screen when maximized'): the prompt keeps a
+            # normal depth in a TALL window. The extra height belongs to the
+            # preview, not to the text box - a maximized window used to push
+            # the prompt over the whole column.
+            if($promptExtra -gt 24){ $promptExtra = 24 }
             $elasticLeftControls=Get-SgElasticLeftControls
             foreach($entry in $elasticLeftControls){
                 $newTop=$entry.Top+$promptExtra
@@ -8617,7 +8658,12 @@ $fileList.HorizontalScrollbar=$true
         }
     }
     $f.Add_Resize({ Update-SgWorkspaceLayout })
-    $f.Add_Shown({ Update-SgWorkspaceLayout })
+    # v0.3.49: the launchers start the console minimized (a hidden console
+    # would hide this window as well - Windows treats a console app's windows
+    # as owned by the console window). Windows applies that start-up show
+    # state to the FIRST window the process shows, which is this one - so
+    # without this line Sootglass itself comes up minimized. Force Normal.
+    $f.Add_Shown({ try { if($f.WindowState -ne [System.Windows.Forms.FormWindowState]::Normal){ $f.WindowState=[System.Windows.Forms.FormWindowState]::Normal } } catch {}; Update-SgWorkspaceLayout })
 
     # --- Timer + Process generation worker (no BackgroundWorker) ---
     $script:GenState = @{

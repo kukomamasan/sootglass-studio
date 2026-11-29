@@ -18,10 +18,11 @@ If Not fso.FileExists(powershell) Then
     WScript.Quit 1
 End If
 
-command = Chr(34) & powershell & Chr(34) & " -NoLogo -NoProfile -ExecutionPolicy Bypass -STA -File " & Chr(34) & scriptPath & Chr(34)
-' Window style 0 = the PowerShell console is hidden from the very first
-' moment (previously style 1 showed it for a second or more until Sootglass's
-' own Hide-SgConsoleWindow ran after the GUI window appeared - users saw
-' a flashing console during the hardware scan). Sootglass never reads from or
-' writes to the console - its dialogs are WinForms - so hiding is safe.
-shell.Run command, 0, True
+command = Chr(34) & powershell & Chr(34) & " -NoLogo -NoProfile -ExecutionPolicy Bypass -STA -File " & Chr(34) & scriptPath & Chr(34) & " -SgHiddenConsole"
+' Window style 7 = show minimized without activating. Style 0 (hidden) looks
+' better, but a console app's windows are OWNED by the console window, so a
+' hidden console also hides Sootglass's own window - the app then starts
+' invisibly. Minimized keeps the black console box off the desktop while the
+' Sootglass window stays visible. Style 2 (minimized, no activation) is the
+' same idea; 7 additionally avoids stealing the foreground.
+shell.Run command, 7, True

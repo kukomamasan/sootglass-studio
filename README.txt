@@ -1,9 +1,10 @@
-SOOTGLASS STUDIO (v0.3.48)
+﻿SOOTGLASS STUDIO (v0.3.49)
 ===========================
 Generate images with the open MOSS-Image model on your own computer - with
 one download, one window, and zero command line.
 
-    unzip  ->  double-click  ->  Sootglass finds your GPU  ->  you type a prompt
+    unzip  ->  double-click Sootglass-Studio.bat  ->  Sootglass finds your GPU
+    ->  you type a prompt
 
 That is the whole setup story. Sootglass detects your graphics card, downloads
 exactly the files it needs (engine + models, with a live time estimate from
@@ -132,9 +133,21 @@ ____________________________________________________________________________
 ____________________________________________________________________________
 
  1. Unpack the ZIP into any folder (for example E:\Sootglass\).
- 2. Start Sootglass-Studio.bat (or .vbs). First-time setup detects your GPU
+ 2. Double-click Sootglass-Studio.bat. First-time setup detects your GPU
     and downloads the required files - when it finishes, Sootglass is ready.
  3. Type a prompt and press Generate.
+
+ WHICH FILE IS WHICH
+   Sootglass-Studio.bat   Start here. It hands over to the .vbs launcher,
+                          which starts Sootglass with its console tucked away.
+   Sootglass-Studio.vbs   The launcher itself - also safe to double-click.
+   Sootglass-Studio.ps1   Sootglass itself. You can start it directly, but it
+                          then runs in a normal console window.
+   A minimized PowerShell icon may sit in the taskbar while Sootglass runs;
+   that is the console, parked out of the way. It has to stay visible in that
+   sense: a *hidden* console also hides Sootglass's own window (Windows
+   treats a console app's windows as owned by its console), so Sootglass only
+   ever minimizes it.
 
 ____________________________________________________________________________
 
@@ -157,6 +170,21 @@ ____________________________________________________________________________
  - Sampler facts are verified in-house and shown on hover - including the one
    known trap: the 'ays' schedule with second-order samplers renders blank.
  - Reset all settings (Options) preserves models, outputs and history.
+ - The window resizes without fighting you: the layout never moves or resizes
+   the window itself (that is what used to fight your mouse and break the
+   restore bounds after maximize/restore), the editor column keeps the width
+   its own controls need - the Generate/Layout/Open/Cut stack can no longer
+   hang out of the panel and overlap the rows under it - and a maximized
+   window comes back to exactly the size you had.
+ - Security software: Sootglass compiles a small C# helper only when you
+   actually use the fill, cut-background or blend tools (or paint in the
+   Layout editor), never at startup - so Norton, Defender, Avast or anything
+   else can sit at its default setting and the app still starts.
+   (The C# compiler leaves a randomly named unsigned dll in the temp folder,
+   and AV software sometimes flags that as a trojan and blocks the compile -
+   which used to take the Layout editor and its resize handles with it.)
+   Sootglass keeps its compiler output out of %TEMP% and says exactly which
+   feature is unavailable if a helper is blocked.
  - If the app ever fails to start with a parse error, the script file may
    have been truncated - restore it from the ZIP; a technical report is in
    logs\.
