@@ -119,10 +119,10 @@ ____________________________________________________________________________
  HOW IT WAS MADE
 ____________________________________________________________________________
 
- Sootglass is an honest example of building with AI. About 95% of the
- script was written by DeepAI Code, the coding agent behind this app;
- GitHub Copilot was used briefly, and only until its usage limit was
- reached. The ideas, the direction, the testing against the real app and
+ Sootglass is an honest example of building with AI. The script was
+ written by DeepAI Code, the coding agent behind this app - from the
+ first line of the launcher to the reference-editing path in this
+ release. The ideas, the direction, the testing against the real app and
  every picture it renders come from a human. The result is a tool that
  does exactly what its author wanted - and nothing it did not agree to.
 
