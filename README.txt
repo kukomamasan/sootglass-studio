@@ -1,4 +1,4 @@
-SOOTGLASS STUDIO (v0.3.46)
+SOOTGLASS STUDIO (v0.3.48)
 ===========================
 Generate images with the open MOSS-Image model on your own computer - with
 one download, one window, and zero command line.
@@ -34,14 +34,17 @@ installing an app - and as private as keeping a diary.
    looks frozen while it is working.
 
  * A VRAM SAFETY NET THAT ACTS BEFORE IT HURTS
-   Before every generation, Sootglass compares the selected models against the
-   GPU memory that is actually free right now - measured from what a past
-   run of the same model pair really put into VRAM, not just file sizes.
-   If the pair cannot fit and CPU offload is off, Sootglass offers to enable it
-   and re-runs the generation immediately - the doomed run never starts.
-   If a run still hits a memory error (LoRAs are hungry), the same
-   one-click offer appears afterward, and accepting it re-runs your failed
-   batch automatically.
+   Before every generation, Sootglass compares the selected models AND LoRAs
+   against the GPU memory that is actually free right now - measured from what
+   a past run really put into VRAM, not just file sizes. A past run only counts
+   as proof when it actually loaded the same LoRAs. With CPU offload off, LoRAs
+   are applied at runtime layer by layer, so a 300 MB LoRA no longer needs the
+   old ~2 GB weight-prep copy; the estimate only charges that copy when the
+   engine is explicitly told to merge immediately. If the selection still cannot
+   fit and CPU offload is off, Sootglass offers to enable it and re-runs the
+   generation immediately - the doomed run never starts. If a run still hits a
+   memory error, the same one-click offer appears afterward, and accepting it
+   re-runs your failed batch automatically.
 
  * REAL-TIME CONTROL OF EVERY RENDER
    One engine process per image: every picture is saved to disk the moment
@@ -68,8 +71,21 @@ installing an app - and as private as keeping a diary.
    Drop .safetensors files into models\loras (or fetch the official
    MOSS-Image LoRAs with the built-in GET LoRAs... dialog), tick them, set
    a strength.
+   With CPU offload off, LoRAs are applied at runtime layer by layer - a little
+   slower, but it avoids the big weight-prep copy that used to stop a 12 GB
+   card. With CPU offload on they are applied immediately.
    Downloads run in a background with live progress and a working Cancel -
    the interface never freezes while a file arrives.
+
+ * EDIT A PICTURE, KEEP THE PERSON
+   Reference editing is a third way to work, next to typing a prompt and
+   starting from a picture ("init image"). In the Layout editor, pick a
+   picture and press 'Use as reference': the face, identity and framing
+   stay, and your prompt describes only the change - "keep her face,
+   change the jacket". No strength dial and no mask are involved. A
+   reference costs about three times a plain text render, so the '512 px
+   draft' tick renders a smaller copy first (about 1.9x faster) when speed
+   matters more than background fidelity.
 
  * PRECISIONS THAT SWITCH INSTANTLY
    Quantized (~11 GB), high-quality Q8 (~15 GB) or full 16-bit BF16
@@ -132,6 +148,11 @@ ____________________________________________________________________________
  - Speed & memory extras: SageAttention, EasyCache (1.3-1.6x faster), VAE
    tiling for renders above 3 MP, and advanced tuning (distilled guidance,
    tileable output, sampler RNG, max VRAM budget, eager load, prefetch).
+ - Reference edits ('Use as reference' in the Layout editor) give the picture
+   to the engine as a reference instead of an init image: identity and
+   framing survive, no strength or mask is used, and no vision projector is
+   needed. They cost roughly 3x a text-only render (measured), and the
+   per-image sidecar records the reference under 'ReferenceImage'.
  - Sampler facts are verified in-house and shown on hover - including the one
    known trap: the 'ays' schedule with second-order samplers renders blank.
  - Reset all settings (Options) preserves models, outputs and history.

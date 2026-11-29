@@ -9,7 +9,7 @@ $script:AppRoot = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent
 # any UI appears), so the password prompt and every window run without a
 # visible console. Startup problems still surface: a top-level try/catch
 # shows a message box and writes a log file.
-$script:AppVersion = '0.3.46'
+$script:AppVersion = '0.3.48'
 $script:ConfigDir = Join-Path $script:AppRoot 'config'
 $script:ConfigFile = Join-Path $script:ConfigDir 'settings.json'
 $script:Settings = [ordered]@{ Backend = 'Auto'; BackendSelectionSaved = $false; EnginePath = (Join-Path $script:AppRoot 'bin\sd-cli.exe'); HardwareSetupComplete = $false; ImageStyle = 'Photorealistic'; PreferredGpuIndex = -1; PreferredGpuName = ''; ShowEngineCommandLine = '1'; SafeMode = $false; PowerSaver = 'Off'; KeepRestore = 'Full' }
@@ -1166,6 +1166,10 @@ function Add-SgBenchmarkEntry {
         SpeedMode = [string]$Job.SpeedMode; Steps = [int]$Job.Steps
         Sampler = [string]$Job.SamplingMethod; Scheduler = [string]$Job.Scheduler
         Img2Img = [bool]($null -ne $Job.InitImage)
+        # v0.3.48: reference edits are a THIRD workload (about 3x text-only
+        # at a full-size reference), so they must not pollute the plain or
+        # img2img estimates. Old entries have no Reference property (false).
+        Reference = [bool]($null -ne $Job.ReferenceImage)
         SecondsPerImage = [Math]::Round([double]$SecondsPerImage, 2); Images = [int]$Images
     }
     [void]$list.Add($entry)
@@ -1175,7 +1179,7 @@ function Add-SgBenchmarkEntry {
 
 function Get-SgBenchmarkEstimate {
     # Seconds-per-image extrapolated from the benchmark store.
-    param([int]$W, [int]$H, [string]$SpeedMode, [int]$Steps, [bool]$IsImg2Img)
+    param([int]$W, [int]$H, [string]$SpeedMode, [int]$Steps, [bool]$IsImg2Img, [bool]$IsReference=$false)
     try {
         $list = Load-SgBenchmarks
         # Detail-regeneration runs are recorded with HiresScale >= 1.5: their
@@ -1192,6 +1196,11 @@ function Get-SgBenchmarkEstimate {
             $best = $null; $bestScore = [double]::MaxValue
             foreach ($e in $plain) {
                 if ([bool]$e.Img2Img -ne $isI2I) { continue }
+                # Reference edits only match reference entries: their cost
+                # includes VAE reference latents and is not comparable.
+                $eRef=$false
+                if ($e.PSObject.Properties['Reference']) { $eRef=[bool]$e.Reference }
+                if ($eRef -ne $IsReference) { continue }
                 $recMP = (([double]$e.RenderW * [double]$e.RenderH) / 1000000.0)
                 if ($recMP -le 0) { continue }
                 $recSteps = [Math]::Max(1, [int]$e.Steps)
@@ -1489,7 +1498,7 @@ function Write-SgRunLog([string]$Stdout,[string]$Stderr) {
 # finished successfully ('save result image ... (success)' + 'images
 # saved'). When found, the pre-flight skips its warning; the post-run OOM
 # detection stays as the safety net for genuinely too-big configurations.
-function Test-SgModelPairProven([string[]]$ModelLeafNames) {
+function Test-SgModelPairProven([string[]]$ModelLeafNames, [string[]]$LoraLeafNames = @()) {
     try {
         $logDir = Join-Path $script:AppRoot 'logs'
         if (-not (Test-Path -LiteralPath $logDir)) { return $false }
@@ -1504,11 +1513,64 @@ function Test-SgModelPairProven([string[]]$ModelLeafNames) {
                     if ([string]::IsNullOrWhiteSpace($leaf) -or -not $text.Contains($leaf)) { $allLoaded = $false; break }
                 }
                 if (-not $allLoaded) { continue }
+                # v0.3.47 (live 2026-11-28): a past run WITHOUT LoRAs does not
+                # prove that the same models plus a selected LoRA will fit - the
+                # LoRA's own graph buffers are extra (the user's 297 MB edit LoRA
+                # needed ~1.9 GB and killed an 8-image batch). When LoRAs are
+                # selected, only a successful run that ACTUALLY LOADED those
+                # LoRA files counts as proof.
+                $allLorasLoaded = $true
+                foreach ($loraLeaf in $LoraLeafNames) {
+                    if ([string]::IsNullOrWhiteSpace($loraLeaf)) { continue }
+                    if ($text -notmatch ('lora_file_path = [^' + [char]13 + [char]10 + ']*' + [regex]::Escape($loraLeaf))) { $allLorasLoaded = $false; break }
+                }
+                if (-not $allLorasLoaded) { continue }
                 if ($text.Contains('(success)') -and $text.Contains('images saved')) { return $true }
             } catch { continue }
         }
     } catch {}
     return $false
+}
+
+# v0.3.47: resolve exactly the LoRAs the run path will send to the engine.
+# The generation path skips unusable stems, out-of-range strengths, missing
+# files and broken safetensors files; the memory estimate must do the same or
+# it would warn about LoRAs that are not used (or miss the ones that are).
+function Get-SgActiveLoraInfo {
+    $fileList = @()
+    $bytes = [long]0
+    try {
+        $loraDir = Ensure-SgLoraDir
+        if ($loraDir) {
+            foreach ($entry in ([string]$script:Settings.LoraSelection -split '\|')) {
+                if ($entry -notmatch '^([^:]+):(.+)$') { continue }
+                $stem = $Matches[1].Trim(); $val = 0.0
+                if (-not $stem -or $stem -match '[<>\r\n]') { continue }
+                if (-not [double]::TryParse(([string]$Matches[2]).Trim(),[System.Globalization.NumberStyles]::Float,[System.Globalization.CultureInfo]::InvariantCulture,[ref]$val)) { continue }
+                if ($val -le 0 -or $val -gt 1.5) { continue }
+                $path = Join-Path $loraDir ($stem + '.safetensors')
+                if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+                try { if (-not (Test-SgLoraFileValid $path)) { continue } } catch { continue }
+                $fileList += ($stem + '.safetensors')
+                try { $bytes += [long](Get-Item -LiteralPath $path).Length } catch {}
+            }
+        }
+    } catch {}
+    return [pscustomobject]@{ Files = @($fileList); Bytes = [long]$bytes; Count = [int]$fileList.Count }
+}
+
+# v0.3.47 (live 2026-11-28): a 297 MB rank-64 edit LoRA needed ~1.9 GB of
+# weight-prep memory when the engine merged it into the weights immediately;
+# that is what killed the 12 GB batch. The same LoRA applies layer-by-layer
+# with --lora-apply-mode at_runtime and fits, at a modest speed cost. Pick the
+# mode here so the run path and the pre-flight agree. 'immediately' is the
+# fast path when CPU offload has already freed device memory; 'at_runtime' is
+# the safe path when weights stay on the GPU. An explicit setting wins.
+function Get-SgLoraApplyMode {
+    $requested = [string]$script:Settings.LoraApplyMode
+    if ($requested -eq 'immediately' -or $requested -eq 'at_runtime') { return $requested }
+    if ([string]$script:Settings.OffloadToCpu -eq '1') { return 'immediately' }
+    return 'at_runtime'
 }
 
 # v0.3.46 blend-tools: compiled C# for the keep-region restore (a pure-PS
@@ -2708,7 +2770,7 @@ A LoRA (Low-Rank Adaptation) is a SMALL add-on file that teaches the model ONE s
 
 HOW DO I USE ONE?
 
-1. Get a LoRA file (.safetensors): use 'Get LoRAs...' (official optional files for Sootglass), or copy any SDXL LoRA you downloaded elsewhere into the LoRA folder.
+1. Get a LoRA file (.safetensors): use 'Get LoRAs...' (the two official add-ons for Sootglass), or copy a MOSS-Image LoRA you downloaded elsewhere into the LoRA folder. SDXL LoRAs are not compatible with this model.
 2. Open 'Settings...' (left column) > LoRA tab.
 3. TICK the LoRA in the list - from now on it is mixed into EVERY image you render until you untick it.
 4. Select it in the list and set its Strength on the right.
@@ -2749,6 +2811,10 @@ THE FLOW
 4. SUBJECT: import a picture (a transparent PNG works best) and drag it exactly where it should stand. The X / Y / W / H boxes are that position in pixels; the mouse wheel zooms.
 5. Press 'Use as init image'. The composite is saved and becomes the engine's starting image.
 6. On the main window the button now reads 'Layout: ...' - Generate paints the finished image FROM your composition.
+
+REFERENCE EDIT - CHANGE A PICTURE, KEEP THE PERSON
+
+'Use as init image' REPAINTS your composition; 'Use as reference' keeps it as the thing being edited. Use the reference path for 'keep her face, change the jacket' or 'same character, new scene': the face, identity and framing survive, and your prompt describes only the change. No strength or mask is involved. A full-size reference keeps identity best but is slower; a 512 px copy is a faster draft (the composition may drift more).
 
 WHAT THE ENGINE DOES WITH IT (img2img)
 
@@ -3362,7 +3428,7 @@ namespace SgPaint {
     # preservation) - only the background-fill pass is forced to 1.0.
     # Qwen audit finding 6: no auto-rewrite on radio change - it destroyed
     # typed values and the restored strength on every radio toggle.
-    $useBtn=New-Object System.Windows.Forms.Button; $useBtn.Text='Use as init image'; $useBtn.Location=New-Object System.Drawing.Point(592,494); $useBtn.Size=New-Object System.Drawing.Size(180,30); $g.Controls.Add($useBtn)
+    $useBtn=New-Object System.Windows.Forms.Button; $useBtn.Text='Use as init image'; $useBtn.Location=New-Object System.Drawing.Point(592,494); $useBtn.Size=New-Object System.Drawing.Size(150,30); $g.Controls.Add($useBtn)
     $useBtn.Add_Click({
         if(-not $L.Subject -and -not $L.BgImage){ [System.Windows.Forms.MessageBox]::Show($g,'Import a background or a subject first.','Layout editor')|Out-Null; return }
         $fs=0.0
@@ -3489,6 +3555,77 @@ namespace SgPaint {
         Update-SgLayoutLabel
         $g.Close()
     })
+    # v0.3.48: optional fast draft. The CLI probe measured a 512 px
+    # reference at ~1.9x the speed of a 1024 px one, with weaker framing /
+    # background fidelity - full size stays the default for best identity.
+    $refDraftChk=New-Object System.Windows.Forms.CheckBox; $refDraftChk.Text='512 px draft (faster)'; $refDraftChk.Location=New-Object System.Drawing.Point(680,464); $refDraftChk.Size=New-Object System.Drawing.Size(200,22); $refDraftChk.ForeColor=$cText; $g.Controls.Add($refDraftChk)
+    # v0.3.48 REFERENCE EDIT: the new MOSS-Image edit path. Unlike -i
+    # (img2img, which starts from this picture and repaints it), -r passes
+    # the picture as a REFERENCE: identity, face and framing stay, and the
+    # prompt describes the change. No strength and no mask are involved.
+    # It works without --llm_vision (CLI-verified 2026-11-29); the engine
+    # prints a text-only conditioning note, which is informational.
+    $refBtn=New-Object System.Windows.Forms.Button; $refBtn.Text='Use as reference'; $refBtn.Location=New-Object System.Drawing.Point(752,494); $refBtn.Size=New-Object System.Drawing.Size(140,30); $g.Controls.Add($refBtn)
+    $refBtn.Add_Click({
+        New-Item -ItemType Directory -Path (Join-Path $script:AppRoot 'layouts') -Force | Out-Null
+        $stamp=Get-Date -Format 'yyyyMMdd_HHmmssfff'
+        # Keep the .ref.png suffix inside the layout-* family so the normal
+        # 20-file pruner owns this file too (no orphaned reference copies).
+        $useDraft=[bool]$refDraftChk.Checked
+        $outPath=Join-Path $script:AppRoot ('layouts\layout-'+$stamp+$(if($useDraft){'.ref512.png'}else{'.ref.png'}))
+        $bmp=$null
+        try {
+            $fullCanvas=($L.Subject -and $L.SX -le 4 -and $L.SY -le 4 -and ($L.SW -ge ($L.W-8)) -and ($L.SH -ge ($L.H-8)))
+            if($L.Subject -and -not $L.BgImage -and $fullCanvas){
+                # A picture fitted to the whole canvas is already the intended
+                # reference: use its ORIGINAL pixels/resolution instead of a
+                # canvas-sized copy (no letterbox bars, no needless upscale).
+                $bmp=New-Object System.Drawing.Bitmap $L.Subject
+            } elseif($L.Subject -or $L.BgImage){
+                # A real composition: the reference is exactly what is on the
+                # canvas (background + placed subject, same builder as preview/init).
+                $bmp=New-SgCompositeBmp
+            } else {
+                # Nothing composed yet: the selected Generated image is the
+                # obvious reference, so the editor works in one click.
+                $selPath=''
+                if($SourceList -and $SourceList.SelectedItem){ $selPath=[string]$SourceList.SelectedItem }
+                if(-not $selPath){ [System.Windows.Forms.MessageBox]::Show($g,'Pick a picture in the Generated images list first, or import a background/subject above.','Layout editor')|Out-Null; return }
+                $selAbs=Get-AbsoluteAppPath $selPath
+                if(-not (Test-Path -LiteralPath $selAbs -PathType Leaf)){ [System.Windows.Forms.MessageBox]::Show($g,'The selected picture could not be found on disk.','Layout editor')|Out-Null; return }
+                $bytesR=[System.IO.File]::ReadAllBytes($selAbs)
+                $msR=New-Object System.IO.MemoryStream(,$bytesR)
+                $imgR=[System.Drawing.Image]::FromStream($msR)
+                try { $bmp=New-Object System.Drawing.Bitmap $imgR } finally { if($imgR){ $imgR.Dispose() }; $msR.Dispose() }
+            }
+            if(-not $bmp){ [System.Windows.Forms.MessageBox]::Show($g,'The reference picture could not be read.','Layout editor')|Out-Null; return }
+            # 512 px draft: cap the LONG edge at 512, preserving aspect. The
+            # probe measured ~1.9x faster sampling; framing/background can
+            # drift, so this stays opt-in and full size is the default.
+            if($useDraft -and ([Math]::Max($bmp.Width,$bmp.Height) -gt 512)){
+                $scaleR=512.0/[double][Math]::Max($bmp.Width,$bmp.Height)
+                $nwR=[Math]::Max(1,[int][Math]::Round($bmp.Width*$scaleR))
+                $nhR=[Math]::Max(1,[int][Math]::Round($bmp.Height*$scaleR))
+                $smallR=New-Object System.Drawing.Bitmap $nwR,$nhR
+                try {
+                    $sgR=[System.Drawing.Graphics]::FromImage($smallR)
+                    try {
+                        $sgR.InterpolationMode=[System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+                        $sgR.PixelOffsetMode=[System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+                        $sgR.DrawImage($bmp,0,0,$nwR,$nhR)
+                    } finally { $sgR.Dispose() }
+                } catch { $smallR.Dispose(); throw }
+                $bmp.Dispose(); $bmp=$smallR
+            }
+            try { $bmp.Save($outPath,[System.Drawing.Imaging.ImageFormat]::Png) } finally { $bmp.Dispose() }
+            $script:SgLayoutInit=@{ Path=(Get-RelativeAppPath $outPath); Strength=0; SolidBg=[bool](-not $L.BgImage); Mask=$null; Mask2=$null; MaskMode='reference' }
+            Prune-SgLayoutFiles 20
+            Update-SgLayoutLabel
+            $g.Close()
+        } catch {
+            [System.Windows.Forms.MessageBox]::Show($g,('Could not arm the reference picture: '+$_.Exception.Message),'Layout editor')|Out-Null
+        }
+    })
     $closeBtn=New-Object System.Windows.Forms.Button; $closeBtn.Text='Close (no init image)'; $closeBtn.Location=New-Object System.Drawing.Point(592,532); $closeBtn.Size=New-Object System.Drawing.Size(180,26)
     # v0.3.46 (user): '?' manual button for the whole Layout flow.
     $layHelp=New-Object System.Windows.Forms.Button; $layHelp.Text='What is Layout? ?'; $layHelp.Location=New-Object System.Drawing.Point(592,564); $layHelp.Size=New-Object System.Drawing.Size(180,26)
@@ -3536,6 +3673,8 @@ namespace SgPaint {
     $edTip.SetToolTip($modeSub,'Only the subject area is repainted by the prompt; the background stays pixel-exact.')
     $edTip.SetToolTip($modeBg,'Only the scene around the subject is repainted; the subject stays pixel-exact.')
     $edTip.SetToolTip($useBtn,'Send the composed canvas to the main window as the init image'+"`r`n"+'the engine repaints (img2img).')
+    $edTip.SetToolTip($refBtn,'Pass the composed canvas (or the selected picture) as a REFERENCE for editing.'+"`r`n"+'No strength or mask: write what should change in the prompt; the face, identity'+"`r`n"+'and framing are kept. Full-size references are slower but keep identity best.')
+    $edTip.SetToolTip($refDraftChk,'Downscale the reference to 512 px (long edge) before editing:'+"`r`n"+'about twice as fast, but framing and background can drift more.'+"`r`n"+'Leave unchecked for the most faithful edit.')
     $undoBtn=New-Object System.Windows.Forms.Button; $undoBtn.Text='Undo'; $undoBtn.Location=New-Object System.Drawing.Point(510,580); $undoBtn.Size=New-Object System.Drawing.Size(46,24); $undoBtn.BackColor=[System.Drawing.Color]::FromArgb(38,48,65); $undoBtn.ForeColor=$cText; $undoBtn.FlatStyle='Flat'; $g.Controls.Add($undoBtn)
     $edTip.SetToolTip($growBtn,'Grow the whole painted mask outwards (a quarter of the brush size)'+"`r`n"+'- swallows stray hair strands around the marked area in one click.')
     $edTip.SetToolTip($erodeBtn,'Shrink the whole painted mask inwards (a quarter of the brush size)'+"`r`n"+'- pulls the mask back off the face after growing it.')
@@ -3820,7 +3959,7 @@ namespace SgPaint {
         if($g.Height -gt $wa.Height-40){ $g.Height=$wa.Height-40; $cvs.Height=$g.ClientSize.Height-96; $xyStatus.Location=New-Object System.Drawing.Point(12,($g.ClientSize.Height-30))
             # Qwen audit finding 5: keep the commit buttons on-screen too -
             # the shrink used to cut 'Use as init image' and hide 'Close'.
-            try { $useBtn.Top=$g.ClientSize.Height-96; $closeBtn.Top=$g.ClientSize.Height-60 } catch {}
+            try { $useBtn.Top=$g.ClientSize.Height-96; $refBtn.Top=$g.ClientSize.Height-96; $closeBtn.Top=$g.ClientSize.Height-60 } catch {}
             # v0.3.46 fix (user: 'clear paint button is under a box'): the
             # paint toolbar row stayed at its designed y while the canvas
             # grew with the shrink and covered it. The canvas now keeps
@@ -5075,7 +5214,7 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
     $vinv=New-Object System.Windows.Forms.Label; $vinv.Text=$installedText; $vinv.Location=New-Object System.Drawing.Point(10,20); $vinv.Size=New-Object System.Drawing.Size(340,20); $vinv.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $verPanel.Controls.Add($vinv)
     $vla=New-Object System.Windows.Forms.Label; $vla.Text='LATEST RELEASE'; $vla.Location=New-Object System.Drawing.Point(370,4); $vla.Size=New-Object System.Drawing.Size(310,15); $vla.Font=New-Object System.Drawing.Font('Segoe UI',8); $vla.ForeColor=[System.Drawing.Color]::FromArgb(110,124,148); $verPanel.Controls.Add($vla)
     $vlav=New-Object System.Windows.Forms.Label; $vlav.Text=($(if($upToDate){$latestTag+'   -  UP TO DATE'}else{$latestTag})); $vlav.Location=New-Object System.Drawing.Point(370,20); $vlav.Size=New-Object System.Drawing.Size(310,20); $vlav.ForeColor=($(if($upToDate){[System.Drawing.Color]::FromArgb(125,205,164)}else{[System.Drawing.Color]::FromArgb(125,205,164)})); if(-not $upToDate){$vlav.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245)}; $verPanel.Controls.Add($vlav)
-    $listLabel=New-Object System.Windows.Forms.Label; $listLabel.Text='RECENT RELEASES (select one to read its changelog)'; $listLabel.Location=New-Object System.Drawing.Point(12,140); $listLabel.Size=New-Object System.Drawing.Size(330,20); $listLabel.ForeColor=$cMuted; $g.Controls.Add($listLabel)
+    $listLabel=New-Object System.Windows.Forms.Label; $listLabel.Text='RECENT RELEASES - newest first (select one)'; $listLabel.Location=New-Object System.Drawing.Point(12,140); $listLabel.Size=New-Object System.Drawing.Size(330,20); $listLabel.ForeColor=$cMuted; $g.Controls.Add($listLabel)
     $releaseList=New-Object System.Windows.Forms.ListBox; $releaseList.Location=New-Object System.Drawing.Point(12,162); $releaseList.Size=New-Object System.Drawing.Size(330,176); $releaseList.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $releaseList.ForeColor=$cText; $releaseList.BorderStyle='FixedSingle'; $g.Controls.Add($releaseList)
     $notesLabel=New-Object System.Windows.Forms.Label; $notesLabel.Text='RELEASE NOTES / CHANGELOG'; $notesLabel.Location=New-Object System.Drawing.Point(356,140); $notesLabel.Size=New-Object System.Drawing.Size(330,20); $notesLabel.ForeColor=$cMuted; $g.Controls.Add($notesLabel)
     $notes=New-Object System.Windows.Forms.TextBox; $notes.Multiline=$true; $notes.ReadOnly=$true; $notes.ScrollBars='Vertical'; $notes.WordWrap=$true; $notes.TabStop=$false; $notes.Location=New-Object System.Drawing.Point(356,162); $notes.Size=New-Object System.Drawing.Size(346,176); $notes.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $notes.ForeColor=$cText; $notes.BorderStyle='FixedSingle'; $notes.Font=New-Object System.Drawing.Font('Consolas',8); $g.Controls.Add($notes)
@@ -5090,7 +5229,6 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
     $listEntries=New-Object System.Collections.ArrayList
     $listedSha=@{}
     foreach($rel in $releases){
-        [void]$listEntries.Add($rel)
         $rc0=[string](Get-SgEngineCommitFromTag ([string]$rel.tag_name))
         if($rc0){ $listedSha[$rc0.ToLowerInvariant()]=$true }
     }
@@ -5110,7 +5248,36 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
         $tn=$(if($bt){$bt}else{('build-'+$sha)})
         $localOnly+= [pscustomobject]@{ tag_name=$tn; Sha=$sha; Files=@($info.Files); ZipPath=[string]$info.ZipPath; SavedOn=[string]$info.SavedOn; BuildTag=$bt; LocalOnly=$true; assets=@(); body=''; published_at=$null }
     }
-    foreach($le in @($localOnly | Sort-Object -Property Sha -Descending)){ [void]$listEntries.Insert(0,$le) }
+    # v0.3.47 (user: 'local offline is at the top? make it newest at top'):
+    # local-only rollback builds used to be force-inserted at index 0, so an
+    # old cached build sat above the newest release. Sort EVERY entry by its
+    # date instead - GitHub releases by published_at, local builds by the
+    # date their cache zip was saved. Ties fall back to the tag name.
+    $sortable=@()
+    foreach($rel in $releases){
+        $rd=[datetime]::MinValue
+        try {
+            if($rel.published_at){ $rd=[datetime]$rel.published_at }
+            elseif($rel.created_at){ $rd=[datetime]$rel.created_at }
+        } catch {}
+        $sortable += [pscustomobject]@{ Entry=$rel; Date=$rd; Name=([string]$rel.tag_name) }
+    }
+    foreach($le in $localOnly){
+        $ld=[datetime]::MinValue
+        if(-not [string]::IsNullOrWhiteSpace([string]$le.SavedOn)){
+            try { $ld=[datetime]::Parse([string]$le.SavedOn,[System.Globalization.CultureInfo]::InvariantCulture) } catch {}
+        }
+        $sortable += [pscustomobject]@{ Entry=$le; Date=$ld; Name=([string]$le.tag_name) }
+    }
+    $listEntries=New-Object System.Collections.ArrayList
+    foreach($s in @($sortable | Sort-Object -Property Date,Name -Descending)){ [void]$listEntries.Add($s.Entry) }
+    # v0.3.47 (user: 'auto pick the newest release'): select the first real
+    # GitHub release, not a local-only rollback entry that happens to sort
+    # above it. The user then only has to press Download and install.
+    $newestReleaseIdx=0
+    for($i=0;$i -lt $listEntries.Count;$i++){
+        if($null -eq $listEntries[$i].PSObject.Properties['LocalOnly']){ $newestReleaseIdx=$i; break }
+    }
     # v0.3.46: the list is rebuilt from a scriptblock so the (installed)
     # (local) markers can be refreshed after an update changes the installed
     # build - the selection is kept.
@@ -5139,6 +5306,7 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
             [void]$releaseList.Items.Add(($label+'   ('+$relDate+')'+$mark))
         }
         if($selIdx -ge 0 -and $selIdx -lt $releaseList.Items.Count){ $releaseList.SelectedIndex=$selIdx }
+        elseif($newestReleaseIdx -ge 0 -and $newestReleaseIdx -lt $releaseList.Items.Count){ $releaseList.SelectedIndex=$newestReleaseIdx }
         elseif($releaseList.Items.Count -gt 0){ $releaseList.SelectedIndex=0 }
     }
     & $fillReleaseList
@@ -5340,7 +5508,7 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
     & $syncVariantCombo
     # MODELS section: only models that need attention are listed (updates
     # available or not installed); up-to-date models do not appear.
-    $modelsLabelText=$(if($script:SgDlgModels.Count -gt 0){'MODELS - '+$script:SgDlgModels.Count+' update(s) available (checked = download and install):'}else{'MODELS - all known models are up to date.'})
+    $modelsLabelText=$(if($script:SgDlgModels.Count -gt 0){'MODELS - '+$script:SgDlgModels.Count+' update(s) available (checked = install; uncheck all for engine only):'}else{'MODELS - all known models are up to date.'})
     if($modelFailed.Count -gt 0){ $modelsLabelText+=' (some sources could not be checked - offline?)' }
     $modelsLabel=New-Object System.Windows.Forms.Label; $modelsLabel.Text=$modelsLabelText; $modelsLabel.Location=New-Object System.Drawing.Point(12,470); $modelsLabel.Size=New-Object System.Drawing.Size(690,16); $modelsLabel.ForeColor=$cMuted; $g.Controls.Add($modelsLabel)
     $modelsList=New-Object System.Windows.Forms.CheckedListBox; $modelsList.Location=New-Object System.Drawing.Point(12,488); $modelsList.Size=New-Object System.Drawing.Size(690,64); $modelsList.CheckOnClick=$true; $modelsList.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $modelsList.ForeColor=$cText; $modelsList.BorderStyle='FixedSingle'
@@ -5690,21 +5858,36 @@ Switching downloads only the files that are not already on disk and updates the 
         $totalDl=0
         foreach($k in $engineAssets.Keys){ $totalDl+=[int64]$engineAssets[$k].size }
         foreach($mj in $cudartAssets.Keys){ if(-not $cudartSkip.ContainsKey($mj)){ $totalDl+=[int64]$cudartAssets[$mj].size } }
-        $needTemp=$totalDl*3 + $needBase + $modelsTotal*2
-        $needBin=$totalDl*4 + $needBase + $modelsTotal*2
+        # Engine files: zips + unpacked staging in temp; new files + backup
+        # + cache zip on the engine drive. The multipliers stay conservative
+        # because the remote asset size does not tell us the unpacked size.
+        $needEngineTemp=$totalDl*3 + $needBase
+        $needEngineBin=$totalDl*4 + $needBase
         if($useLocal){
             # v0.3.46: no download - the engine files come from the local
             # copy, which is unpacked (temp) and copied over bin.
             $localZipBytes=0
             try { $localZipBytes=(Get-Item -LiteralPath $localZip).Length } catch { $localZipBytes=0 }
-            $needTemp=$localZipBytes*2 + $needBase + $modelsTotal*2
-            $needBin=$localZipBytes + $needBase + $modelsTotal*2
+            $needEngineTemp=$localZipBytes*2 + $needBase
+            $needEngineBin=$localZipBytes + $needBase
         }
+        # v0.3.47 (user: 'big numbers'): a selected model is downloaded ONCE
+        # into temp and copied ONCE onto its model drive. The old model is
+        # only renamed (instant, no new blocks), so charging 2x on BOTH
+        # drives was a pure overestimate - it doubled a 10 GB model to 20 GB
+        # per drive. Count it once on each side.
+        $needTemp=$needEngineTemp + $modelsTotal
+        $needBin=$needEngineBin + $modelsTotal
+        $spaceBreakdown=$(if($modelsTotal -gt 0){
+            ('Breakdown: engine ~{0} temp / ~{1} on the drive; selected models ~{2} temp / ~{2} on the drive. Old model files are renamed, not copied.' -f (Format-SgModelSize $needEngineTemp 1),(Format-SgModelSize $needEngineBin 1),(Format-SgModelSize $modelsTotal 1))
+        } else {
+            'Breakdown: engine files only - no model downloads are selected.'
+        })
         try { $freeTemp=(New-Object System.IO.DriveInfo([System.IO.Path]::GetPathRoot([System.IO.Path]::GetTempPath()))).AvailableFreeSpace } catch { $freeTemp=[int64]::MaxValue }
         try { $freeBin=(New-Object System.IO.DriveInfo([System.IO.Path]::GetPathRoot($engineBin))).AvailableFreeSpace } catch { $freeBin=[int64]::MaxValue }
         if($freeTemp -lt $needTemp -or $freeBin -lt $needBin){
             [void]$log.Add(('ERROR: insufficient disk space (temp free '+(Format-SgModelSize $freeTemp 1)+', engine-drive free '+(Format-SgModelSize $freeBin 1)+', need ~'+(Format-SgModelSize $needTemp 1)+' and ~'+(Format-SgModelSize $needBin 1)+')'))
-            [System.Windows.Forms.MessageBox]::Show($g,("Not enough free disk space for the engine update.`r`n`r`nNeeded: about {0} on the temp drive ({1}) and {2} on {3}`r`nAvailable: {4} and {5}`r`n`r`nFree up some space (or install fewer variants) and try again." -f (Format-SgModelSize $needTemp 1),[System.IO.Path]::GetPathRoot([System.IO.Path]::GetTempPath()).TrimEnd('\'),(Format-SgModelSize $needBin 1),[System.IO.Path]::GetPathRoot($engineBin).TrimEnd('\'),(Format-SgModelSize $freeTemp 1),(Format-SgModelSize $freeBin 1)),'Engine update',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning)|Out-Null
+            [System.Windows.Forms.MessageBox]::Show($g,("Not enough free disk space for the engine update.`r`n`r`nNeeded: about {0} on the temp drive ({1}) and {2} on {3}`r`nAvailable: {4} and {5}`r`n`r`n{6}`r`n`r`nFree up some space (or install fewer variants) and try again." -f (Format-SgModelSize $needTemp 1),[System.IO.Path]::GetPathRoot([System.IO.Path]::GetTempPath()).TrimEnd('\'),(Format-SgModelSize $needBin 1),[System.IO.Path]::GetPathRoot($engineBin).TrimEnd('\'),(Format-SgModelSize $freeTemp 1),(Format-SgModelSize $freeBin 1),$spaceBreakdown),'Engine update',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning)|Out-Null
             return
         }
         $busy=@(Get-Process -Name 'sd-cli','sd-server' -ErrorAction SilentlyContinue)
@@ -5749,7 +5932,7 @@ Switching downloads only the files that are not already on disk and updates the 
         $backupZip=Join-Path ([System.IO.Path]::GetDirectoryName($engineBin)) ('engine-backup-'+$stamp+'.zip')
         # Legacy (pre-compression) folder name, only checked when no zip exists.
         $backupDir=Join-Path ([System.IO.Path]::GetDirectoryName($engineBin)) ('engine-backup-'+$stamp)
-        $answer=[System.Windows.Forms.MessageBox]::Show($g,("Ready to install the update:`r`n`r`nRelease: {0}`r`nInstall plan:`r`n{1}Models to update:`r`n{2}Download:`r`n{3}Engine backup (compressed zip, engine-backup-<created at install start>): {4}`r`nDisk space needed: about {5} on the temp drive and {6} on the engine+models drive`r`nEstimated model download time: {7}`r`n`r`nThe window stays responsive during the download - progress and a Cancel button are live throughout (GB-sized models still take minutes on slower connections).`r`n`r`nInstall now?" -f $relTag,$planText,$modelText,$dlText,$backupZip,(Format-SgModelSize $needTemp 1),(Format-SgModelSize $needBin 1),$timeText,'engine-backup-<created at install start>.zip'),'Install engine & model update',[System.Windows.Forms.MessageBoxButtons]::YesNo,[System.Windows.Forms.MessageBoxIcon]::Question)
+        $answer=[System.Windows.Forms.MessageBox]::Show($g,("Ready to install the update:`r`n`r`nRelease: {0}`r`nInstall plan:`r`n{1}Models to update:`r`n{2}Download:`r`n{3}Engine backup (compressed zip, engine-backup-<created at install start>.zip): {4}`r`nDisk space needed: about {5} on the temp drive and {6} on the engine+models drive`r`n  {8}`r`nEstimated model download time: {7}`r`n`r`nThe window stays responsive during the download - progress and a Cancel button are live throughout (GB-sized models still take minutes on slower connections).`r`n`r`nInstall now?" -f $relTag,$planText,$modelText,$dlText,$backupZip,(Format-SgModelSize $needTemp 1),(Format-SgModelSize $needBin 1),$timeText,$spaceBreakdown),'Install engine & model update',[System.Windows.Forms.MessageBoxButtons]::YesNo,[System.Windows.Forms.MessageBoxIcon]::Question)
         if($answer -ne [System.Windows.Forms.DialogResult]::Yes){ return }
         # v0.3.45: the stamp is taken when the INSTALL starts, not when the
         # dialog was opened - a dialog left open otherwise produces backup
@@ -6479,29 +6662,16 @@ function Show-GeneratorWindow {
     # silently REPLACES the restore bounds, so the next restore used that
     # almost-full-screen size - and the saved window bounds (save-on-close)
     # inherited it too.
-    # Fix: the fit code never touches a maximized/minimized window, and the
-    # last NORMAL size is remembered and re-applied when the user restores.
-    $script:SgLastNormalBounds = $null
-    $script:SgApplyingNormal = $false
+    # Fix: the fit code never touches a maximized/minimized window, so Windows
+    # keeps the real restore bounds.
+    # v0.3.47 (live user: "unable to adjust window size now"): v0.3.46 also
+    # re-applied the remembered bounds on EVERY normal Resize. After one
+    # maximize/restore the window snapped back to that size and its border
+    # could not be dragged. Windows restores the pre-maximize bounds on its
+    # own once SgScreenFit leaves maximized windows alone, so the Resize
+    # handler must never force a size.
     $f.Add_Resize({
-        try {
-            & $script:SgScreenFit
-            if ($script:SgApplyingNormal) { return }
-            if ($f.WindowState -eq [System.Windows.Forms.FormWindowState]::Maximized) {
-                $rb = $f.RestoreBounds
-                if ($rb.Width -gt 0 -and $rb.Height -gt 0) { $script:SgLastNormalBounds = $rb }
-            }
-            elseif ($f.WindowState -eq [System.Windows.Forms.FormWindowState]::Normal) {
-                $b = $script:SgLastNormalBounds
-                if ($b -and $b.Width -gt 0 -and $b.Height -gt 0 -and ($f.Width -ne $b.Width -or $f.Height -ne $b.Height)) {
-                    $script:SgApplyingNormal = $true
-                    $f.StartPosition = 'Manual'
-                    $f.Location = New-Object System.Drawing.Point($b.X,$b.Y)
-                    $f.Size = New-Object System.Drawing.Size($b.Width,$b.Height)
-                    $script:SgApplyingNormal = $false
-                }
-            }
-        } catch {}
+        try { & $script:SgScreenFit } catch {}
     })
     # v0.2.3: the window is shown EARLY (frame + header + the two card
     # panels) and the controls are added while the user already looks at it.
@@ -6518,7 +6688,7 @@ function Show-GeneratorWindow {
         $mw = [Math]::Min(880, $wa.Width - 16)
         $mh = [Math]::Min(539, $wa.Height - 16)
         $f.MinimumSize = New-Object System.Drawing.Size([Math]::Max(600,$mw), [Math]::Max(500,$mh))
-        # v0.3.47 (fix): a maximized/minimized window must never be resized
+        # v0.3.46 (fix): a maximized/minimized window must never be resized
         # here - setting Size while maximized destroys the restore bounds
         # (the 'restore comes back almost full screen' bug). Screen-fit
         # only applies to a NORMAL window.
@@ -6951,7 +7121,9 @@ try {
             $pen.Dispose()
         } catch {}
     }.GetNewClosure())
-    $f.Add_Resize({ try { $this.Invalidate() } catch {} })
+    # v0.3.47: the workspace layout invalidates ONCE after moving the panels
+    # and controls. A separate full-form Invalidate on every Resize painted
+    # the old positions first and was a major source of the resize flicker.
     try { $left.SuspendLayout() } catch {}
     try { $right.SuspendLayout() } catch {}
     # Controls are built before the form's first paint to avoid showing an
@@ -7544,6 +7716,7 @@ try {
                 'background' {'Layout: scene fill'}
                 'direct' {'Layout: direct'}
                 'painted' {'Layout: paint'}
+                'reference' {'Layout: ref'}
                 default {'Layout: ON'}
             })
             $layoutBtn.BackColor=[System.Drawing.Color]::FromArgb(45,112,173); $layoutBtn.ForeColor=[System.Drawing.Color]::White
@@ -7551,7 +7724,18 @@ try {
             $layoutBtn.Text='Layout: none'
             $layoutBtn.BackColor=[System.Drawing.Color]::FromArgb(39,51,69); $layoutBtn.ForeColor=$cText
         }
-        try { $tip.SetToolTip($layoutBtn,($(if($script:SgLayoutInit -and $script:SgLayoutInit.Path){'Active layout: '+[string]$script:SgLayoutInit.Path+"`r`n"+('mode '+[string]$script:SgLayoutInit.MaskMode+', strength '+[string]$script:SgLayoutInit.Strength)}else{'Compose the picture before rendering: background + subject the engine'+"`r`n"+'repaints. Full manual: the ? button in the editor.'}))) } catch {}
+        try {
+            $tipText=if($script:SgLayoutInit -and $script:SgLayoutInit.Path){
+                if([string]$script:SgLayoutInit.MaskMode -eq 'reference'){
+                    'Active reference edit: '+[string]$script:SgLayoutInit.Path+"`r`n"+'The prompt describes the change; face, identity and framing are kept.'+"`r`n"+'No init strength or mask is used. Full-size references are slower.'
+                } else {
+                    'Active layout: '+[string]$script:SgLayoutInit.Path+"`r`n"+('mode '+[string]$script:SgLayoutInit.MaskMode+', strength '+[string]$script:SgLayoutInit.Strength)
+                }
+            } else {
+                'Compose the picture before rendering: background + subject the engine'+"`r`n"+'repaints. Full manual: the ? button in the editor.'
+            }
+            $tip.SetToolTip($layoutBtn,$tipText)
+        } catch {}
         # v0.3.46: 'Layout: inpaint' needs more width than 'Layout: none' -
         # auto-fit, then re-flow the action row so nothing overlaps. The row
         # Y must follow the CURRENT prompt growth (PromptExtra would
@@ -7747,7 +7931,7 @@ try {
         $g = New-Object System.Windows.Forms.Form
         $g.Text = 'Performance benchmarks'; $g.Size = New-Object System.Drawing.Size(780, 800); $g.StartPosition = 'CenterParent'; $g.FormBorderStyle = 'FixedDialog'; $g.MaximizeBox = $false
         $g.BackColor = $cPanel; $g.ForeColor = $cText; $g.Font = New-Object System.Drawing.Font('Segoe UI', 9); $g.KeyPreview = $true
-        $hint = New-Object System.Windows.Forms.Label; $hint.Text = 'Measured seconds per image for every size / speed mode / step combination that ran on this PC. Times are engine render time per image (image-to-image runs are listed separately).'; $hint.Location = New-Object System.Drawing.Point(14, 10); $hint.Size = New-Object System.Drawing.Size(730, 30); $hint.ForeColor = $cMuted; $g.Controls.Add($hint)
+        $hint = New-Object System.Windows.Forms.Label; $hint.Text = 'Measured seconds per image for every size / speed mode / step combination that ran on this PC. Times are engine render time per image (image-to-image and reference-edit runs are listed separately).'; $hint.Location = New-Object System.Drawing.Point(14, 10); $hint.Size = New-Object System.Drawing.Size(730, 30); $hint.ForeColor = $cMuted; $g.Controls.Add($hint)
 
         $grid = New-Object System.Windows.Forms.DataGridView
         $grid.AccessibleName = 'Recorded performance measurements'; $grid.TabIndex = 0; $grid.ReadOnly = $true; $grid.AllowUserToAddRows = $false; $grid.AllowUserToDeleteRows = $false; $grid.RowHeadersVisible = $false
@@ -7774,8 +7958,9 @@ try {
                 # the removed detail-regeneration runs; those entries simply
                 # group by their recorded scale value (0 = plain run).
                 $hr = 0.0; if ($e.PSObject.Properties['HiresScale']) { $hr = [double]$e.HiresScale }
-                $k = ('{0}x{1}|{2}|{3}|{4}|{5}' -f $e.W, $e.H, $e.SpeedMode, $e.Steps, [bool]$e.Img2Img, $hr)
-                if (-not $groups.Contains($k)) { $groups[$k] = @{ Sum = 0.0; Runs = 0; Last = '' ; W = $e.W; H = $e.H; Mode = $e.SpeedMode; Steps = $e.Steps; I2I = [bool]$e.Img2Img; Hr = $hr } }
+                $isRef = $false; if ($e.PSObject.Properties['Reference']) { $isRef = [bool]$e.Reference }
+                $k = ('{0}x{1}|{2}|{3}|{4}|{5}|{6}' -f $e.W, $e.H, $e.SpeedMode, $e.Steps, [bool]$e.Img2Img, $isRef, $hr)
+                if (-not $groups.Contains($k)) { $groups[$k] = @{ Sum = 0.0; Runs = 0; Last = '' ; W = $e.W; H = $e.H; Mode = $e.SpeedMode; Steps = $e.Steps; I2I = [bool]$e.Img2Img; Ref = $isRef; Hr = $hr } }
                 $groups[$k].Sum += ([double]$e.SecondsPerImage * [int]$e.Images)
                 $groups[$k].Runs += [int]$e.Images
                 if ([string]$e.Date -gt $groups[$k].Last) { $groups[$k].Last = [string]$e.Date }
@@ -7786,7 +7971,7 @@ try {
                 [void]$grid.Rows.Add(@(
                     ('{0} x {1}' -f $r0.W, $r0.H),
                     $r0.Mode,
-                    $(if ($r0.Hr -ge 1.5) { ('img2img + highres {0}x' -f ([string]$r0.Hr).Replace(',', '.')) } elseif ($r0.I2I) { 'img2img' } else { 'fresh' }),
+                    $(if ($r0.Hr -ge 1.5) { ('img2img + highres {0}x' -f ([string]$r0.Hr).Replace(',', '.')) } elseif ($r0.Ref) { 'reference' } elseif ($r0.I2I) { 'img2img' } else { 'fresh' }),
                     ([string]$r0.Steps),
                     (Format-SgFixedTime $avg),
                     ([string]$r0.Runs),
@@ -8198,7 +8383,9 @@ function Update-SgFileList {
     # No GetNewClosure here: closures run in a module scope that cannot see
     # functions defined inside Show-GeneratorWindow (caused a
     # CommandNotFoundException crash on show/resize in v0.1.19).
-    $right.Add_Resize({ Update-SgRightLayout })
+    # v0.3.47: no separate right.Resize handler. Update-SgWorkspaceLayout sizes
+    # both panels and calls Update-SgRightLayout once at the end; the old
+    # handler ran the same layout a second time during every resize.
     $tip.SetToolTip($logToggle,'Show or hide the generation log.')
     $tip.SetToolTip($preview,'Preview of the selected generated image.')
     $tip.SetToolTip($fileList,'Images you generated. Left-click to preview; right-click for info and delete options.')
@@ -8240,66 +8427,103 @@ $fileList.HorizontalScrollbar=$true
     # The form is intentionally hidden until its first layout is ready;
     # Visible therefore reflects parent visibility here, not each control's
     # configured state. Hidden state-holder controls stay at the origin.
-    $elasticLeftControls=@($left.Controls | Where-Object { $_.Top -ge 134 } | ForEach-Object { [pscustomobject]@{Control=$_;Top=$_.Top} })
+    # v0.3.47 (user: 'generate and the ones below flicker, layout/cut ghost'):
+    # the elastic list used to include Generate/Layout/Open/Cut and the action
+    # row because they were DECLARED at y>=134 before the first layout. Every
+    # resize then moved them down by $promptExtra and immediately pinned them
+    # back - a visible round-trip that left ghost pixels near the window
+    # bottom. Only controls that are NOT explicitly positioned below belong
+    # in the flow.
+    $fixedLeftFlow=@($generate,$layoutBtn,$layoutClear,$openOut,$alphaCutBtn,$cancel,$btnPause,$btnSkip,$status,$prog)
+    $elasticLeftControls=@($left.Controls | Where-Object { $_.Top -ge 134 -and ($fixedLeftFlow -notcontains $_) } | ForEach-Object { [pscustomobject]@{Control=$_;Top=$_.Top} })
     function Get-SgPromptExtra([int]$PanelHeight) {
         return [Math]::Max(-16, ($PanelHeight - 442))
     }
     function Update-SgWorkspaceLayout {
         if($f.ClientSize.Width -le 0){return}
-        $gap=14; $margin=16
-        $head.BringToFront()
-        $top=$head.Bottom+10
-        if($f.WindowState -eq [System.Windows.Forms.FormWindowState]::Maximized -and $f.ClientSize.Height -gt 1000){$top=68}
-        $usableWidth=[Math]::Max(798,$f.ClientSize.Width-(2*$margin)-$gap)
-        $columnWidth=[Math]::Max(552,[Math]::Min(660,[int]($usableWidth*0.58)))
-        $columnWidth=[Math]::Min($columnWidth,$usableWidth-232)
-        $panelHeight=[Math]::Max(320,$f.ClientSize.Height-$top-12)
-        $left.SetBounds($margin,$top,$columnWidth,$panelHeight)
-        $rightX=$left.Right+$gap
-        $right.SetBounds($rightX,$top,[Math]::Max(220,($f.ClientSize.Width-$rightX-$margin)),$panelHeight)
-        # The main workspace is laid out explicitly below. AutoScroll on the
-        # left panel created a distracting blank scrollbar at minimum size,
-        # because hidden state-holder controls extend beyond the visible form.
-        $left.AutoScroll=$false
-        $right.AutoScroll=$false
-        $innerWidth=$left.ClientSize.Width-36
-        # v0.3.46 (user): the prompt stays FIXED at 360x96 - Generate,
-        # Layout and Open output are stacked beside it instead of in the
-        # action row. Compact mode (short windows) still shifts the rows
-        # below via promptExtra, but the prompt itself never grows.
-        $promptExtra=Get-SgPromptExtra ([int]$left.ClientSize.Height)
-        foreach($entry in $elasticLeftControls){$entry.Control.Top=$entry.Top+$promptExtra}
-        # v0.3.46 fix (user: 'when i adjust window, generate moves too...'
-        # + 'settings and active options overlapped by prompt'): the stack
-        # is PINNED at x=384 - it fits the minimum 552px panel exactly
-        # (384+150+18=552) and NEVER re-aligns on resize. And in compact
-        # mode (short window) the prompt compresses in HEIGHT again, so its
-        # bottom keeps the 4px gap above 'Settings...' / 'Active options...'
-        # (those rows shift up uniformly); the prompt's WIDTH stays 360.
-        # v0.3.46 (user: 'next to skip, there is an X, sure we want that
-        # there?'): the layout-clear x now sits beside its OWN Layout
-        # button in the stack (Layout 126px + 4px gap + x 20px = 150).
-        $prompt.Height=96+$promptExtra
-        $stackW=150
-        $generate.SetBounds(384,34,$stackW,27)
-        $layoutBtn.SetBounds(384,72,126,27)
-        $layoutClear.SetBounds(514,72,20,27)
-        $openOut.SetBounds(384,105,$stackW,27)
-        $alphaCutBtn.SetBounds(384,138,$stackW,27)
-        # v0.3.46 (user: 'the paste will move a bit when resizing window'):
-        # the top row used to be the only fluid part of the left panel -
-        # Paste right-aligned to the window edge (and jumped 274px at
-        # startup: declared at 517, realigned to 791 on Shown). The row is
-        # now STATIC like every other left-panel control: Prompt caption,
-        # Recent label + combo and Paste all keep their declared positions
-        # at any window size; nothing re-flows.
-        $style.Width=230
-        $speedCombo.Width=[Math]::Min(260,$innerWidth-270)
-        $speedHint.Left=$speedCombo.Right+14
-        $speedHint.Width=[Math]::Max(100,$left.ClientSize.Width-$speedHint.Left-18)
-        $status.Width=$innerWidth; $prog.Width=$innerWidth
-        Update-SgLeftActionLayout $promptExtra
-        Update-SgRightLayout
+        # v0.3.47 (user: 'when resize vertically, generate and the ones below
+        # flickers a lot, layout and cut background ghosting almost at the end
+        # of the window'): one buffered pass. Without SuspendLayout every moved
+        # control repainted itself (and its old position) immediately, and the
+        # separate form Invalidate painted the pre-layout state first.
+        $layoutSuspended=$false
+        try {
+            try {
+                $f.SuspendLayout()
+                $left.SuspendLayout()
+                $right.SuspendLayout()
+                $layoutSuspended=$true
+            } catch {}
+            $gap=14; $margin=16
+            # v0.3.47: BringToFront on every Resize forced a z-order/repaint pass
+            # even when the header was already in front (busy cursor during
+            # maximize/restore). Only re-order when it actually is not front.
+            if($f.Controls.GetChildIndex($head) -ne 0){ $head.BringToFront() }
+            $top=$head.Bottom+10
+            if($f.WindowState -eq [System.Windows.Forms.FormWindowState]::Maximized -and $f.ClientSize.Height -gt 1000){$top=68}
+            $usableWidth=[Math]::Max(798,$f.ClientSize.Width-(2*$margin)-$gap)
+            $columnWidth=[Math]::Max(552,[Math]::Min(660,[int]($usableWidth*0.58)))
+            $columnWidth=[Math]::Min($columnWidth,$usableWidth-232)
+            $panelHeight=[Math]::Max(320,$f.ClientSize.Height-$top-12)
+            $left.SetBounds($margin,$top,$columnWidth,$panelHeight)
+            $rightX=$left.Right+$gap
+            $right.SetBounds($rightX,$top,[Math]::Max(220,($f.ClientSize.Width-$rightX-$margin)),$panelHeight)
+            # The main workspace is laid out explicitly below. AutoScroll on the
+            # left panel created a distracting blank scrollbar at minimum size,
+            # because hidden state-holder controls extend beyond the visible form.
+            $left.AutoScroll=$false
+            $right.AutoScroll=$false
+            $innerWidth=$left.ClientSize.Width-36
+            # v0.3.46 (user): the prompt WIDTH stays FIXED at 360; its HEIGHT
+            # follows promptExtra so the rows below keep their 4px gap. Compact
+            # windows shrink it, taller windows grow it; Generate/Layout/Open/
+            # Cut stay pinned in the stack beside it.
+            $promptExtra=Get-SgPromptExtra ([int]$left.ClientSize.Height)
+            foreach($entry in $elasticLeftControls){
+                $newTop=$entry.Top+$promptExtra
+                if($entry.Control.Top -ne $newTop){ $entry.Control.Top=$newTop }
+            }
+            # v0.3.46 fix (user: 'when i adjust window, generate moves too...'
+            # + 'settings and active options overlapped by prompt'): the stack
+            # is PINNED at x=384 - it fits the minimum 552px panel exactly
+            # (384+150+18=552) and NEVER re-aligns on resize. And in compact
+            # mode (short window) the prompt compresses in HEIGHT again, so its
+            # bottom keeps the 4px gap above 'Settings...' / 'Active options...'
+            # (those rows shift up uniformly); the prompt's WIDTH stays 360.
+            # v0.3.46 (user: 'next to skip, there is an X, sure we want that
+            # there?'): the layout-clear x now sits beside its OWN Layout
+            # button in the stack (Layout 126px + 4px gap + x 20px = 150).
+            $promptHeight=96+$promptExtra
+            if($prompt.Height -ne $promptHeight){ $prompt.Height=$promptHeight }
+            $stackW=150
+            $generate.SetBounds(384,34,$stackW,27)
+            $layoutBtn.SetBounds(384,72,126,27)
+            $layoutClear.SetBounds(514,72,20,27)
+            $openOut.SetBounds(384,105,$stackW,27)
+            $alphaCutBtn.SetBounds(384,138,$stackW,27)
+            # v0.3.46 (user: 'the paste will move a bit when resizing window'):
+            # the top row used to be the only fluid part of the left panel -
+            # Paste right-aligned to the window edge (and jumped 274px at
+            # startup: declared at 517, realigned to 791 on Shown). The row is
+            # now STATIC like every other left-panel control: Prompt caption,
+            # Recent label + combo and Paste all keep their declared positions
+            # at any window size; nothing re-flows.
+            $style.Width=230
+            $speedCombo.Width=[Math]::Min(260,$innerWidth-270)
+            $speedHint.Left=$speedCombo.Right+14
+            $speedHint.Width=[Math]::Max(100,$left.ClientSize.Width-$speedHint.Left-18)
+            $status.Width=$innerWidth; $prog.Width=$innerWidth
+            Update-SgLeftActionLayout $promptExtra
+            Update-SgRightLayout
+        } finally {
+            if($layoutSuspended){
+                try { $right.ResumeLayout($false) } catch {}
+                try { $left.ResumeLayout($false) } catch {}
+                try { $f.ResumeLayout($false) } catch {}
+                # Paint once, after every control is in its final place.
+                try { $f.Invalidate() } catch {}
+            }
+        }
     }
     $f.Add_Resize({ Update-SgWorkspaceLayout })
     $f.Add_Shown({ Update-SgWorkspaceLayout })
@@ -8977,8 +9201,11 @@ $speedScale = 0.0
         if($loraTags.Count -gt 0){
             $loraDirAbs2 = Ensure-SgLoraDir
             $argsList.Add('--lora-model-dir'); $argsList.Add((Quote-ProcessArgument $loraDirAbs2))
+            $loraApplyMode = Get-SgLoraApplyMode
+            $argsList.Add('--lora-apply-mode'); $argsList.Add($loraApplyMode)
             $effectivePrompt = ($effectivePrompt.Trim() + ' ' + ($loraTags -join ' ')).Trim()
             $log.AppendText(("`r`nLoRA: {0}" -f ($loraTags -join ' ')))
+            $log.AppendText(("`r`nLoRA apply mode: {0}" -f $loraApplyMode))
         }
         # Empty prompt must never reach the engine (the safe-mode/history
         # paths above guarantee a non-empty job.Prompt; this guard makes the
@@ -9005,6 +9232,20 @@ $speedScale = 0.0
         # bit-exact. CLI-verified chain (2026-11-26): eagle + frisbee ended
         # up inside ONE continuous beach scene, no card edge. $passTwo was
         # read at the prompt selection above.
+        # v0.3.48 REFERENCE EDIT: -r passes the picture as a reference
+        # (identity/framing conditioning), not as an init image. This is a
+        # separate path from -i below: no --strength, no --mask, no pass 2.
+        # It needs no --llm_vision; without a vision projector the engine
+        # prints a text-only conditioning note and still preserves identity.
+        if ($job.ReferenceImage -and -not $passTwo) {
+            $refSrc = Get-AbsoluteAppPath ([string]$job.ReferenceImage)
+            if (Test-Path -LiteralPath $refSrc -PathType Leaf) {
+                $argsList.Add('-r'); $argsList.Add((Quote-ProcessArgument $refSrc))
+                try { $log.AppendText("`r`nReference edit: -r " + [System.IO.Path]::GetFileName($refSrc)) } catch {}
+            } else {
+                try { $log.AppendText("`r`nReference edit: the reference image file is missing - this image runs as plain text-to-image.") } catch {}
+            }
+        }
         $initSrc = $null
         if ($passTwo -and $job.Pass2Prompt -and $job.InitMask2) {
             $initSrc = ((([string]$st.CurrentFile) -replace '\{','{{' -replace '\}','}}') -replace '%02d','{0:D2}') -f [int]$st.BatchIndex
@@ -9310,6 +9551,9 @@ $speedScale = 0.0
                 Sampler = $(if($job.SamplingMethod){ [string]$job.SamplingMethod }else{ $null })
                 Scheduler = $(if($job.Scheduler){ [string]$job.Scheduler }else{ $null })
                 # v0.3.46: layout/img2img origin (null for plain txt2img).
+                # v0.3.48: reference edits record their -r picture separately
+                # (InitImage stays null: no img2img strength/mask was used).
+                ReferenceImage = $(if($job.ReferenceImage){ Get-RelativeAppPath ([string]$job.ReferenceImage) }else{ $null })
                 InitImage = $(if($job.InitImage){ Get-RelativeAppPath ([string]$job.InitImage) }else{ $null })
                 InitStrength = $(if($job.InitImage){ [Math]::Round($(if($job.InitMask -and ($job.InitMaskMode -eq 'background' -or $job.InitMaskMode -eq 'all')){ 1.0 }else{ [double]$job.InitStrength }),2) }else{ $null })
                 InitMask = $(if($job.InitMask){ Get-RelativeAppPath ([string]$job.InitMask) }else{ $null })
@@ -9812,6 +10056,28 @@ $speedScale = 0.0
             }
             $llmName = try { (Split-Path -Leaf $Job.Llm) } catch { '' }
             $bf16Pair = ($llmName -like '*BF16*')
+            # v0.3.47 (live 2026-11-28): LoRAs used to be merged into the model
+            # immediately, and a 297 MB edit LoRA needed ~1.9 GB of extra
+            # weight-prep memory. That is why the same model pair passed
+            # without a LoRA and died with one. The run path now applies LoRAs
+            # at runtime when CPU offload is off; that path adds only a small
+            # fixed overhead, so charging 8x the file size would warn about a
+            # failure that no longer happens. Only LoRAs the run path will
+            # really send count, and the 8x estimate is kept for the explicit
+            # 'immediately' mode.
+            $pfLoraInfo = Get-SgActiveLoraInfo
+            $pfLoraFiles = @($pfLoraInfo.Files)
+            $pfLoraMode = Get-SgLoraApplyMode
+            $pfLoraSurchargeMB = [long]0
+            if ($sizesKnown -and $pfLoraFiles.Count -gt 0) {
+                if ($pfLoraMode -eq 'at_runtime') {
+                    $pfLoraSurchargeMB = [long]256
+                } else {
+                    $pfLoraFileMB = [Math]::Round(([double]$pfLoraInfo.Bytes / 1MB), 0)
+                    $pfLoraSurchargeMB = [long][Math]::Max(1024, [Math]::Round($pfLoraFileMB * 8))
+                }
+                $plannedMB += $pfLoraSurchargeMB
+            }
             # v0.3.46 fix (2026-11-27, user report): the warning used to pop
             # before EVERY generation once the weights exceeded free VRAM +
             # margin on paper - regardless of render size - even though past
@@ -9819,10 +10085,12 @@ $speedScale = 0.0
             # when a past run log PROVES the pair completed here, or when
             # --max-vram graph cutting is configured (the engine then
             # streams the weights to a budget instead of pinning them).
-            $pfProven = Test-SgModelPairProven $modelLeaves
+            # v0.3.47: the proof now also has to include the selected LoRAs.
+            $pfProven = Test-SgModelPairProven $modelLeaves $pfLoraFiles
             $pfMaxVramCut = -not [string]::IsNullOrWhiteSpace([string]$script:Settings.MaxVram)
             if ($pfProven) {
-                $log.AppendText("`r`nPre-flight: a past run with these exact models completed and saved its image - skipping the VRAM warning.") | Out-Null
+                $pfProofWhat = if ($pfLoraFiles.Count -gt 0) { 'models and LoRAs' } else { 'models' }
+                $log.AppendText(("`r`nPre-flight: a past run with these exact {0} completed and saved its image - skipping the VRAM warning." -f $pfProofWhat)) | Out-Null
             } elseif ($pfMaxVramCut) {
                 $log.AppendText("`r`nPre-flight: Max VRAM graph cutting is configured - skipping the VRAM warning.") | Out-Null
             }
@@ -9834,9 +10102,18 @@ $speedScale = 0.0
                     $pfPlanned = [Math]::Round($plannedMB / 1024.0, 1)
                     $pfFree = [Math]::Round($freeMB / 1024.0, 1)
                     if (($plannedMB + 512) -gt $freeMB) {
-                        $log.AppendText(("`r`nPre-flight: the selected models need about {0} GB but only {1} GB of VRAM is free right now." -f $pfPlanned, $pfFree))
+                        $pfWhat = 'selected models'
+                        if ($pfLoraFiles.Count -gt 0) {
+                            $pfWhat = "selected models plus $($pfLoraFiles.Count) LoRA(s)"
+                            if ($pfLoraMode -eq 'at_runtime') {
+                                $log.AppendText(("`r`nPre-flight: LoRA runtime apply is on - only a small fixed overhead is counted (the LoRA file(s) total {0} MB)." -f ([Math]::Round($pfLoraInfo.Bytes / 1MB, 0)))) | Out-Null
+                            } else {
+                                $log.AppendText(("`r`nPre-flight: about {0} GB of this estimate is extra LoRA memory (the LoRA file(s) total {1} MB)." -f ([Math]::Round($pfLoraSurchargeMB / 1024.0, 1)), [Math]::Round($pfLoraInfo.Bytes / 1MB, 0))) | Out-Null
+                            }
+                        }
+                        $log.AppendText(("`r`nPre-flight: the {0} need about {1} GB but only {2} GB of VRAM is free right now." -f $pfWhat, $pfPlanned, $pfFree))
                         $pfOwner = $log.FindForm()
-                        $pfMsg = "The selected models need about {0} GB of VRAM, but only {1} GB is free right now.`r`n`r`nWithout CPU offload the engine will likely run out of GPU memory and stop before producing an image.`r`n`r`nEnable CPU offload and generate now? It keeps the model weights in system RAM (saves VRAM, may be slower). You can turn it off again in Generation options > Speed & memory." -f $pfPlanned, $pfFree
+                        $pfMsg = "The {0} need about {1} GB of VRAM, but only {2} GB is free right now.`r`n`r`nWithout CPU offload the engine will likely run out of GPU memory and stop before producing an image.`r`n`r`nEnable CPU offload and generate now? It keeps the model weights in system RAM (saves VRAM, may be slower). You can turn it off again in Generation options > Speed & memory." -f $pfWhat, $pfPlanned, $pfFree
                         $pfChoice = [System.Windows.Forms.MessageBox]::Show($pfOwner, $pfMsg, 'Generation may not fit in VRAM', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning)
                         if ($pfChoice -eq [System.Windows.Forms.DialogResult]::Yes) {
                             $script:Settings.OffloadToCpu = '1'
@@ -9897,7 +10174,7 @@ $speedScale = 0.0
         $gpuNameEst = ''; try { $g0est = @($script:Inventory | Where-Object { -not $_.IsVirtual } | Select-Object -First 1); if ($g0est) { $gpuNameEst = [string]$g0est.Name } } catch {}
         $script:GenState.PowerEstimateW = Get-SgPowerEstimateWatts (Get-SgGpuTdp $gpuNameEst)
         try {
-            $bmEst = Get-SgBenchmarkEstimate ([int]$Job.Width) ([int]$Job.Height) ([string]$Job.SpeedMode) ([int]$Job.Steps) ($null -ne $Job.InitImage)
+            $bmEst = Get-SgBenchmarkEstimate ([int]$Job.Width) ([int]$Job.Height) ([string]$Job.SpeedMode) ([int]$Job.Steps) ($null -ne $Job.InitImage) ([bool]($null -ne $Job.ReferenceImage))
             if ($bmEst) {
                 $script:GenState['PredictedPerImage'] = [double]$bmEst.Sec
             }
@@ -9994,7 +10271,7 @@ $speedScale = 0.0
         }
         $imgW=0; $imgH=0
         try { $img=[System.Drawing.Image]::FromFile($selFile); $imgW=$img.Width; $imgH=$img.Height; $img.Dispose() } catch {}
-        $prompt=''; $promptLockedNote=''; $neg=''
+        $prompt=''; $promptLockedNote=''; $neg=''; $negLockedNote=''
         $lines=New-Object System.Collections.Generic.List[string]
         $lines.Add(('File: ' + [System.IO.Path]::GetFileName($selFile)))
         if($imgW -gt 0){ $lines.Add(('Size: ' + $imgW + ' x ' + $imgH)) }
@@ -10013,7 +10290,9 @@ $speedScale = 0.0
                 if ($sc.SpeedMode) { $speedLine=('Speed mode: ' + [string]$sc.SpeedMode) }
                 if ($sc.UpscaledFrom) { $speedLine+=(' (rendered small, enlarged: ' + [string]$sc.UpscaledFrom + ')') }
                 if ($speedLine) { $lines.Add($speedLine) }
-                if ($sc.InitImage) {
+                if ($sc.ReferenceImage) {
+                    $lines.Add(('Origin: reference edit of ' + [string]$sc.ReferenceImage + ' (face, identity and framing kept; prompt described the change)'))
+                } elseif ($sc.InitImage) {
                     if ($sc.InitMask) {
                         if ($sc.InitMaskMode -eq 'subject') {
                             $lines.Add(('Origin: inpaint of ' + [string]$sc.InitImage + ' (mask ' + [string]$sc.InitMask + ', strength ' + $(if($sc.InitStrength){[string]$sc.InitStrength}else{'?'}) + ', subject CHANGED, rest kept)'))
@@ -10051,6 +10330,13 @@ $speedScale = 0.0
                     if (-not $script:HistoryLocked -and $script:HistoryPassphrase) {
                         try { $np = Unprotect-SgPayload ([string]$sc.NegativePromptProtected) $script:HistoryPassphrase; if ($np) { $neg=[string]$np } } catch {}
                     }
+                    if (-not $neg) { $negLockedNote='(encrypted - enter your history code in Sootglass to see the negative prompt)' }
+                } elseif ($sc.NegativePrompt) {
+                    # v0.3.47 fix (user: 'negative prompt is set, but image info
+                    # says (none)'): with no history code the sidecar stores a
+                    # PLAIN NegativePrompt, and this reader only looked at the
+                    # encrypted field. Read the plain field too.
+                    $neg=[string]$sc.NegativePrompt
                 }
             } catch {
                 $lines.Add('Info file could not be read: ' + $_.Exception.Message)
@@ -10064,7 +10350,7 @@ $speedScale = 0.0
         $lp=New-Object System.Windows.Forms.Label; $lp.Text='Prompt used for this image'; $lp.Location=New-Object System.Drawing.Point(12,10); $lp.Size=New-Object System.Drawing.Size(400,18); $lp.ForeColor=[System.Drawing.Color]::FromArgb(145,161,185); $g.Controls.Add($lp)
         $pBox=New-Object System.Windows.Forms.TextBox; $pBox.AccessibleName='Prompt used for this image'; $pBox.TabIndex=0; $pBox.Multiline=$true; $pBox.ReadOnly=$true; $pBox.ScrollBars='Vertical'; $pBox.WordWrap=$true; $pBox.Text=$(if($prompt){$prompt}else{$promptLockedNote}); $pBox.Location=New-Object System.Drawing.Point(12,30); $pBox.Size=New-Object System.Drawing.Size(620,120); $pBox.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $pBox.ForeColor=$cText; $pBox.BorderStyle='FixedSingle'; $g.Controls.Add($pBox)
         $ln=New-Object System.Windows.Forms.Label; $ln.Text='Negative prompt'; $ln.Location=New-Object System.Drawing.Point(12,158); $ln.Size=New-Object System.Drawing.Size(400,18); $ln.ForeColor=[System.Drawing.Color]::FromArgb(145,161,185); $g.Controls.Add($ln)
-        $nBox=New-Object System.Windows.Forms.TextBox; $nBox.AccessibleName='Negative prompt'; $nBox.TabIndex=1; $nBox.Multiline=$true; $nBox.ReadOnly=$true; $nBox.ScrollBars='Vertical'; $nBox.WordWrap=$true; $nBox.Text=$(if($neg){$neg}else{'(none)'}); $nBox.Location=New-Object System.Drawing.Point(12,178); $nBox.Size=New-Object System.Drawing.Size(620,48); $nBox.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $nBox.ForeColor=$cText; $nBox.BorderStyle='FixedSingle'; $g.Controls.Add($nBox)
+        $nBox=New-Object System.Windows.Forms.TextBox; $nBox.AccessibleName='Negative prompt'; $nBox.TabIndex=1; $nBox.Multiline=$true; $nBox.ReadOnly=$true; $nBox.ScrollBars='Vertical'; $nBox.WordWrap=$true; $nBox.Text=$(if($neg){$neg}elseif($negLockedNote){$negLockedNote}else{'(none)'}); $nBox.Location=New-Object System.Drawing.Point(12,178); $nBox.Size=New-Object System.Drawing.Size(620,48); $nBox.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $nBox.ForeColor=$cText; $nBox.BorderStyle='FixedSingle'; $g.Controls.Add($nBox)
         $ls=New-Object System.Windows.Forms.Label; $ls.Text='Settings and origin (also stored in the metadata subfolder of the output folder)'; $ls.Location=New-Object System.Drawing.Point(12,234); $ls.Size=New-Object System.Drawing.Size(560,18); $ls.ForeColor=[System.Drawing.Color]::FromArgb(145,161,185); $g.Controls.Add($ls)
         $sBox=New-Object System.Windows.Forms.TextBox; $sBox.AccessibleName='Image settings and origin'; $sBox.TabIndex=2; $sBox.Multiline=$true; $sBox.ReadOnly=$true; $sBox.ScrollBars='Vertical'; $sBox.Text=($lines -join "`r`n"); $sBox.Location=New-Object System.Drawing.Point(12,254); $sBox.Size=New-Object System.Drawing.Size(620,190); $sBox.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $sBox.ForeColor=$cText; $sBox.BorderStyle='FixedSingle'; $g.Controls.Add($sBox)
         $copyBtn=New-Object System.Windows.Forms.Button; $copyBtn.AccessibleName='Copy image prompt to clipboard'; $copyBtn.TabIndex=3; $copyBtn.Text='Copy prompt'
@@ -10170,30 +10456,42 @@ $speedScale = 0.0
         # is composed (it used to be read further down, so at steering time
         # $initImage was still null and the steering text never reached the
         # prompt - the engine got the init image but an unguided prompt).
-        $initImage=$null; $initStrength=0.45; $initMask=$null
+        $initImage=$null; $initStrength=0.45; $initMask=$null; $initMaskMode=$null
+        $referenceImage=$null
         if($script:SgLayoutInit -and $script:SgLayoutInit.Path){
-            $initAbs=Get-AbsoluteAppPath ([string]$script:SgLayoutInit.Path)
-            if(Test-Path -LiteralPath $initAbs -PathType Leaf){
-                $initImage=$initAbs; $initStrength=0.45
-                try { $initStrength=[double]$script:SgLayoutInit.Strength } catch {}
-                if($initStrength -lt 0.05){ $initStrength=0.05 }; if($initStrength -gt 0.95){ $initStrength=0.95 }
-                # v0.3.46 INPAINT: a saved mask (white = repaint, black =
-                # keep) turns the layout into a true inpaint job. MaskMode:
-                # 'subject' = repaint the subject box (change the subject),
-                # 'background' = repaint everything outside the subject box.
-                # Older armed layouts without a mode used background-keep.
-                $maskRel=[string]$script:SgLayoutInit.Mask
-                $initMaskMode='background'
-                if($script:SgLayoutInit.MaskMode){ $initMaskMode=[string]$script:SgLayoutInit.MaskMode }
-                if($maskRel){
-                    $maskAbs=Get-AbsoluteAppPath $maskRel
-                    if(Test-Path -LiteralPath $maskAbs -PathType Leaf){ $initMask=$maskAbs }
-                    elseif($initMaskMode -ne 'all'){ $initMaskMode=$null }
-                } elseif($initMaskMode -ne 'all' -and $initMaskMode -ne 'direct'){ $initMaskMode=$null }
+            $layoutAbs=Get-AbsoluteAppPath ([string]$script:SgLayoutInit.Path)
+            $layoutMode=[string]$script:SgLayoutInit.MaskMode
+            if(Test-Path -LiteralPath $layoutAbs -PathType Leaf){
+                if($layoutMode -eq 'reference'){
+                    # v0.3.48 REFERENCE EDIT: -r, not -i. No strength, no
+                    # mask, no pixel-exact restore: the engine uses the
+                    # reference latents and the prompt describes the change.
+                    # --llm_vision is deliberately not required (CLI-verified);
+                    # the engine's text-only conditioning note is informational.
+                    $referenceImage=$layoutAbs
+                    try { $log.AppendText("`r`nReference edit: passing the composed picture with -r; the prompt describes the change. No init strength or mask is used.") } catch {}
+                } else {
+                    $initImage=$layoutAbs; $initStrength=0.45
+                    try { $initStrength=[double]$script:SgLayoutInit.Strength } catch {}
+                    if($initStrength -lt 0.05){ $initStrength=0.05 }; if($initStrength -gt 0.95){ $initStrength=0.95 }
+                    # v0.3.46 INPAINT: a saved mask (white = repaint, black =
+                    # keep) turns the layout into a true inpaint job. MaskMode:
+                    # 'subject' = repaint the subject box (change the subject),
+                    # 'background' = repaint everything outside the subject box.
+                    # Older armed layouts without a mode used background-keep.
+                    $maskRel=[string]$script:SgLayoutInit.Mask
+                    $initMaskMode='background'
+                    if($script:SgLayoutInit.MaskMode){ $initMaskMode=[string]$script:SgLayoutInit.MaskMode }
+                    if($maskRel){
+                        $maskAbs=Get-AbsoluteAppPath $maskRel
+                        if(Test-Path -LiteralPath $maskAbs -PathType Leaf){ $initMask=$maskAbs }
+                        elseif($initMaskMode -ne 'all'){ $initMaskMode=$null }
+                    } elseif($initMaskMode -ne 'all' -and $initMaskMode -ne 'direct'){ $initMaskMode=$null }
+                }
             } else {
                 # Qwen audit finding 11: say so - a missing layout file used
                 # to degrade the run to plain txt2img with no message.
-                try { $log.AppendText("`r`nLayout: the armed init image file is missing - the batch runs as a plain text-to-image.") } catch {}
+                try { $log.AppendText("`r`nLayout: the armed init or reference image file is missing - the batch runs as a plain text-to-image.") } catch {}
                 $script:SgLayoutInit=$null; Update-SgLayoutLabel
             }
         }
@@ -10280,7 +10578,7 @@ $speedScale = 0.0
         $negPrompt=[string]$script:Settings.NegativePrompt
         $samplingMethod=$null; if([string]$script:Settings.SamplingMethod -and [string]$script:Settings.SamplingMethod -ne 'Default (model)'){ $samplingMethod=[string]$script:Settings.SamplingMethod }
         $scheduler=$null; if([string]$script:Settings.Scheduler -and [string]$script:Settings.Scheduler -ne 'Default (model)'){ $scheduler=[string]$script:Settings.Scheduler }
-        $job=[pscustomobject]@{Engine=$enginePath;Root=$script:AppRoot;Backend=[string]$script:Settings.Backend;Diffusion=$paths[1];Llm=$paths[2];Vae=$paths[3];Tokenizer=$paths[4];OutputPath=$outPath;Steps=$st;Cfg=$cf;Width=$wi;Height=$he;Count=$n;Seed=$baseSeed;Prompt=$generationPrompt;GpuIndex=$gpuIndex;SpeedMode=$speedMode;InitImage=$initImage;InitStrength=$initStrength;InitMask=$initMask;InitMaskMode=$initMaskMode;Pass2Prompt=$pass2Prompt;InitMask2=$initMask2;NegativePrompt=$negPrompt;SamplingMethod=$samplingMethod;Scheduler=$scheduler}
+        $job=[pscustomobject]@{Engine=$enginePath;Root=$script:AppRoot;Backend=[string]$script:Settings.Backend;Diffusion=$paths[1];Llm=$paths[2];Vae=$paths[3];Tokenizer=$paths[4];OutputPath=$outPath;Steps=$st;Cfg=$cf;Width=$wi;Height=$he;Count=$n;Seed=$baseSeed;Prompt=$generationPrompt;GpuIndex=$gpuIndex;SpeedMode=$speedMode;InitImage=$initImage;InitStrength=$initStrength;InitMask=$initMask;InitMaskMode=$initMaskMode;ReferenceImage=$referenceImage;Pass2Prompt=$pass2Prompt;InitMask2=$initMask2;NegativePrompt=$negPrompt;SamplingMethod=$samplingMethod;Scheduler=$scheduler}
         $generate.Enabled=$false;$cancel.Enabled=$true;$btnPause.Enabled=$true;$btnPause.Text='Pause';$btnSkip.Enabled=$true;$log.Clear();$status.Text='Starting engine...';Start-SgGeneration -Job $job
     })
     $cancel.Add_Click({
