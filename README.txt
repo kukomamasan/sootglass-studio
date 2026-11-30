@@ -1,4 +1,4 @@
-﻿SOOTGLASS STUDIO (v0.3.50)
+﻿SOOTGLASS STUDIO (v0.3.51)
 ===========================
 Generate images with the open MOSS-Image model on your own computer - with
 one download, one window, and zero command line.
@@ -112,7 +112,10 @@ installing an app - and as private as keeping a diary.
    lost engine file without downloading. The engine panel names every build
    the same way (master-1148-58d1126), shows what actually changed in a
    release, and lets you go back to a build you already have without
-   downloading anything. App updates verify the ZIP's SHA-256 digest
+   downloading anything. Every engine download also installs the small CPU
+   and Vulkan fallback builds automatically, so a broken GPU driver still
+   has a way to render. The install dialog locks itself in place while the
+   install runs. App updates verify the ZIP's SHA-256 digest
    before installing and keep your config, models and images.
 
 ____________________________________________________________________________
@@ -157,6 +160,9 @@ ____________________________________________________________________________
  - Quality defaults follow the model guidance: 50 steps, CFG 3, sizes in
    multiples of 16. JSON layout prompts use centered yxyx boxes and skip the
    style prefix.
+ - Very short prompts (under about 15 characters) automatically get a small
+   quality block appended (detail, focus, composition) - a lazy prompt still
+   inherits the treatment. Longer prompts are sent exactly as typed.
  - 17 visual styles, negative prompt, safe mode (local prompt gate, opt-out)
    and an optional exact-command-line log are all in the Generation dialog.
  - Speed & memory extras: SageAttention, EasyCache (1.3-1.6x faster), VAE

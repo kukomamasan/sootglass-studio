@@ -37,7 +37,12 @@ if(-not $SgHiddenConsole -and $env:SGSG_SHOW_CONSOLE -ne '1' -and $env:SGSG_HIDD
                 # the console window, so a hidden console (SW_HIDE) makes
                 # Sootglass's own window invisible as well. A minimized console
                 # keeps the black box off the desktop and the window visible.
-                Start-Process -FilePath $sgExe -ArgumentList '-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-STA','-File',$sgSelf,'-SgHiddenConsole' -WindowStyle Minimized | Out-Null
+                # v0.3.50: Quote-ProcessArgument here - Start-Process does NOT
+                # quote ArgumentList elements, so a space in the install path
+                # ('F:\Moss v2') split the -File argument and the relaunched
+                # copy died with "file does not have a .ps1 extension". Only
+                # installs with a space in the folder name ever hit this.
+                Start-Process -FilePath $sgExe -ArgumentList '-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-STA','-File',(Quote-ProcessArgument $sgSelf),'-SgHiddenConsole' -WindowStyle Minimized | Out-Null
                 exit 0
             }
         }
@@ -45,8 +50,16 @@ if(-not $SgHiddenConsole -and $env:SGSG_SHOW_CONSOLE -ne '1' -and $env:SGSG_HIDD
 }
 $script:SgCompileTemp = $null
 try {
+    # v0.3.50 fix (user: 'not enough space on drive X? why is it picking
+    # X?'): the small agent scratch SSD on X: was tried FIRST here, which
+    # silently moved the WHOLE app temp - engine update staging, model
+    # downloads, backup restores - onto that 16 GB drive; the updater
+    # then correctly refused with 'not enough free disk space' on X:.
+    # This redirect only exists to keep the compiler's scratch dll out
+    # of the AV-watched Windows temp - the app folder's own tmp does
+    # that job. If it is unwritable (read-only install folder), TEMP
+    # stays the Windows default (previous behavior).
     $sgTempCandidates = @()
-    if(Test-Path -LiteralPath 'X:\'){ $sgTempCandidates += 'X:\deepai-tmp\temp' }
     $sgTempCandidates += (Join-Path $script:AppRoot 'tmp')
     foreach($sgCand in $sgTempCandidates){
         try { if(-not (Test-Path -LiteralPath $sgCand)){ New-Item -ItemType Directory -Path $sgCand -Force | Out-Null } } catch { continue }
@@ -58,10 +71,10 @@ try {
 # any UI appears), so the password prompt and every window run without a
 # visible console. Startup problems still surface: a top-level try/catch
 # shows a message box and writes a log file.
-$script:AppVersion = '0.3.50'
+$script:AppVersion = '0.3.51'
 $script:ConfigDir = Join-Path $script:AppRoot 'config'
 $script:ConfigFile = Join-Path $script:ConfigDir 'settings.json'
-$script:Settings = [ordered]@{ Backend = 'Auto'; BackendSelectionSaved = $false; EnginePath = (Join-Path $script:AppRoot 'bin\sd-cli.exe'); HardwareSetupComplete = $false; ImageStyle = 'Photorealistic'; PreferredGpuIndex = -1; PreferredGpuName = ''; ShowEngineCommandLine = '1'; SafeMode = $false; PowerSaver = 'Off'; KeepRestore = 'Full' }
+$script:Settings = [ordered]@{ Backend = 'Auto'; BackendSelectionSaved = $false; EnginePath = (Join-Path $script:AppRoot 'bin\sd-cli.exe'); HardwareSetupComplete = $false; ImageStyle = 'Photorealistic'; PreferredGpuIndex = -1; PreferredGpuName = ''; ShowEngineCommandLine = '1'; SafeMode = $false; PowerSaver = 'Off'; KeepRestore = 'Full'; SetupDialogSeen = $false }
 $script:HistoryPassphrase = $null
 # POWER SAVER (v0.2.5): top-level setter because menu click handlers run in
 # closures where '$script:' may not reach the app scope (same rule the GPU
@@ -69,7 +82,9 @@ $script:HistoryPassphrase = $null
 function Set-SgPowerSaver([string]$Mode) {
     if (@('Off','Gentle','Max saving') -notcontains $Mode) { $Mode = 'Off' }
     $script:Settings.PowerSaver = $Mode
-    Save-Settings
+    # v0.3.50: best-effort with a logged failure - this also runs during
+    # STARTUP, and an unwrapped throw there (read-only folder) killed the app.
+    try { Save-Settings } catch { try { [void](Write-SgErrorLog 'Settings save failed (power saver)' ($_.Exception.Message)) } catch {} }
 }
 $script:HistoryLocked = $false
 $script:LockedHistoryEnvelope = $null
@@ -251,15 +266,38 @@ function Get-SgHistoryPassphrase([bool]$Create,[string]$Purpose='history',[Syste
     # A call site that passes $null (older code did) would render the sentence
     # with a missing word ('Enter the  code.') - fall back to 'history'.
     if([string]::IsNullOrWhiteSpace($Purpose)){ $Purpose='history' }
+    # v0.3.50: restyled to match the setup/generator theme (header bar, larger
+    # title, wider fields) instead of the old plain gray-looking box.
     $dialog = New-Object System.Windows.Forms.Form
     $dialog.Text = if ($Create) { "Set $Purpose code" } else { "Enter $Purpose code" }
-    $dialog.ClientSize = New-Object System.Drawing.Size(440,220); $dialog.Font=New-Object System.Drawing.Font('Segoe UI',9); $dialog.BackColor=[System.Drawing.Color]::FromArgb(18,22,31); $dialog.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $dialog.StartPosition='CenterParent'; $dialog.FormBorderStyle='FixedDialog'; $dialog.MaximizeBox=$false; $dialog.MinimizeBox=$false
-    $label = New-Object System.Windows.Forms.Label; $label.Text = if ($Create) { "Choose a 4 to 16 character $Purpose code. Letters, numbers and symbols are allowed." } else { "Enter the $Purpose code." }; $label.Location=New-Object System.Drawing.Point(16,14); $label.Size=New-Object System.Drawing.Size(404,42); $dialog.Controls.Add($label)
-    $first = New-Object System.Windows.Forms.TextBox; $first.Location=New-Object System.Drawing.Point(18,62); $first.Size=New-Object System.Drawing.Size(404,25); $first.AccessibleName="$Purpose code"; $first.TabIndex=0; $first.BackColor=[System.Drawing.Color]::FromArgb(24,30,42); $first.ForeColor=$dialog.ForeColor; $first.BorderStyle='FixedSingle'; $first.UseSystemPasswordChar=$true; $dialog.Controls.Add($first)
+    $dialog.ClientSize = if ($Create) { New-Object System.Drawing.Size(500,268) } else { New-Object System.Drawing.Size(500,200) }
+    $dialog.Font=New-Object System.Drawing.Font('Segoe UI',9); $dialog.BackColor=[System.Drawing.Color]::FromArgb(18,22,31); $dialog.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $dialog.StartPosition='CenterParent'; $dialog.FormBorderStyle='FixedDialog'; $dialog.MaximizeBox=$false; $dialog.MinimizeBox=$false
+    $head=New-Object System.Windows.Forms.Panel; $head.Dock='Top'; $head.Height=if ($Create) { 40 } else { 34 }; $head.BackColor=[System.Drawing.Color]::FromArgb(25,32,45); $dialog.Controls.Add($head)
+    $headTitle=New-Object System.Windows.Forms.Label; $headTitle.Text=if ($Create) { "SET $Purpose CODE" } else { "ENTER $purpose CODE" }; $headTitle.Text=$headTitle.Text.ToUpper(); $headTitle.Font=New-Object System.Drawing.Font('Segoe UI Semibold',10,[System.Drawing.FontStyle]::Bold); $headTitle.ForeColor=[System.Drawing.Color]::FromArgb(142,158,181); $headTitle.AutoSize=$true; $headTitle.Location=New-Object System.Drawing.Point(16,8); $head.Controls.Add($headTitle)
+    $label = New-Object System.Windows.Forms.Label; $label.Text = if ($Create) { "Choose a 4 to 16 character $Purpose code. Letters and numbers in ANY language are fine (æøå, 中文, ...). Not allowed: spaces and invisible characters." } else { "Enter the $Purpose code." }; $labelTopY = if ($Create) { 52 } else { 44 }; $label.Location=New-Object System.Drawing.Point(18,$labelTopY); $label.Size=New-Object System.Drawing.Size(464,42); $dialog.Controls.Add($label)
+    $first = New-Object System.Windows.Forms.TextBox; $firstY = if ($Create) { 100 } else { 92 }; $first.Location=New-Object System.Drawing.Point(18,$firstY); $first.Size=New-Object System.Drawing.Size(464,25); $first.AccessibleName="$Purpose code"; $first.TabIndex=0; $first.BackColor=[System.Drawing.Color]::FromArgb(24,30,42); $first.ForeColor=$dialog.ForeColor; $first.BorderStyle='FixedSingle'; $first.UseSystemPasswordChar=$true; $dialog.Controls.Add($first)
     $confirm = $null
-    if ($Create) { $confirmLabel=New-Object System.Windows.Forms.Label; $confirmLabel.Text='Confirm code'; $confirmLabel.Location=New-Object System.Drawing.Point(18,91); $confirmLabel.Size=New-Object System.Drawing.Size(150,18); $dialog.Controls.Add($confirmLabel); $confirm = New-Object System.Windows.Forms.TextBox; $confirm.Location=New-Object System.Drawing.Point(18,111); $confirm.Size=New-Object System.Drawing.Size(404,25); $confirm.AccessibleName="Confirm $Purpose code"; $confirm.TabIndex=1; $confirm.BackColor=$first.BackColor; $confirm.ForeColor=$first.ForeColor; $confirm.BorderStyle='FixedSingle'; $confirm.UseSystemPasswordChar=$true; $dialog.Controls.Add($confirm) }
-    $ok=New-Object System.Windows.Forms.Button; $ok.Text='Continue'; $ok.Location=New-Object System.Drawing.Point(186,166); $ok.Size=New-Object System.Drawing.Size(112,34); $ok.TabIndex=2; $ok.FlatStyle='Flat'; $ok.BackColor=[System.Drawing.Color]::FromArgb(45,112,173); $ok.ForeColor=[System.Drawing.Color]::White; $ok.DialogResult=[System.Windows.Forms.DialogResult]::OK; $dialog.Controls.Add($ok)
-    $cancel=New-Object System.Windows.Forms.Button; $cancel.Text='Cancel'; $cancel.Location=New-Object System.Drawing.Point(310,166); $cancel.Size=New-Object System.Drawing.Size(112,34); $cancel.TabIndex=3; $cancel.FlatStyle='Flat'; $cancel.BackColor=[System.Drawing.Color]::FromArgb(38,48,65); $cancel.ForeColor=$dialog.ForeColor; $cancel.DialogResult=[System.Windows.Forms.DialogResult]::Cancel; $dialog.Controls.Add($cancel); $dialog.AcceptButton=$ok; $dialog.CancelButton=$cancel
+    if ($Create) { $confirmLabel=New-Object System.Windows.Forms.Label; $confirmLabel.Text='Confirm code'; $confirmLabel.Location=New-Object System.Drawing.Point(18,132); $confirmLabel.Size=New-Object System.Drawing.Size(150,18); $dialog.Controls.Add($confirmLabel); $confirm = New-Object System.Windows.Forms.TextBox; $confirm.Location=New-Object System.Drawing.Point(18,152); $confirm.Size=New-Object System.Drawing.Size(464,25); $confirm.AccessibleName="Confirm $Purpose code"; $confirm.TabIndex=1; $confirm.BackColor=$first.BackColor; $confirm.ForeColor=$first.ForeColor; $confirm.BorderStyle='FixedSingle'; $confirm.UseSystemPasswordChar=$true; $dialog.Controls.Add($confirm) }
+    # v0.3.50: live strength hint while typing (create mode only). The crypto
+    # is PBKDF2-SHA512 250k + AES-256, so the ONLY realistic weakness is a
+    # memorable code - show the user what their code costs to brute force.
+    $sgStrength = $null
+    if ($Create) {
+        $sgStrength=New-Object System.Windows.Forms.Label; $sgStrength.Location=New-Object System.Drawing.Point(18,184); $sgStrength.Size=New-Object System.Drawing.Size(464,36); $sgStrength.ForeColor=[System.Drawing.Color]::FromArgb(145,161,185); $dialog.Controls.Add($sgStrength)
+        $first.Add_TextChanged({
+            $t=[string]$first.Text; $n=$t.Length
+            $classes=0; if($t -cmatch '[a-z]'){$classes++}; if($t -cmatch '[A-Z]'){$classes++}; if($t -match '[0-9]'){$classes++}; if($t -notmatch '[a-zA-Z0-9]'){$classes++}
+            $alpha=@('','lowercase only','two character types','three character types','full keyboard')[$classes]
+            if($n -eq 0){ $msg='Optional. Longer = stronger; 12+ mixed characters is uncrackable.'; $col=[System.Drawing.Color]::FromArgb(145,161,185) }
+            elseif($n -lt 8){ $msg=("Short ($n characters, $alpha) - guessed fast. Aim for 12+ mixed characters. (No liability if someone cracks it in 2 minutes - the AI that wrote this says so.)"); $col=[System.Drawing.Color]::FromArgb(255,140,110) }
+            elseif($n -lt 12){ $msg=("Okay ($n characters, $alpha) - decent, but 12+ mixed characters would be safer."); $col=[System.Drawing.Color]::FromArgb(255,214,102) }
+            elseif($n -lt 16){ $msg=("Strong ($n characters, $alpha) - a GPU farm would be at it for tens of thousands of years."); $col=[System.Drawing.Color]::FromArgb(140,220,150) }
+            else { $msg=("Excellent ($n characters, $alpha) - brute-forcing this outlives the universe. :-)"); $col=[System.Drawing.Color]::FromArgb(140,220,150) }
+            $sgStrength.Text=$msg; $sgStrength.ForeColor=$col
+        }.GetNewClosure())
+    }
+    $ok=New-Object System.Windows.Forms.Button; $ok.Text='Continue'; $btnY = if ($Create) { 222 } else { 150 }; $ok.Location=New-Object System.Drawing.Point(200,$btnY); $ok.Size=New-Object System.Drawing.Size(130,34); $ok.TabIndex=2; $ok.FlatStyle='Flat'; $ok.BackColor=[System.Drawing.Color]::FromArgb(45,112,173); $ok.ForeColor=[System.Drawing.Color]::White; $ok.DialogResult=[System.Windows.Forms.DialogResult]::OK; $dialog.Controls.Add($ok)
+    $cancel=New-Object System.Windows.Forms.Button; $cancel.Text='Cancel'; $cancel.Location=New-Object System.Drawing.Point(352,$btnY); $cancel.Size=New-Object System.Drawing.Size(130,34); $cancel.TabIndex=3; $cancel.FlatStyle='Flat'; $cancel.BackColor=[System.Drawing.Color]::FromArgb(38,48,65); $cancel.ForeColor=$dialog.ForeColor; $cancel.DialogResult=[System.Windows.Forms.DialogResult]::Cancel; $dialog.Controls.Add($cancel); $dialog.AcceptButton=$ok; $dialog.CancelButton=$cancel
     # The code field must be ready for typing the moment the dialog appears.
     # Windows can take the foreground back right after the dialog's own Shown
     # event (startup without an owner window, or the parent activating), so a
@@ -287,6 +325,17 @@ function Get-SgHistoryPassphrase([bool]$Create,[string]$Purpose='history',[Syste
             if ($first.Text.Length -lt 4 -or $first.Text.Length -gt $maxLength) {
                 $limit = if ($Create) { '4 to 16' } else { '4 to 64 (older codes may be longer)' }
                 [System.Windows.Forms.MessageBox]::Show("Use $limit characters.",'Password length') | Out-Null
+                continue
+            }
+            # v0.3.50: any language's letters and digits are allowed (a Chinese
+            # user's keyboard keeps working for Chinese; æøå and Cyrillic too).
+            # Rejected: SPACES and invisible/separator/format characters - those
+            # look right but never match, especially through IME input.
+            # ENTER mode stays permissive: legacy codes must still open.
+            $sgBadChar = [regex]::Match($first.Text,'[^\p{L}\p{Nd}!@#$%^&*()\-_=+\[\]{};:''",.<>/\\|`~?+]')
+            if ($Create -and $sgBadChar.Success) {
+                $shown = if ($sgBadChar.Value -match '\s') { 'a space or invisible character' } else { ('"' + $sgBadChar.Value + '"') }
+                [System.Windows.Forms.MessageBox]::Show(("$shown is not allowed. Use letters and numbers in ANY language (no spaces or invisible characters), plus these symbols:`r`n!@#`$%^&*()-_=+[]{};:'`",.<>/\|`~?+"),'Character not allowed') | Out-Null
                 continue
             }
             if ($Create -and $first.Text -cne $confirm.Text) { [System.Windows.Forms.MessageBox]::Show('The passwords do not match.','Check password') | Out-Null; continue }
@@ -405,6 +454,9 @@ function Reset-SgHistoryPassword([System.Windows.Forms.Form]$Owner=$null) {
 function Disable-SgHistoryPassword {
     $answer=[System.Windows.Forms.MessageBox]::Show('The existing encrypted history cannot be unlocked without its code and will be deleted. Future recent prompts will be saved in plain text in settings.json. Turn off the code and continue?','Turn off history code',[System.Windows.Forms.MessageBoxButtons]::YesNo,[System.Windows.Forms.MessageBoxIcon]::Warning)
     if($answer -ne [System.Windows.Forms.DialogResult]::Yes){return $false}
+    # v0.3.50: turning the code off is an explicit choice - remember it so the
+    # first-run jump never pops the creation dialog again for this decision.
+    $script:Settings.HistoryPromptAsked = $true
     $script:HistoryPassphrase=$null
     $script:HistoryPasswordVerifier=$null
     $script:HistoryLocked=$false
@@ -419,6 +471,8 @@ function Disable-SgHistoryPassword {
 function Disable-SgHistory {
     $answer=[System.Windows.Forms.MessageBox]::Show('This permanently deletes saved prompt history and stops Sootglass from storing future prompts. Continue?','Turn off prompt history',[System.Windows.Forms.MessageBoxButtons]::YesNo,[System.Windows.Forms.MessageBoxIcon]::Warning)
     if($answer -ne [System.Windows.Forms.DialogResult]::Yes){return $false}
+    # v0.3.50: same as above - an explicit no is a decision, not 'never asked'.
+    $script:Settings.HistoryPromptAsked = $true
     $script:HistoryEnabled=$false
     $script:HistoryLocked=$false
     $script:LockedHistoryEnvelope=$null
@@ -549,9 +603,34 @@ function Get-GpuInventory {
             $isVirtual = $false
             if ($hay -match '(?i)virtual|indirect display|remote display|parsec|spacedesk|usb display|displaylink|mirage|idd') { $isVirtual = $true }
             # Hyper-V/VMware virtual graphics are reported as virtual adapters; keep them visible.
+            # v0.3.50: tell a card running on the MICROSOFT FALLBACK driver
+            # apart from one with the vendor's real driver, for every vendor.
+            # DriverProviderName is often EMPTY (WMI quirk on some machines),
+            # so the reliable signals are DriverVersion and InfFilename:
+            #   vendor driver -> 32.0.15.xxxx (NVIDIA 561.09 numbering) from an
+            #                    oemNN.inf installed by the vendor setup
+            #   MS fallback   -> 10.0.x.x (the OS build) from BasicDisplay.inf
+            # The fallback driver can display the desktop but has no compute
+            # (no CUDA/HIP/SYCL) and is badly optimized for 3D.
+            $drvProvider = [string]$c.DriverProviderName
+            $drvVersion = [string]$c.DriverVersion
+            $drvInf = [string]$c.InfFilename
+            $isFallbackDriver = $false
+            if ($drvInf -match '(?i)basicdisplay|^display\.inf') { $isFallbackDriver = $true }
+            elseif ($drvVersion -match '^10\.0\.' -and $drvProvider -match '(?i)^microsoft$') { $isFallbackDriver = $true }
             $kind = if ($isVirtual) { 'Virtual display adapter' } elseif ($vendor -ne 'Unknown') { 'Physical/vendor adapter (compute capability not yet verified)' } else { 'Unclassified display adapter' }
+            $drvFixHint = ''
+            if (-not $isVirtual -and $isFallbackDriver -and $vendor -ne 'Unknown') {
+                $installHint = switch ($vendor) { 'NVIDIA' { 'install the NVIDIA driver from nvidia.com (Game Ready or Studio)' } 'AMD' { 'install the AMD driver from amd.com' } 'Intel' { 'install the driver from intel.com (the Windows Update driver often lacks GPU compute)' } default { 'install the vendor driver' } }
+                $drvFixHint = switch ($vendor) { 'NVIDIA' { 'nvidia.com (Game Ready or Studio driver)' } 'AMD' { 'amd.com' } 'Intel' { 'intel.com' } default { "the $vendor website" } }
+                $kind = "!! WINDOWS BASIC DISPLAY DRIVER - NOT YOUR $vendor DRIVER !!  No GPU compute, badly optimized. Sootglass cannot generate on this card until you $installHint. Windows only installs this fallback so the desktop works."
+            } elseif (-not $isVirtual -and $vendor -ne 'Unknown' -and ($drvProvider -or $drvVersion)) {
+                $drvLabel = if ($drvProvider) { "$drvProvider $drvVersion" } else { $drvVersion }
+                $kind = "$vendor adapter (driver: $drvLabel)"
+            }
             $backend = switch ($vendor) { 'NVIDIA' { 'CUDA' } 'AMD' { 'HIP/ROCm or Vulkan' } 'Intel' { 'SYCL or Vulkan' } default { 'Manual check required' } }
-            $items += [pscustomobject]@{ Name=$name; Vendor=$vendor; Type=$kind; SuggestedBackend=$backend; PNPDeviceID=$pnp; IsVirtual=$isVirtual }
+            if (-not $isVirtual -and $isFallbackDriver) { $backend = 'Install the vendor driver first' }
+            $items += [pscustomobject]@{ Name=$name; Vendor=$vendor; Type=$kind; SuggestedBackend=$backend; PNPDeviceID=$pnp; IsVirtual=$isVirtual; DriverProvider=$drvProvider; DriverVersion=$drvVersion; FallbackDriver=$isFallbackDriver; DriverFixHint=$drvFixHint }
         }
     } catch { Write-Warning "Windows adapter query failed: $($_.Exception.Message)" }
 
@@ -567,8 +646,15 @@ function Get-GpuInventory {
     }
     foreach ($item in $items) {
         if ($item.Vendor -eq 'NVIDIA' -and -not $item.IsVirtual) {
-            if ($nvidiaCompute) { $item.Type = 'NVIDIA adapter (nvidia-smi compute driver detected)'; $item.SuggestedBackend = 'CUDA (verify engine build)' }
-            else { $item.Type = 'NVIDIA display adapter (compute driver not verified)'; $item.SuggestedBackend = 'CUDA only if driver/engine support it' }
+            if ($nvidiaCompute) {
+                # Decode the WDDM version to NVIDIA's own numbering: the LAST
+                # FIVE digits of the whole string, 32.0.16.2140 -> 62140 = 621.40.
+                $nvd = ([string]$item.DriverVersion -replace '\D','')
+                if ($nvd.Length -ge 5) { $five = $nvd.Substring($nvd.Length-5); $nvd = $five.Substring(0,3).TrimStart('0') + '.' + $five.Substring(3) } else { $nvd = '' }
+                $item.Type = "NVIDIA adapter (nvidia-smi compute driver detected$(if($nvd){"; driver: NVIDIA $nvd"}))"; $item.SuggestedBackend = 'CUDA (verify engine build)'
+            }
+            elseif ($item.FallbackDriver) { $item.SuggestedBackend = 'Install the NVIDIA driver first' }
+            else { $item.Type = "NVIDIA display adapter (compute driver not verified$(if($item.DriverVersion){'; driver: ' + $item.DriverVersion}))"; $item.SuggestedBackend = 'CUDA only if driver/engine support it' }
         }
     }
     # Return each adapter object through the pipeline. The unary comma here would
@@ -667,6 +753,35 @@ function Get-SgGpuScanResult {
 
 function Set-SgInventory($items) { $script:Inventory = @($items) }
 function Set-SgGpuScanDone { $script:GpuScanDone = $true }
+# v0.3.50: on 'automatic', do not blindly trust the engine's device 0.
+# CUDA sorts fastest-first so a dGPU usually wins, but a driver update or
+# CUDA_DEVICE_ORDER=PCI_BUS_ID in the environment can hand device 0 to an
+# iGPU. Resolve the biggest-VRAM physical NVIDIA card once via nvidia-smi
+# and pin it by UUID (UUID is immune to enumeration order). Failure or no
+# nvidia-smi = no pin, the engine keeps its own default. The resolved card
+# name is cached too, so the header subtitle can show what 'automatic'
+# actually picked.
+# DEFINED AT TOP LEVEL ON PURPOSE: the generator header reads it while the
+# window is being built - a definition nested LATER inside the generator
+# function was not yet created at that point (the header then silently
+# fell back and the picked card never showed).
+function Get-SgFastestCuda {
+    if ($script:SgFastestCudaCached) { return $script:SgFastestCudaCached }
+    $best = $null
+    try {
+        $out = & nvidia-smi '--query-gpu=uuid,memory.total,name' '--format=csv,noheader' 2>$null
+        foreach ($line in @($out)) {
+            $parts = [string]$line -split ','
+            if ($parts.Count -ge 3) {
+                $mem = 0
+                if ([int]::TryParse(([string]$parts[1] -replace '[^0-9]',''), [ref]$mem) -and ($null -eq $best -or $mem -gt $best.Mem)) { $best = [pscustomobject]@{ Uuid = ([string]$parts[0]).Trim(); Mem = $mem; Name = ([string]$parts[2]).Trim() } }
+            }
+        }
+    } catch {}
+    $script:SgFastestCudaCached = $best
+    return $script:SgFastestCudaCached
+}
+
 function Get-BackendRecommendation([object[]]$inventory) {
     $physical = @($inventory | Where-Object { -not $_.IsVirtual })
     $n = @($physical | Where-Object Vendor -eq 'NVIDIA').Count
@@ -693,7 +808,17 @@ $script:RecommendedBackend = Get-BackendRecommendation $script:Inventory
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "Sootglass Studio v$($script:AppVersion) | Hardware Setup"
-$form.ClientSize = New-Object System.Drawing.Size(884,680)
+# v0.3.50: compacted from 884x680 - same content, tighter rows, and it still
+# fits a 1366x768 laptop work area with room to spare.
+# The engine-executable row only appears when the saved engine file is
+# MISSING - normally it is found beside the app, so the window is smaller.
+# v0.3.50: the engine row is GONE from the dialog - a user with a missing
+# engine has nothing to browse for (the downloader fetches it), and a user
+# with the engine has no reason to see it. The controls still exist in
+# memory: the engine path lives in the settings and the downloader writes it.
+$sgFootY = 468
+$sgFormH = 514
+$form.ClientSize = New-Object System.Drawing.Size(760,$sgFormH)
 # Keep the four footer actions and selection rows clear at the minimum size.
 $form.MinimumSize = $form.Size
 $form.StartPosition = 'CenterScreen'
@@ -714,56 +839,96 @@ $header.Height=[Math]::Max(76,$sub.Bottom+14)
 
 $intro = New-Object System.Windows.Forms.Label
 $intro.Text='Detected adapters are listed below. Virtual display adapters remain visible, but are not treated as compute GPUs.'
-$intro.Location=New-Object System.Drawing.Point(24,94); $intro.Size=New-Object System.Drawing.Size(830,38); $intro.ForeColor=[System.Drawing.Color]::FromArgb(190,202,219)
+$intro.Location=New-Object System.Drawing.Point(24,88); $intro.Size=New-Object System.Drawing.Size(712,34); $intro.ForeColor=[System.Drawing.Color]::FromArgb(190,202,219)
 $form.Controls.Add($intro)
 
 $grid = New-Object System.Windows.Forms.DataGridView
-$grid.Location=New-Object System.Drawing.Point(24,137); $grid.Size=New-Object System.Drawing.Size(836,260)
+# 224 px tall: 4+ rows visible (more with plain names), so a machine with two
+# physical adapters plus virtual display drivers (3+ rows) never gets a scrollbar.
+$grid.Location=New-Object System.Drawing.Point(24,124); $grid.Size=New-Object System.Drawing.Size(712,224)
 $grid.Anchor='Top,Left,Right'; $grid.ReadOnly=$true; $grid.AllowUserToAddRows=$false; $grid.AllowUserToDeleteRows=$false
 $grid.AutoSizeColumnsMode='Fill'; $grid.RowHeadersVisible=$false; $grid.BackgroundColor=[System.Drawing.Color]::FromArgb(24,30,42)
 $grid.BorderStyle='None'; $grid.EnableHeadersVisualStyles=$false; $grid.ColumnHeadersDefaultCellStyle.BackColor=[System.Drawing.Color]::FromArgb(38,48,65)
 $grid.ColumnHeadersDefaultCellStyle.ForeColor=[System.Drawing.Color]::White; $grid.DefaultCellStyle.BackColor=[System.Drawing.Color]::FromArgb(24,30,42)
-$grid.DefaultCellStyle.ForeColor=[System.Drawing.Color]::FromArgb(225,232,242); $grid.DefaultCellStyle.SelectionBackColor=[System.Drawing.Color]::FromArgb(48,75,108)
-$grid.DefaultCellStyle.SelectionForeColor=[System.Drawing.Color]::White
+$grid.DefaultCellStyle.ForeColor=[System.Drawing.Color]::FromArgb(225,232,242)
+# v0.3.50: the adapter list is INFORMATION ONLY - nothing in it is changeable.
+# It used to auto-select the first row (the virtual adapter sat highlighted)
+# and every cell and header was clickable for no reason. Full-row select with
+# the selection colors identical to the normal ones makes clicks a no-op.
+$grid.SelectionMode='FullRowSelect'; $grid.MultiSelect=$false
+$grid.DefaultCellStyle.SelectionBackColor=$grid.DefaultCellStyle.BackColor
+$grid.DefaultCellStyle.SelectionForeColor=$grid.DefaultCellStyle.ForeColor
 [void]$grid.Columns.Add('Name','Adapter'); [void]$grid.Columns.Add('Vendor','Vendor'); [void]$grid.Columns.Add('Type','Classification'); [void]$grid.Columns.Add('SuggestedBackend','Backend hint')
-foreach ($g in $script:Inventory) { [void]$grid.Rows.Add($g.Name,$g.Vendor,$g.Type,$g.SuggestedBackend) }
+foreach ($c in @('Name','Vendor','Type','SuggestedBackend')) { $grid.Columns[$c].SortMode='NotSortable' }
+foreach ($g in $script:Inventory) {
+    $rowIdx = $grid.Rows.Add($g.Name,$g.Vendor,$g.Type,$g.SuggestedBackend)
+    # v0.3.50: fallback-driver rows look like a REAL warning - amber background,
+    # bright yellow text and a warning triangle, so it cannot be scrolled past.
+    if ($g.PSObject.Properties.Name -contains 'FallbackDriver' -and $g.FallbackDriver) {
+        $warn = [System.Drawing.Color]::FromArgb(122,86,20); $warnText = [System.Drawing.Color]::FromArgb(255,214,102)
+        $grid.Rows[$rowIdx].DefaultCellStyle.BackColor = $warn
+        $grid.Rows[$rowIdx].DefaultCellStyle.SelectionBackColor = $warn
+        $grid.Rows[$rowIdx].DefaultCellStyle.ForeColor = $warnText
+        $grid.Rows[$rowIdx].DefaultCellStyle.SelectionForeColor = $warnText
+        $grid.Rows[$rowIdx].Cells[2].Value = ([string][char]0x26A0 + [char]0xFE0F + ' ' + $g.Type)
+    }
+}
 if ($script:Inventory.Count -eq 0) { [void]$grid.Rows.Add('No display adapters returned by Windows','Unknown','Not detected','CPU / manual check') }
+$grid.ClearSelection()
+# v0.3.50: a card on the Microsoft fallback driver cannot generate AT ALL and
+# users overlook one row in a grid - say it with a popup, every time setup
+# opens while the machine is in this state (it disappears once the real
+# driver is installed, because the scan no longer reports a fallback card).
+$sgFallbackCard = @($script:Inventory | Where-Object { -not $_.IsVirtual -and $_.PSObject.Properties.Name -contains 'FallbackDriver' -and $_.FallbackDriver }) | Select-Object -First 1
+if ($sgFallbackCard) {
+    [System.Windows.Forms.MessageBox]::Show(("Windows is using its OWN basic display driver for your graphics card:`r`n`r`n    " + $sgFallbackCard.Name + "`r`n`r`nThis driver cannot run Sootglass - it has no GPU compute, and it is badly optimized for everything else too. It is only a fallback Windows installs when the vendor driver is missing.`r`n`r`nFix: install the driver for your card from " + $sgFallbackCard.DriverFixHint + ", restart Windows, and start Sootglass again."),'Graphics driver needs attention',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+}
 $form.Controls.Add($grid)
 
 $recommend = New-Object System.Windows.Forms.Label
-$recommend.Location=New-Object System.Drawing.Point(24,410); $recommend.Size=New-Object System.Drawing.Size(836,36); $recommend.Anchor='Top,Left,Right'
+$recommend.Location=New-Object System.Drawing.Point(24,356); $recommend.Size=New-Object System.Drawing.Size(712,30); $recommend.Anchor='Top,Left,Right'
 $recommend.Font=New-Object System.Drawing.Font('Segoe UI Semibold',10,[System.Drawing.FontStyle]::Bold)
 $recommend.Text="Recommended starting backend: $($script:RecommendedBackend)  (based on non-virtual adapter vendor only)"
 $form.Controls.Add($recommend)
 
-$backendLabel=New-Object System.Windows.Forms.Label; $backendLabel.Text='Generation backend:'; $backendLabel.Location=New-Object System.Drawing.Point(24,452); $backendLabel.AutoSize=$true; $form.Controls.Add($backendLabel)
+$backendLabel=New-Object System.Windows.Forms.Label; $backendLabel.Text='Generation backend:'; $backendLabel.Location=New-Object System.Drawing.Point(24,394); $backendLabel.AutoSize=$true; $form.Controls.Add($backendLabel)
 $backend=New-Object System.Windows.Forms.ComboBox
 $backend.DropDownStyle=[System.Windows.Forms.ComboBoxStyle]::DropDownList
-$backend.Location=New-Object System.Drawing.Point(365,448)
-$backend.Size=New-Object System.Drawing.Size(495,30)
+$backend.Location=New-Object System.Drawing.Point(330,390)
+$backend.Size=New-Object System.Drawing.Size(406,30)
 $backend.Anchor='Top,Left,Right'; $backend.AccessibleName='Generation backend'; $backend.AccessibleDescription='Override the recommended backend to match your engine build.'; $backend.TabIndex=1
 $backend.DropDownWidth=285
 $backend.IntegralHeight=$true
 # Add entries individually: this avoids AddRange overload/coercion issues in some PS 5.1 hosts.
-$backendChoices = @('Auto (recommended)','CUDA (NVIDIA)','Vulkan','HIP/ROCm (AMD)','SYCL (Intel)','CPU only','Manual / virtual GPU')
+# v0.3.50: index 0 is ALWAYS the automatic entry; its text names the resolved
+# backend so the user can see what Auto picks without saving anything.
+$backendChoices = @('CUDA (NVIDIA)','Vulkan','HIP/ROCm (AMD)','SYCL (Intel)','CPU only','Manual / virtual GPU')
+$autoLabel = "Auto (recommended - $($script:RecommendedBackend))"
+[void]$backend.Items.Add([string]$autoLabel)
 foreach ($choice in $backendChoices) { [void]$backend.Items.Add([string]$choice) }
 $existing = [string]$script:Settings.Backend
-$selected = switch -Regex ($existing) { '^CUDA' {'CUDA (NVIDIA)';break} '^Vulkan$' {'Vulkan';break} '^HIP' {'HIP/ROCm (AMD)';break} '^SYCL' {'SYCL (Intel)';break} '^CPU' {'CPU only';break} '^Manual' {'Manual / virtual GPU';break} default {'Auto (recommended)'} }
-$backend.SelectedIndex = [Math]::Max(0, $backend.Items.IndexOf($selected))
+$selected = switch -Regex ($existing) { '^CUDA' {'CUDA (NVIDIA)';break} '^Vulkan$' {'Vulkan';break} '^HIP' {'HIP/ROCm (AMD)';break} '^SYCL' {'SYCL (Intel)';break} '^CPU' {'CPU only';break} '^Manual' {'Manual / virtual GPU';break} default {'AUTO'} }
+$backend.SelectedIndex = if ($selected -eq 'AUTO') { 0 } else { [Math]::Max(0, $backend.Items.IndexOf($selected)) }
 # Add the selector to the form (previous build populated it but never displayed it).
 $form.Controls.Add($backend); Set-SgComboTheme $backend
 
 # Multi-GPU support: let the user pick a physical card. Virtual display adapters
 # are never offered as generation hardware.
-$gpuLabel=New-Object System.Windows.Forms.Label; $gpuLabel.Text='Generation GPU:'; $gpuLabel.Location=New-Object System.Drawing.Point(24,496); $gpuLabel.AutoSize=$true; $form.Controls.Add($gpuLabel)
+$gpuLabel=New-Object System.Windows.Forms.Label; $gpuLabel.Text='Generation GPU:'; $gpuLabel.Location=New-Object System.Drawing.Point(24,432); $gpuLabel.AutoSize=$true; $form.Controls.Add($gpuLabel)
 $gpu=New-Object System.Windows.Forms.ComboBox
 $gpu.DropDownStyle=[System.Windows.Forms.ComboBoxStyle]::DropDownList
-$gpu.Location=New-Object System.Drawing.Point(365,492)
-$gpu.Size=New-Object System.Drawing.Size(495,30)
+$gpu.Location=New-Object System.Drawing.Point(330,428)
+$gpu.Size=New-Object System.Drawing.Size(406,30)
 $gpu.Anchor='Top,Left,Right'; $gpu.AccessibleName='Generation GPU'; $gpu.TabIndex=2
 $gpu.DropDownWidth=320
 $gpu.IntegralHeight=$true
-[void]$gpu.Items.Add('All compatible GPUs (automatic)')
+# v0.3.50: the automatic entry names the card auto resolves to (same choice
+# the generator header shows), so 'automatic' is never a mystery in setup.
+# The save path keys explicit picks on '^N:' so richer text here is safe.
+$sgAutoSetup = Get-SgFastestCuda
+$sgAutoSetupText = 'All compatible GPUs (automatic)'
+if ($sgAutoSetup) { $n = [string]$sgAutoSetup.Name; if ($n.Length -gt 40) { $n = $n.Substring(0,39).TrimEnd() + [char]0x2026 }; $sgAutoSetupText = 'All compatible GPUs (automatic - ' + $n + ')' }
+[void]$gpu.Items.Add($sgAutoSetupText)
 $physGpuCount=0
 foreach($g in $script:Inventory){ if(-not $g.IsVirtual){ [void]$gpu.Items.Add(('{0}: {1}' -f $physGpuCount,$g.Name)); $physGpuCount++ } }
 $savedGpu=-1; if($script:Settings.Contains('PreferredGpuIndex')){ try { $savedGpu=[int]$script:Settings.PreferredGpuIndex } catch { $savedGpu=-1 } }
@@ -772,9 +937,9 @@ for($gi=0;$gi -lt $gpu.Items.Count;$gi++){ if($savedGpu -ge 0 -and ([string]$gpu
 $gpu.SelectedIndex=$gpuSelectedIndex
 $form.Controls.Add($gpu); Set-SgComboTheme $gpu
 
-$engineLabel=New-Object System.Windows.Forms.Label; $engineLabel.Text='Engine executable:'; $engineLabel.Location=New-Object System.Drawing.Point(24,536); $engineLabel.AutoSize=$true; $form.Controls.Add($engineLabel)
-$engine=New-Object System.Windows.Forms.TextBox; $engine.Location=New-Object System.Drawing.Point(145,532); $engine.Size=New-Object System.Drawing.Size(590,26); $engine.Anchor='Top,Left,Right'; $engine.Text=[string]$script:Settings.EnginePath; $form.Controls.Add($engine)
-$browse=New-Object System.Windows.Forms.Button; $browse.Text='Browse...'; $browse.Location=New-Object System.Drawing.Point(746,530); $browse.Size=New-Object System.Drawing.Size(114,30); $browse.Anchor='Top,Right'; $form.Controls.Add($browse)
+$engineLabel=New-Object System.Windows.Forms.Label; $engineLabel.Text='Engine executable:'; $engineLabel.Location=New-Object System.Drawing.Point(24,470); $engineLabel.AutoSize=$true
+$engine=New-Object System.Windows.Forms.TextBox; $engine.Location=New-Object System.Drawing.Point(145,466); $engine.Size=New-Object System.Drawing.Size(469,26); $engine.Anchor='Top,Left,Right'; $engine.Text=[string]$script:Settings.EnginePath
+$browse=New-Object System.Windows.Forms.Button; $browse.Text='Browse...'; $browse.Location=New-Object System.Drawing.Point(622,462); $browse.Size=New-Object System.Drawing.Size(114,30); $browse.Anchor='Top,Right'
 $browse.Add_Click({
     $d = New-Object System.Windows.Forms.OpenFileDialog
     $d.Filter = 'Sootglass engine (sd-cli.exe)|sd-cli.exe|Executable files (*.exe)|*.exe|All files (*.*)|*.*'
@@ -823,11 +988,47 @@ $browse.Add_Click({
 $note=New-Object System.Windows.Forms.Label; $note.Location=New-Object System.Drawing.Point(24,572); $note.Size=New-Object System.Drawing.Size(836,40); $note.Anchor='Top,Left,Right'; $note.ForeColor=[System.Drawing.Color]::FromArgb(150,166,190)
 $note.Text='Note: display enumeration cannot prove CUDA / ROCm / SYCL support. The selected sd-cli.exe must be compiled for the chosen backend.'; $form.Controls.Add($note)
 
-$refresh=New-Object System.Windows.Forms.Button; $refresh.Text='Rescan hardware'; $refresh.Location=New-Object System.Drawing.Point(24,612); $refresh.Size=New-Object System.Drawing.Size(130,32); $refresh.Anchor='Bottom,Left'; $form.Controls.Add($refresh)
-$setupHistoryCode=New-Object System.Windows.Forms.Button; $setupHistoryCode.Text='Set / reset history code'; $setupHistoryCode.Location=New-Object System.Drawing.Point(350,612); $setupHistoryCode.Size=New-Object System.Drawing.Size(190,32); $setupHistoryCode.Anchor='Bottom,Left'; $form.Controls.Add($setupHistoryCode)
-$setupHistoryCode.Add_Click({ if(Reset-SgHistoryPassword $form){[System.Windows.Forms.MessageBox]::Show('New history code saved. No prompt history is stored yet.','History code',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null} })
-$test=New-Object System.Windows.Forms.Button; $test.Text='Check backend support'; $test.Location=New-Object System.Drawing.Point(166,612); $test.Size=New-Object System.Drawing.Size(170,32); $test.Anchor='Bottom,Left'; $form.Controls.Add($test)
-$save=New-Object System.Windows.Forms.Button; $save.Text='Save setup'; $save.Location=New-Object System.Drawing.Point(720,612); $save.Size=New-Object System.Drawing.Size(140,32)
+$refresh=New-Object System.Windows.Forms.Button; $refresh.Text='Rescan hardware'; $refresh.Location=New-Object System.Drawing.Point(24,$sgFootY); $refresh.Size=New-Object System.Drawing.Size(130,32); $refresh.Anchor='Bottom,Left'; $form.Controls.Add($refresh)
+# v0.3.50: on a first run 'Set / reset' is confusing - nothing is set yet.
+# The label reflects the state: 'Set history code' when none exists,
+# 'Change / remove history code' once one is configured.
+$setupHistoryCode=New-Object System.Windows.Forms.Button; $setupHistoryCode.Text= if ($script:HistoryPasswordVerifier) { 'Change / remove history code' } else { 'Set history code (optional)' }; $setupHistoryCode.Location=New-Object System.Drawing.Point(350,$sgFootY); $setupHistoryCode.Size=New-Object System.Drawing.Size(210,32); $setupHistoryCode.Anchor='Bottom,Left'; $form.Controls.Add($setupHistoryCode)
+# v0.3.50: state-aware - with no code set there is NOTHING to reset, so the
+# scary 'clears the saved prompt history' warning is skipped and the code
+# dialog opens directly. With a code set, the real reset flow (with warning)
+# still runs.
+$setupHistoryCode.Add_Click({
+    if ($script:HistoryPasswordVerifier) {
+        if(Reset-SgHistoryPassword $form){[System.Windows.Forms.MessageBox]::Show('New history code saved. The old history was discarded; future prompts are encrypted with the new code.','History code',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null}
+    } else {
+        $sgNewCode = Get-SgHistoryPassphrase $true 'history' $form
+        if (-not $sgNewCode) {
+            # v0.3.50: cancel is a decision too - never nag again for this.
+            $script:Settings.HistoryPromptAsked = $true
+            try { Save-Settings } catch {}
+        }
+        if ($sgNewCode) {
+            $script:HistoryPassphrase = $sgNewCode
+            $script:HistoryPasswordVerifier = Protect-SgPayload 'Sootglass-HISTORY-PASSWORD-CHECK-V1' $sgNewCode
+            $script:HistoryLocked = $false
+            $script:LockedHistoryEnvelope = $null
+            $script:HistoryEnabled = $true
+            $script:HistoryPlaintextEnabled = $false
+            $script:SgKdfCache.Clear()
+            $script:Settings.PromptHistory = @()
+            # v0.3.50: ALWAYS confirm - silent success feels broken. The text
+            # matches reality: on a fresh setup there is no history yet, only
+            # future prompts to encrypt.
+            if (Save-Settings) {
+                $sgHistCount = @($script:Settings.PromptHistory).Count
+                $sgHistMsg = if ($sgHistCount -gt 0) { "History code saved. Your $sgHistCount recent prompt(s) are encrypted with it in settings.json." } else { 'History code saved. Your future prompts will be encrypted with it.' }
+                [System.Windows.Forms.MessageBox]::Show($sgHistMsg,'History code',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null
+            }
+        }
+    }
+})
+$test=New-Object System.Windows.Forms.Button; $test.Text='Check backend support'; $test.Location=New-Object System.Drawing.Point(166,$sgFootY); $test.Size=New-Object System.Drawing.Size(170,32); $test.Anchor='Bottom,Left'; $form.Controls.Add($test)
+$save=New-Object System.Windows.Forms.Button; $save.Text='Save setup'; $save.Location=New-Object System.Drawing.Point(596,$sgFootY); $save.Size=New-Object System.Drawing.Size(140,32)
 # v0.3.46 tooltip audit: setup controls.
 $stip=New-Object System.Windows.Forms.ToolTip; $stip.AutoPopDelay=300000; $stip.InitialDelay=300
 $stip.SetToolTip($engine,'Path to the engine executable (sd-cli.exe).')
@@ -838,11 +1039,25 @@ $stip.SetToolTip($test,'Run a quick engine capability test on the selected backe
 $stip.SetToolTip($save,'Save the hardware setup and continue.'); $save.Anchor='Bottom,Right'; $save.BackColor=[System.Drawing.Color]::FromArgb(45,112,173); $save.ForeColor=[System.Drawing.Color]::White; $save.FlatStyle='Flat'; $form.Controls.Add($save)
 $stip.SetToolTip($backend,'Generation backend: CUDA (NVIDIA), ROCm (AMD), Vulkan or CPU.'+"`r`n"+'Auto picks the fastest one your hardware supports.')
 $stip.SetToolTip($gpu,'Which GPU renders the images (matters when you have more than one).')
-$refresh.Add_Click({ [System.Windows.Forms.MessageBox]::Show('Close and reopen Sootglass Studio to perform a fresh hardware scan.','Hardware scan',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null; $form.Close() })
+# v0.3.50: Rescan used to just tell the user to close and reopen the app by
+# hand. Now it does it FOR them: this instance exits and a fresh one starts
+# straight back into Hardware / Setup, which scans on every launch.
+$refresh.Add_Click({
+    $script:SgSetupRescanRequested = $true
+    $form.Close()
+})
 $test.Add_Click({
     $choice = [string]$backend.SelectedItem
+    # v0.3.50: on a fresh install there is NO engine yet - the old flow tried
+    # to start it anyway and reported 'FAILED TO START ENGINE'. Say it plainly
+    # instead: the engine arrives with the first-start download; check after.
+    if (-not (Test-Path -LiteralPath (Get-AbsoluteAppPath ([string]$engine.Text)) -PathType Leaf)) {
+        [System.Windows.Forms.MessageBox]::Show("The engine (sd-cli.exe) is not on this machine yet, so there is nothing to check.`r`n`r`nAfter you save, Sootglass offers to download the engine - once it is here, 'Check backend support' verifies it.`r`n`r`nBackend selected for now: $choice",'Engine not installed yet',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+        return
+    }
     # Resolve the automatic choice immediately to the backend detected from hardware.
-    if ($choice -eq 'Auto (recommended)') {
+    # (v0.3.50: the auto entry is always index 0, whatever its label says.)
+    if ($backend.SelectedIndex -eq 0) {
         $choice = switch ([string]$script:RecommendedBackend) {
             'CUDA' { 'CUDA (NVIDIA)' }
             'Vulkan' { 'Vulkan' }
@@ -936,7 +1151,8 @@ $save.Add_Click({
     $choice=[string]$backend.SelectedItem
     # When the user chooses automatic detection, commit the detected backend itself.
     # From this point onward the interface and saved configuration show only that backend.
-    if ($choice -eq 'Auto (recommended)') {
+    # (v0.3.50: the auto entry is always index 0, whatever its label says.)
+    if ($backend.SelectedIndex -eq 0) {
         $choice = switch ([string]$script:RecommendedBackend) {
             'CUDA' { 'CUDA (NVIDIA)' }
             'Vulkan' { 'Vulkan' }
@@ -958,13 +1174,31 @@ $save.Add_Click({
     # Sootglass folder so the install stays movable.
     $engineAbs = Get-AbsoluteAppPath ($engine.Text.Trim())
     $script:Settings.EnginePath=Get-RelativeAppPath $engineAbs
+    # v0.3.50: VERIFY the save actually happened. A read-only install folder
+    # (Program Files copy, run from a DVD/ISO) used to throw inside the click
+    # handler or - worse - show 'Settings saved' while nothing was written,
+    # so the user restarted into setup forever without knowing why.
     $script:Settings.HardwareSetupComplete=$true
-    Save-Settings
+    try { Save-Settings } catch {
+        $script:Settings.HardwareSetupComplete=$false
+        try { [void](Write-SgErrorLog 'Settings save failed (setup)' ($_.Exception.GetType().FullName+': '+$_.Exception.Message)) } catch {}
+        [System.Windows.Forms.MessageBox]::Show(("The settings could NOT be saved to:`r`n$script:ConfigFile`r`n`r`nReason: "+$_.Exception.Message+"`r`n`r`nSootglass keeps running, but this setup will be asked again on the next start. Move the Sootglass folder to a writable location (for example a folder on the desktop or D:\) and try Save again."),'Settings could not be saved',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+        return
+    }
+    # v0.3.50 (revised same day, user: 'scratch that, then it's not optional'):
+    # the automatic code prompt on Save is GONE. The footer button
+    # 'Set history code (optional)' is the ONLY path to create a code -
+    # optional means nothing pops on its own, ever.
     $savedBackend = [string]$script:Settings.Backend
     $gpuSavedText = if([int]$script:Settings.PreferredGpuIndex -ge 0){ "  |  GPU: $($script:Settings.PreferredGpuName)" } else { '  |  GPU: automatic' }
     $backendDisplay = "Backend: $savedBackend$gpuSavedText"
-    $msg="Settings saved to:`r`n$script:ConfigFile`r`n`r`n$backendDisplay`r`nEngine: $($script:Settings.EnginePath)"
-    if (-not (Test-Path -LiteralPath $engineAbs -PathType Leaf)) { $msg += "`r`n`r`nWARNING: Engine executable not found at this path ($engineAbs). You can browse to it later." }
+    # v0.3.50: a missing engine is NORMAL on a fresh install - the downloader
+    # fetches it on first start. No scary warning, no Browse (the user has
+    # nothing to browse for yet); the row itself is gone from the dialog.
+    # v0.3.50 (wording): at this point we ARE in the first start - saying
+    # 'on first start' is confusing. The download offer is literally next.
+    $engineLine = if (Test-Path -LiteralPath $engineAbs -PathType Leaf) { "Engine: $($script:Settings.EnginePath)" } else { 'Engine: not on this machine yet - the download offer comes up next' }
+    $msg="Settings saved to:`r`n$script:ConfigFile`r`n`r`n$backendDisplay`r`n$engineLine"
     [System.Windows.Forms.MessageBox]::Show($msg,'Sootglass setup saved',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
     $form.Close()
 })
@@ -985,7 +1219,7 @@ foreach($action in @($browse,$refresh,$test,$setupHistoryCode,$save)) {
     $action.FlatStyle='Flat'; $action.FlatAppearance.BorderColor=[System.Drawing.Color]::FromArgb(65,80,101)
     if($action -ne $save){ $action.BackColor=[System.Drawing.Color]::FromArgb(38,48,65); $action.ForeColor=$form.ForeColor }
 }
-foreach($action in @($refresh,$test,$setupHistoryCode,$save)) { $action.Top=628; $action.Height=34 }
+foreach($action in @($refresh,$test,$setupHistoryCode,$save)) { $action.Top=$sgFootY; $action.Height=34 }
 
 # v0.3.50: the launcher relaunches minimized and Windows applies the process
 # show state to the FIRST window shown. When hardware setup is pending that is
@@ -1002,7 +1236,14 @@ $form.Add_Shown({ try { if ($this.WindowState -ne [System.Windows.Forms.FormWind
           $sgX=[int](($sgWa.Width-$this.Width)/2)+$sgWa.X;
           $sgY=[int](($sgWa.Height-$this.Height)/2)+$sgWa.Y;
           $this.Location=New-Object System.Drawing.Point($sgX,$sgY) } catch {};
-    if (-not $script:Settings.HardwareSetupComplete) { [System.Windows.Forms.MessageBox]::Show('Welcome to Sootglass Studio. Review the detected adapters and choose the backend that matches your engine build.','First-run setup',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null } })
+    # v0.3.50: the welcome popup only on the VERY FIRST setup launch ever.
+    # SetupDialogSeen is saved as soon as the dialog has been shown once, so
+    # reopening Hardware / Setup - or the rescan restart - never pops it again.
+    if (-not $script:Settings.HardwareSetupComplete -and -not [bool]$script:Settings.SetupDialogSeen) {
+        $script:Settings.SetupDialogSeen = $true
+        try { Save-Settings } catch {}
+        [System.Windows.Forms.MessageBox]::Show('Welcome to Sootglass Studio. Review the detected adapters and choose the backend that matches your engine build.','First-run setup',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+    } })
 [void]$form.ShowDialog()
 }
 
@@ -5005,11 +5246,13 @@ function Format-SgEta([double]$Seconds) {
     return ('{0}:{1:d2}' -f [int]([math]::Floor($s/60)),[int]($s%60))
 }
 function Save-SgWebFile([string]$Url,[string]$OutFile,[int]$TimeoutSec,[scriptblock]$OnProgress=$null) {
-    # v0.3.45: chunked streaming download (1 MB chunks). The optional
-    # $OnProgress callback receives (bytes,total,mbps); returning $true from
-    # it aborts with 'Download cancelled by user.'. UI callers use it to
-    # pump DoEvents, update a bar/ETA and honour a Cancel button between
-    # chunks, so even multi-hundred-MB downloads keep the window responsive.
+    # v0.3.45: chunked streaming download (4 MB chunks since v0.3.50, with a
+    # ~200 ms throttle on the UI callback so DoEvents no longer pumps the
+    # whole message queue after every chunk - that made downloads look
+    # chunky). The optional $OnProgress callback receives
+    # (bytes,total,mbps); returning $true from it aborts with 'Download
+    # cancelled by user.'. UI callers use it to update a bar/ETA and honour
+    # a Cancel button, so even multi-hundred-MB downloads stay responsive.
     for($att=1;$att -le 2;$att++){
         $aborted=$false; $cbErr=$false
         try {
@@ -5023,15 +5266,27 @@ function Save-SgWebFile([string]$Url,[string]$OutFile,[int]$TimeoutSec,[scriptbl
                 $fs=[System.IO.File]::Create($OutFile)
                 try {
                     $s=$resp.GetResponseStream()
-                    $buf=New-Object byte[] (1MB)
+                    # v0.3.50 (user: 'downloading is not very fluid - chunk,
+                    # pause, resume'): the UI callback (status text + DoEvents)
+                    # ran after EVERY 1 MB chunk, pumping the whole message
+                    # queue ~10x per second - each pump repaints the window
+                    # (marquee bar, tooltips) and the read loop visibly
+                    # stalls. 4 MB buffer + a ~200 ms throttle: at most ~5
+                    # status updates per second, Cancel is still checked on
+                    # the same schedule, and the network read never waits.
+                    $buf=New-Object byte[] (4MB)
                     $read=[long]0
+                    $lastCb=[DateTime]::MinValue
                     while(($n=$s.Read($buf,0,$buf.Length)) -gt 0){
                         $fs.Write($buf,0,$n); $read+=$n
                         if($OnProgress){
-                            $mbps=0.0
-                            if($sw.Elapsed.TotalSeconds -gt 0.5){ $mbps=($read/1MB)/$sw.Elapsed.TotalSeconds }
-                            try { if(& $OnProgress $read $total $mbps){ $aborted=$true; break } }
-                            catch { $cbErr=$true; throw }
+                            if((( ([DateTime]::UtcNow - $lastCb).TotalMilliseconds) -ge 200) -or ($total -gt 0 -and $read -ge $total)){
+                                $lastCb=[DateTime]::UtcNow
+                                $mbps=0.0
+                                if($sw.Elapsed.TotalSeconds -gt 0.5){ $mbps=($read/1MB)/$sw.Elapsed.TotalSeconds }
+                                try { if(& $OnProgress $read $total $mbps){ $aborted=$true; break } }
+                                catch { $cbErr=$true; throw }
+                            }
                         }
                     }
                 } finally { $fs.Dispose() }
@@ -5264,7 +5519,14 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
     # v0.3.13: widened 730 -> 800 - at 150% DPI the extra-variant checkbox row
     # ('CUDA 12 (NVIDIA)', 'Vulkan (any GPU)', 'CPU only') overflowed the old
     # client width and the last box was cut off at the right edge.
-    $g.Size=New-Object System.Drawing.Size(800,768); $g.MinimumSize=New-Object System.Drawing.Size(770,748); $g.StartPosition='CenterParent'; $g.FormBorderStyle='FixedDialog'; $g.MaximizeBox=$false
+    # v0.3.50: WIDTH-RESIZABLE (user: 'can't resize, and look big'). The height
+    # is locked via MaximumSize (the stacked layout has no vertical reflow),
+    # but the width can be pulled wider - the resize handler below stretches
+    # the full-width controls and moves the right-hand column along.
+    # NOTE: MaximumSize width 0 does NOT mean 'unbounded' in WinForms - it
+    # means ZERO (the dialog opened ~20 px wide, live-reproduced). Use a huge
+    # width instead to lock only the height.
+    $g.Size=New-Object System.Drawing.Size(800,768); $g.MinimumSize=New-Object System.Drawing.Size(770,748); $g.MaximumSize=New-Object System.Drawing.Size(16384,768); $g.StartPosition='CenterParent'; $g.FormBorderStyle='Sizable'; $g.MaximizeBox=$false
     $g.BackColor=[System.Drawing.Color]::FromArgb(25,32,45); $g.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $g.Font=New-Object System.Drawing.Font('Segoe UI',9)
     $cText=[System.Drawing.Color]::FromArgb(230,236,245); $cMuted=[System.Drawing.Color]::FromArgb(145,161,185)
     $ttl=New-Object System.Windows.Forms.Label; $ttl.Text='UPDATE ENGINE  -  sd-cli core files'; $ttl.Font=New-Object System.Drawing.Font('Segoe UI Semibold',13,[System.Drawing.FontStyle]::Bold); $ttl.AutoSize=$true; $ttl.Location=New-Object System.Drawing.Point(12,10); $g.Controls.Add($ttl)
@@ -5446,10 +5708,20 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
     try {
         $smiCmd=Get-Command 'nvidia-smi.exe' -ErrorAction SilentlyContinue
         if(-not $smiCmd){ foreach($smiCand in @("$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe","$env:WINDIR\System32\nvidia-smi.exe")){ if(Test-Path -LiteralPath $smiCand){ $smiCmd=$smiCand; break } } }
-        if($smiCmd){ $smiOut=(& $smiCmd 2>&1 | Out-String); if($smiOut -match 'CUDA Version:\s*([0-9]+\.[0-9]+)'){ $script:SgDlgDriverCuda=$Matches[1] } }
+        # v0.3.50: new nvidia-smi drivers (621.40+) print 'CUDA UMD Version:
+        # 13.5' instead of the old 'CUDA Version: X.Y' header - accept BOTH,
+        # otherwise the driver capability showed as 'unreadable' on every
+        # machine with the new driver.
+        if($smiCmd){ $smiOut=(& $smiCmd 2>&1 | Out-String); if($smiOut -match 'CUDA (?:UMD )?Version:\s*([0-9]+\.[0-9]+)'){ $script:SgDlgDriverCuda=$Matches[1] } }
     } catch {}
-    $variantDesc=New-Object System.Windows.Forms.Label; $variantDesc.Location=New-Object System.Drawing.Point(306,364); $variantDesc.Size=New-Object System.Drawing.Size(396,44); $variantDesc.ForeColor=[System.Drawing.Color]::FromArgb(110,124,148); $g.Controls.Add($variantDesc)
-    $extraLabel=New-Object System.Windows.Forms.Label; $extraLabel.Text='ALSO MAKE AVAILABLE - extra variants in their own folders (switch later via Hardware / Setup):'; $extraLabel.Location=New-Object System.Drawing.Point(12,414); $extraLabel.Size=New-Object System.Drawing.Size(690,16); $extraLabel.ForeColor=$cMuted; $g.Controls.Add($extraLabel)
+    # v0.3.50: the variant description used a far-too-dim gray (110,124,148)
+    # and was unreadable on the dark background - use the standard muted
+    # color ($cMuted) like every other caption, with a little more height.
+    $variantDesc=New-Object System.Windows.Forms.Label; $variantDesc.Location=New-Object System.Drawing.Point(306,364); $variantDesc.Size=New-Object System.Drawing.Size(396,48); $variantDesc.ForeColor=$cMuted; $g.Controls.Add($variantDesc)
+    # v0.3.50: 'ALSO MAKE AVAILABLE' is irrelevant until an engine is already
+    # installed (a new user has no variants to make extra copies of). Hidden
+    # by default; the variant rebuild below turns it on only for updates.
+    $extraLabel=New-Object System.Windows.Forms.Label; $extraLabel.Text='ALSO MAKE AVAILABLE - extra variants in their own folders (switch later via Hardware / Setup):'; $extraLabel.Location=New-Object System.Drawing.Point(12,414); $extraLabel.Size=New-Object System.Drawing.Size(690,16); $extraLabel.ForeColor=$cMuted; $extraLabel.Visible=$false; $g.Controls.Add($extraLabel)
     $extraFlow=New-Object System.Windows.Forms.FlowLayoutPanel; $extraFlow.Location=New-Object System.Drawing.Point(12,432); $extraFlow.Size=New-Object System.Drawing.Size([Math]::Max(200, $g.ClientSize.Width - 24),30); $extraFlow.BackColor=[System.Drawing.Color]::FromArgb(25,32,45); $extraFlow.WrapContents=$false; $g.Controls.Add($extraFlow)
     $variantLabelOf={
         param($key)
@@ -5504,7 +5776,14 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
         foreach($k in @($script:SgDlgConcrete)){
             $cb=$script:SgDlgExtras[$k]
             if($null -eq $cb){ continue }
-            if($k -eq $primaryNow){ $cb.Enabled=$false; $cb.Checked=$false } else { $cb.Enabled=$true }
+            # v0.3.50: on NVIDIA with a CUDA primary, the CUDA extra variant is
+            # REQUIRED (the running engine needs cudart) - a LOCKED checked box,
+            # never an optional-looking empty box the user 'cannot check off'.
+            # If the primary is deliberately switched to Vulkan/CPU, the CUDA
+            # extra becomes a normal optional checkbox again.
+            if ($script:SgHasNvidia -and $k -like 'cuda*' -and $primaryNow -like 'cuda*') {
+                $cb.Checked = $true; $cb.Enabled = $false
+            } elseif($k -eq $primaryNow){ $cb.Enabled=$false; $cb.Checked=$false } else { $cb.Enabled=$true }
         }
         # cudart is REQUIRED for CUDA builds and is downloaded automatically
         # (version-matched) whenever a CUDA variant is selected - nothing to
@@ -5562,6 +5841,10 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
         if($variant.Items.Count -gt 0){ $variant.SelectedIndex=0 }
         while($extraFlow.Controls.Count -gt 0){ $extraFlow.Controls.RemoveAt(0) }
         $newExtras=@{}
+        # v0.3.50 visibility split: the NVIDIA-only toggle ALWAYS shows (it
+        # scopes the primary download, relevant even on a fresh install);
+        # the extra-variant checkboxes hide until an engine is installed.
+        $sgExtrasRelevant = ($installedCommit -ne '')
         # v0.3.5: NVIDIA-only option - an AMD ROCm engine can never run on an
         # NVIDIA card, so with this on the AMD packages are not even offered
         # (nothing downloads that the user has no reason to want). Default ON
@@ -5575,12 +5858,17 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
             [void]$extraFlow.Controls.Add($nvCb)
         }
         foreach($k in $concrete){
-            $cb=New-Object System.Windows.Forms.CheckBox; $cb.Text=(& $variantLabelOf $k); $cb.AutoSize=$true; $cb.ForeColor=$cMuted; $cb.Tag=$k
+            # v0.3.50: CUDA variants are only offered on NVIDIA machines - an
+            # AMD or Intel user has no use for an extra CUDA copy and should
+            # never see the checkbox.
+            if ($k -like 'cuda*' -and -not $script:SgHasNvidia) { continue }
+            $cb=New-Object System.Windows.Forms.CheckBox; $cb.Text=(& $variantLabelOf $k); $cb.AutoSize=$true; $cb.ForeColor=$cMuted; $cb.Tag=$k; $cb.Visible=$sgExtrasRelevant
             $cb.Add_CheckedChanged($syncInstallOptions)
             [void]$extraFlow.Controls.Add($cb)
             $newExtras[$k]=$cb
         }
         $script:SgDlgExtras=$newExtras
+        try { $extraLabel.Visible = $sgExtrasRelevant; $extraFlow.Visible = $true } catch {}
         & $syncInstallOptions
     }
     $releaseList.Add_SelectedIndexChanged({ & $syncVariantCombo })
@@ -5597,7 +5885,17 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
     }
     $modelsList.Visible=($script:SgDlgModels.Count -gt 0)
     $g.Controls.Add($modelsList)
-    $modelBackupCheck=New-Object System.Windows.Forms.CheckBox; $modelBackupCheck.Text='Back up the old model files first (renamed to <name>.old-<time> - instant; the newest 3 backups are kept)'; $modelBackupCheck.Location=New-Object System.Drawing.Point(12,590); $modelBackupCheck.Size=New-Object System.Drawing.Size(690,22); $modelBackupCheck.ForeColor=$cMuted; $modelBackupCheck.Visible=($script:SgDlgModels.Count -gt 0); $modelBackupCheck.Checked=$true; $g.Controls.Add($modelBackupCheck)
+    $modelBackupCheck=New-Object System.Windows.Forms.CheckBox; $modelBackupCheck.Text='Back up the old model files first (renamed to <name>.old-<time> - instant; the newest 3 backups are kept)'; $modelBackupCheck.Location=New-Object System.Drawing.Point(12,590); $modelBackupCheck.Size=New-Object System.Drawing.Size(690,22); $modelBackupCheck.ForeColor=$cMuted; $modelBackupCheck.Visible=(($script:SgDlgModels.Count -gt 0) -and -not [string]::IsNullOrEmpty([string]$installedCommit)); $g.Controls.Add($modelBackupCheck)
+    # v0.3.50 (user): the backup checkbox must not be pre-checked blindly.
+    # When Sootglass finds NO old model files (fresh install, or a precision
+    # whose files were never downloaded) there is nothing to back up - the
+    # install would just overwrite nothing-named backups. Pre-check it only
+    # when at least one of the selected models really has a local file
+    # (LocalSize > 0). A per-file guard in the install keeps it honest: a
+    # model without an old file is never 'backed up'.
+    $sgAnyOldModel=$false
+    foreach($miB in @($script:SgDlgModels)){ try { if([int64]$miB.LocalSize -gt 0){ $sgAnyOldModel=$true; break } } catch {} }
+    $modelBackupCheck.Checked=$sgAnyOldModel
     # v0.3.4: MODEL PRECISION - choose how the diffusion model and the text
     # encoder LLM are quantized. Changing it repopulates the MODELS list
     # above; the existing download/install machinery fetches exactly the
@@ -5617,7 +5915,11 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
     [void]$precCombo.Items.Add('Full 16-bit BF16  (~28 GB)')
     $precCombo.SelectedIndex = $(switch($script:SgDlgVariant){ 'bf16' {2} 'q8' {1} default {0} })
     $precHelp=Add-Button $g 'Precision?' 380 556 100 28
-    $modelsOnlyBtn=Add-Button $g 'Download models only...' 492 556 210 28; $modelsOnlyBtn.AccessibleName='Download only the selected precision model files'; $modelsOnlyBtn.Enabled=($script:SgDlgModels.Count -gt 0)
+    # v0.3.50 (user request): on a FIRST SETUP there is no engine yet -
+    # 'Download models only...' makes no sense before one is installed, so
+    # the button stays hidden until an engine exists (it re-appears right
+    # after an in-dialog engine install succeeded).
+    $modelsOnlyBtn=Add-Button $g 'Download models only...' 492 556 210 28; $modelsOnlyBtn.AccessibleName='Download only the selected precision model files'; $modelsOnlyBtn.Enabled=($script:SgDlgModels.Count -gt 0); $modelsOnlyBtn.Visible=(-not [string]::IsNullOrEmpty([string]$installedCommit))
     $tip.SetToolTip($modelsOnlyBtn,'Downloads only checked missing or updated model files.'+"`r`n"+'The installed engine runtime is never touched.')
     $modelsOnlyBtn.Add_Click({
         $selectedVariant=[string]$script:SgDlgVariant
@@ -5660,7 +5962,15 @@ Switching downloads only the files that are not already on disk and updates the 
                 $modelsList.SetItemChecked($modelsList.Items.Count-1,$true)
             }
             $modelsList.Visible=($script:SgDlgModels.Count -gt 0)
-            $modelBackupCheck.Visible=($script:SgDlgModels.Count -gt 0)
+            # v0.3.50: the backup checkbox also needs an ENGINE to make sense
+            # (nothing to back up on a fresh install) - same rule as the
+            # 'Download models only...' button. And the pre-check follows the
+            # old-files rule: checked only when a selected model has a local
+            # file of this precision to back up.
+            $modelBackupCheck.Visible=(($script:SgDlgModels.Count -gt 0) -and -not [string]::IsNullOrEmpty([string]$installedCommit))
+            $sgAnyOldModel=$false
+            foreach($miB in @($script:SgDlgModels)){ try { if([int64]$miB.LocalSize -gt 0){ $sgAnyOldModel=$true; break } } catch {} }
+            $modelBackupCheck.Checked=$sgAnyOldModel
             $modelsLabel.Text=$(if($script:SgDlgModels.Count -gt 0){'MODELS - '+$script:SgDlgModels.Count+' file(s) of the selected precision are missing (checked = download and install):'}else{'MODELS - all files of the selected precision are already on disk.'})
             $modelsOnlyBtn.Enabled=($script:SgDlgModels.Count -gt 0)
         } catch { $modelsOnlyBtn.Enabled=$false; $modelsLabel.Text=('The precision check failed: '+$_.Exception.Message) }
@@ -5680,7 +5990,9 @@ Switching downloads only the files that are not already on disk and updates the 
     $script:SgDlgRepair=$null
     try { $script:SgDlgRepair=Get-SgEngineCacheInfo $engineBin } catch { $script:SgDlgRepair=$null }
     $closeBtn=New-Object System.Windows.Forms.Button; $closeBtn.Text='Close'; $closeBtn.Location=New-Object System.Drawing.Point(630,618); $closeBtn.Size=New-Object System.Drawing.Size(80,32); $closeBtn.FlatStyle='Flat'; $closeBtn.BackColor=[System.Drawing.Color]::FromArgb(39,51,69); $closeBtn.ForeColor=$cText; $g.Controls.Add($closeBtn)
-    $status=New-Object System.Windows.Forms.Label; $status.Location=New-Object System.Drawing.Point(12,658); $status.Size=New-Object System.Drawing.Size(690,50); $status.ForeColor=$cMuted; $status.Text='Pick a release above to read its changelog. Engine files and models are checked at the same time; the current engine files are backed up before anything changes; models are only touched when you select a model update. Use Restore a backup... to roll back the engine.'; $g.Controls.Add($status)
+    $status=New-Object System.Windows.Forms.Label; $status.Location=New-Object System.Drawing.Point(12,658); $status.Size=New-Object System.Drawing.Size(690,50); $status.ForeColor=$cMuted; # v0.3.50 (user request): say up front that the small CPU and Vulkan builds
+# are added automatically, so nobody expects a second huge download.
+$status.Text='Pick a release above to read its changelog. The engine is backed up before anything changes; models download only when selected. Every engine download also auto-installs the small CPU + Vulkan fallback builds (a few dozen MB total - exact sizes shown before install). Restore a backup... rolls back.'; $g.Controls.Add($status)
     $repairBtn=New-Object System.Windows.Forms.Button; $repairBtn.Text='Repair files...'; $repairBtn.Location=New-Object System.Drawing.Point(522,618); $repairBtn.Size=New-Object System.Drawing.Size(100,32)
     # v0.3.46 tooltip audit: updater controls.
     $utip=New-Object System.Windows.Forms.ToolTip; $utip.AutoPopDelay=300000; $utip.InitialDelay=300
@@ -5817,6 +6129,25 @@ Switching downloads only the files that are not already on disk and updates the 
         }
         if($isLocalEntry){ $extras=@() }
         $enginesRoot=Join-Path ([System.IO.Path]::GetDirectoryName($engineBin)) 'engines'
+        # v0.3.50 (user request): the CPU and Vulkan engine builds are small
+        # next to the multi-hundred-MB CUDA/ROCm packages - include them with
+        # EVERY engine download (each into its own engines\<variant> folder)
+        # so a fallback engine always exists, without the user having to know
+        # to tick a box. Skipped when the release has no such package, when
+        # the variant IS the primary choice or is already checked as an
+        # extra, or when its folder already holds an engine (an outdated copy
+        # can still be refreshed deliberately via the checkbox).
+        $autoSmall=@()
+        if(-not $isLocalEntry){
+            foreach($kS in @('cpu','vulkan')){
+                if($kS -eq $primaryKey -or $extras -contains $kS){ continue }
+                if($availKeys -notcontains $kS){ [void]$log.Add(('Automatic CPU/Vulkan include: release '+$relTag+' has no '+$kS+' package - skipped')); continue }
+                if(Test-Path -LiteralPath (Join-Path $enginesRoot ($kS+'\sd-cli.exe')) -PathType Leaf){ [void]$log.Add(('Automatic include skipped: the '+$kS+' variant is already installed in '+$enginesRoot+'\'+$kS)); continue }
+                $autoSmall+=$kS
+            }
+            if($autoSmall.Count -gt 0){ [void]$log.Add(('CPU and Vulkan builds are small - included automatically: '+($autoSmall -join ', '))) }
+        }
+        $extras=@($extras)+$autoSmall
         $plan=@()
         $plan+=@{ Key=$primaryKey; Target=$engineBin; IsPrimary=$true }
         foreach($k in $extras){ $plan+=@{ Key=$k; Target=(Join-Path $enginesRoot $k); IsPrimary=$false } }
@@ -5837,7 +6168,10 @@ Switching downloads only the files that are not already on disk and updates the 
                 $famInst=Get-SgEngineFamilyOfFiles $binNames
                 $famCache=Get-SgEngineFamilyOfFiles @($localEntry.Files)
                 $famWant=Get-SgEngineFamilyOfKey $primaryKey
-                if($extras.Count -gt 0){
+                # v0.3.50: the automatic CPU/Vulkan includes must NOT block the
+                # instant local rollback - only extras the user ticked by hand
+                # force the normal (downloading) path.
+                if(@($extras | Where-Object { $autoSmall -notcontains $_ }).Count -gt 0){
                     [void]$log.Add('Extra engine variants are selected - they are not cached locally, so the normal download is used.')
                 } elseif($famCache -eq '?' -or $famInst -eq '?' -or $famWant -eq '?'){
                     [void]$log.Add('The engine family of the local copy could not be determined - the normal download is used.')
@@ -5849,6 +6183,13 @@ Switching downloads only the files that are not already on disk and updates the 
                     [void]$log.Add(('Using the local engine copy (no download): '+$localZip))
                 }
             }
+        }
+        if($useLocal -and $autoSmall.Count -gt 0){
+            # v0.3.50: the local copy is ONE variant - the small extra
+            # variants are not part of the stored zip. Keep the rollback
+            # instant; nothing downloads.
+            [void]$log.Add('Local engine copy: the small CPU/Vulkan extra variants are not part of the stored zip - skipped this time.')
+            $plan=@($plan | Where-Object { $_.IsPrimary -or ($autoSmall -notcontains $_.Key) })
         }
         $assetFor={
             param($relIn,$keyIn)
@@ -5930,25 +6271,42 @@ Switching downloads only the files that are not already on disk and updates the 
         $modelsTotal=0
         foreach($mi in $modelPlan){ if($mi.RemoteSize -gt 0){ $modelsTotal+=$mi.RemoteSize } }
         if($modelPlan.Count -gt 0){ [void]$log.Add(('Models to update: '+(($modelPlan | ForEach-Object { $_.Name }) -join ', ')+' ('+(Format-SgModelSize $modelsTotal)+' total)')) }
-        # Disk space pre-check: download + unpack + backup must fit on both
-        # the temp drive and the drive holding the engine/models, or the
+        # Disk space pre-check: download + unpack + backup must fit, or the
         # install would fail halfway through replacing files.
+        # v0.3.50 (user: 'the estimated space on the drives is very off, and
+        # it says 2 different space on same drive'): the old 3x/4x
+        # multipliers overstated, and when temp + engine share ONE drive the
+        # dialog printed two different requirement numbers for that drive
+        # (read as free space - 'is my CPU broken?'). Now: same drive -> ONE
+        # combined figure (zip + unpack + installed files + backup ~ 3x);
+        # different drives -> ~2x on temp (download + unpack) and ~2x on the
+        # engine drive (new files + backup). The confirm dialog also shows
+        # the ACTUAL free space next to the requirement.
+        $sgTempRoot=([System.IO.Path]::GetPathRoot([System.IO.Path]::GetTempPath())).TrimEnd('\').ToUpperInvariant()
+        $sgBinRoot=([System.IO.Path]::GetPathRoot($engineBin)).TrimEnd('\').ToUpperInvariant()
         $needBase=500MB
         $totalDl=0
         foreach($k in $engineAssets.Keys){ $totalDl+=[int64]$engineAssets[$k].size }
         foreach($mj in $cudartAssets.Keys){ if(-not $cudartSkip.ContainsKey($mj)){ $totalDl+=[int64]$cudartAssets[$mj].size } }
-        # Engine files: zips + unpacked staging in temp; new files + backup
-        # + cache zip on the engine drive. The multipliers stay conservative
-        # because the remote asset size does not tell us the unpacked size.
-        $needEngineTemp=$totalDl*3 + $needBase
-        $needEngineBin=$totalDl*4 + $needBase
+        if($sgTempRoot -eq $sgBinRoot){
+            $needEngineTemp=$totalDl*3 + $needBase
+            $needEngineBin=$needEngineTemp
+        } else {
+            $needEngineTemp=$totalDl*2 + $needBase
+            $needEngineBin=$totalDl*2 + $needBase
+        }
         if($useLocal){
             # v0.3.46: no download - the engine files come from the local
             # copy, which is unpacked (temp) and copied over bin.
             $localZipBytes=0
             try { $localZipBytes=(Get-Item -LiteralPath $localZip).Length } catch { $localZipBytes=0 }
-            $needEngineTemp=$localZipBytes*2 + $needBase
-            $needEngineBin=$localZipBytes + $needBase
+            if($sgTempRoot -eq $sgBinRoot){
+                $needEngineTemp=$localZipBytes*3 + $needBase
+                $needEngineBin=$needEngineTemp
+            } else {
+                $needEngineTemp=$localZipBytes*2 + $needBase
+                $needEngineBin=$localZipBytes + $needBase
+            }
         }
         # v0.3.47 (user: 'big numbers'): a selected model is downloaded ONCE
         # into temp and copied ONCE onto its model drive. The old model is
@@ -5984,10 +6342,25 @@ Switching downloads only the files that are not already on disk and updates the 
             $dupAnswer=[System.Windows.Forms.MessageBox]::Show($g,$dupText,'Already up to date',[System.Windows.Forms.MessageBoxButtons]::YesNo,[System.Windows.Forms.MessageBoxIcon]::Question)
             if($dupAnswer -ne [System.Windows.Forms.DialogResult]::Yes){ [void]$log.Add('Reinstall cancelled at the up-to-date guard'); return }
         }
+        # v0.3.50 (user: 'very difficult to read, and its kinda repeating
+        # itself 3 times or more'): the confirm dialog said the same things
+        # TWICE - a per-variant plan AND a per-file download list, model
+        # sizes in two lists, disk space in two lines, backups in two
+        # sentences. One line per topic now: plan, models, download total,
+        # backups, disk space, time.
         $planText=''
-        foreach($p in $plan){ $planText+=((('  '+(& $variantLabelOf $p.Key))+$(if($p.IsPrimary){''}else{' (extra)'})+'  ->  '+$p.Target)+"`r`n") }
-        $modelText=if($modelPlan.Count -gt 0){ ((($modelPlan | ForEach-Object { $localBytes=[int64]0; $localAvailable=[int64]::TryParse([string]$_.LocalSize,[System.Globalization.NumberStyles]::Integer,[System.Globalization.CultureInfo]::InvariantCulture,[ref]$localBytes) -and $localBytes -gt 0; '  '+$_.Name+'  ('+(Format-SgModelSize $_.RemoteSize)+' download, current file: '+$(if($localAvailable){Format-SgModelSize $localBytes}else{'not installed'})+')' }) -join "`r`n")+"`r`n  Old model files: "+$(if($modelBackupCheck.Checked){'kept as <name>.old-<time> (renamed, instant - older backups beyond the newest 3 are deleted automatically)'}else{'overwritten WITHOUT a backup'})) } else { '  (no model updates selected)' }
-        $modelText+="`r`n"
+        foreach($p in $plan){
+            $plName=(([string](& $variantLabelOf $p.Key)).TrimEnd())
+            $plDest=$(if($p.IsPrimary){'  ->  replaces the current engine'}else{'  ->  '+$p.Target})
+            $planText+=(('  '+$plName+$plDest+"`r`n"))
+        }
+        $modelText=''
+        foreach($mi in @($modelPlan)){
+            $localBytes=[int64]0
+            $localAvailable=[int64]::TryParse([string]$mi.LocalSize,[System.Globalization.NumberStyles]::Integer,[System.Globalization.CultureInfo]::InvariantCulture,[ref]$localBytes) -and $localBytes -gt 0
+            $modelText+=(('  '+$mi.Name+'  ('+(Format-SgModelSize $mi.RemoteSize)+' download'+$(if($localAvailable){'; current file '+(Format-SgModelSize $localBytes)}else{'; new install'})+')')+"`r`n")
+        }
+        if($modelPlan.Count -eq 0){ $modelText='  (no model downloads selected)'+"`r`n" }
         $timeText='depends on your connection'
         if($measuredSpeed -le 0 -and $modelsTotal -gt 0){
             # v0.2.3: the user is about to download - this is the ONE moment
@@ -5997,21 +6370,41 @@ Switching downloads only the files that are not already on disk and updates the 
             if($probeUrl){ $measuredSpeed=Get-SgDownloadSpeedEstimate $probeUrl }
         }
         if($measuredSpeed -gt 0 -and $modelsTotal -gt 0){ $timeText='about '+[math]::Round(($modelsTotal/1MB)/$measuredSpeed/60,0)+' minutes for the models at your measured speed ('+[math]::Round($measuredSpeed,1)+' MB/s)' }
-        $dlText=''
+        # ONE download line instead of a per-file list - the plan above
+        # already names every package, the sizes add up to one total. The
+        # automatic fallback builds still get their own sizes spelled out
+        # (user: so it is obvious they are a few dozen MB, not 100 GB).
+        $engineDlTotal=[int64]0
+        foreach($k in $engineAssets.Keys){ $engineDlTotal+=[int64]$engineAssets[$k].size }
+        foreach($mj in $cudartAssets.Keys){ if(-not $cudartSkip.ContainsKey($mj)){ $engineDlTotal+=[int64]$cudartAssets[$mj].size } }
         if($useLocal){
             # v0.3.46: this build is stored on this computer - it is
             # installed from that local copy, nothing is downloaded.
-            $dlLine='  local engine copy - '+[System.IO.Path]::GetFileName($localZip)+'  ('+[math]::Round($localZipBytes/1MB)+' MB on disk, 0 MB download)'
-            $dlText+=($dlLine+"`r`n")
+            $dlLine='none for the engine - installed from the local copy ('+[System.IO.Path]::GetFileName($localZip)+', '+[math]::Round($localZipBytes/1MB)+' MB on disk)'
         } else {
-            foreach($p in $plan){ $a=$engineAssets[$p.Key]; $dlText+=((('  '+$a.name)+'  ('+[math]::Round($a.size/1MB)+' MB)')+"`r`n") }
-            foreach($mj in ($cudartAssets.Keys | Sort-Object)){ if($cudartSkip.ContainsKey($mj)){ continue }; $ca=$cudartAssets[$mj]; $dlText+=((('  '+$ca.name)+'  ('+[math]::Round($ca.size/1MB)+' MB)')+"`r`n") }
+            $dlLine='~'+(Format-SgModelSize $engineDlTotal 1)+' engine incl. CUDA runtime'
+            if($autoSmall.Count -gt 0){
+                $autoTotal=[int64]0; $autoParts=@()
+                foreach($kA in $autoSmall){ if($engineAssets.ContainsKey($kA)){ $autoTotal+=[int64]$engineAssets[$kA].size; $autoParts+=((([string](& $variantLabelOf $kA)).Trim())+' '+[math]::Round($engineAssets[$kA].size/1MB)+' MB') } }
+                $dlLine+=('  (automatic fallbacks included: '+($autoParts -join ' + ')+' = '+[math]::Round($autoTotal/1MB)+' MB total)')
+            }
         }
-        foreach($mi in $modelPlan){ $dlText+=(('  '+$mi.Name+'  ('+(Format-SgModelSize $mi.RemoteSize)+')')+"`r`n") }
+        if($modelsTotal -gt 0){ $dlLine+=(' + ~'+(Format-SgModelSize $modelsTotal 1)+' models') }
         $backupZip=Join-Path ([System.IO.Path]::GetDirectoryName($engineBin)) ('engine-backup-'+$stamp+'.zip')
         # Legacy (pre-compression) folder name, only checked when no zip exists.
         $backupDir=Join-Path ([System.IO.Path]::GetDirectoryName($engineBin)) ('engine-backup-'+$stamp)
-        $answer=[System.Windows.Forms.MessageBox]::Show($g,("Ready to install the update:`r`n`r`nRelease: {0}`r`nInstall plan:`r`n{1}Models to update:`r`n{2}Download:`r`n{3}Engine backup (compressed zip, engine-backup-<created at install start>.zip): {4}`r`nDisk space needed: about {5} on the temp drive and {6} on the engine+models drive`r`n  {8}`r`nEstimated model download time: {7}`r`n`r`nThe window stays responsive during the download - progress and a Cancel button are live throughout (GB-sized models still take minutes on slower connections).`r`n`r`nInstall now?" -f $relTag,$planText,$modelText,$dlText,$backupZip,(Format-SgModelSize $needTemp 1),(Format-SgModelSize $needBin 1),$timeText,$spaceBreakdown),'Install engine & model update',[System.Windows.Forms.MessageBoxButtons]::YesNo,[System.Windows.Forms.MessageBoxIcon]::Question)
+        $backupText='engine -> engine-backup-<created at install start>.zip (compressed, newest 3 kept)'
+        if($modelPlan.Count -gt 0){
+            $backupText+='; old model files -> <name>.old-<time> (instant renames, newest 3 kept)'+$(if(-not $modelBackupCheck.Checked){' - OFF, old files are overwritten'})
+        }
+        # v0.3.50: space line says what is NEEDED and shows the real free
+        # space next to it; one figure when temp + engine share a drive.
+        if($sgTempRoot -eq $sgBinRoot){
+            $spaceText=('~{0} free needed on {1} (free now: {2})' -f (Format-SgModelSize $needTemp 1),$sgTempRoot,(Format-SgModelSize $freeTemp 1))
+        } else {
+            $spaceText=('~{0} on {1} and ~{2} on {3} (free now: {4} / {5})' -f (Format-SgModelSize $needTemp 1),$sgTempRoot,(Format-SgModelSize $needBin 1),$sgBinRoot,(Format-SgModelSize $freeTemp 1),(Format-SgModelSize $freeBin 1))
+        }
+        $answer=[System.Windows.Forms.MessageBox]::Show($g,(('Ready to install:'+"`r`n`r`n"+'Release: {0}'+"`r`n"+'Engine plan:'+"`r`n"+'{1}Models:'+"`r`n"+'{2}Download: {3}'+"`r`n"+'Backups: {4}'+"`r`n"+'Disk space: {5}'+"`r`n"+'Model download time: {6}'+"`r`n`r`n"+'The window stays responsive during the install (progress and Cancel stay live; the dialog is locked at its size while the install runs).'+"`r`n`r`n"+'Install now?') -f $relTag,$planText,$modelText,$dlLine,$backupText,$spaceText,$timeText),'Install engine & model update',[System.Windows.Forms.MessageBoxButtons]::YesNo,[System.Windows.Forms.MessageBoxIcon]::Question)
         if($answer -ne [System.Windows.Forms.DialogResult]::Yes){ return }
         # v0.3.45: the stamp is taken when the INSTALL starts, not when the
         # dialog was opened - a dialog left open otherwise produces backup
@@ -6045,6 +6438,20 @@ Switching downloads only the files that are not already on disk and updates the 
             $cancelCheck={ if($script:SgEngineUpdateCancel){ throw 'Engine update cancelled by user.' } }
             $g.Cursor='WaitCursor'; $installBtn.Enabled=$false; $pageBtn.Enabled=$false
             $closeBtn.Enabled=$true; Set-SgButtonText $closeBtn 'Cancel install'; $busyBar.Visible=$true
+            # v0.3.50 (user: resizing during the install paused the download,
+            # and shrinking the height could hide the progress bar): freeze
+            # the dialog at the design size while the install runs. A drag
+            # would enter a modal sizing loop that stops the DoEvents pump,
+            # so the download stalls for as long as the drag lasts - and at
+            # the reduced minimum height the bar at y=710 falls below the
+            # client edge. A locked size rules out both.
+            # v0.3.50 follow-up (user: locked size still let them GRAB the
+            # edge, and the grab alone entered the sizing loop and paused
+            # the download): Windows starts its sizing modal loop based on
+            # the border style, not on Min/Max - so the sizing border must
+            # disappear entirely. FixedDialog has no sizing border: nothing
+            # to grab, no loop, no pause. Min/Max stays as belt and braces.
+            try { $g.Size=New-Object System.Drawing.Size(800,768); $g.MinimumSize=$g.Size; $g.MaximumSize=$g.Size; $g.FormBorderStyle='FixedDialog' } catch {}
             # v0.3.45: the pumped install processes clicks - everything that
             # could re-enter the engine swap is disabled until it finishes.
             $restoreBtn.Enabled=$false; $repairBtn.Enabled=$false; $releaseList.Enabled=$false; $variant.Enabled=$false; $modelBackupCheck.Enabled=$false; $modelsOnlyBtn.Enabled=$false; $precCombo.Enabled=$false; $modelsList.Enabled=$false
@@ -6197,6 +6604,12 @@ Switching downloads only the files that are not already on disk and updates the 
             } finally { $backupArchive.Dispose() }
             [void]$log.Add(('Backed up '+$replaced.Count+' files, '+[math]::Round((Get-Item -LiteralPath $backupZip).Length/1MB)+' MB compressed: '+(($replaced | Sort-Object) -join ', ')))
             if($unchanged.Count -gt 0){ [void]$log.Add(('Skipped '+$unchanged.Count+' unchanged files (identical to the new ones): '+(($unchanged | Sort-Object) -join ', '))) }
+            if($replaced.Count -eq 0){
+                # v0.3.50 fix (same fresh install): there was no previous
+                # engine, so the backup archive came out as a junk 22-byte
+                # empty zip. Nothing to restore from anyway - delete it.
+                try { Remove-Item -LiteralPath $backupZip -Force -ErrorAction Stop; [void]$log.Add('Fresh install - no previous engine files to back up, empty backup archive removed') } catch { [void]$log.Add(('WARNING: could not remove the empty backup archive: '+$_.Exception.Message)) }
+            }
             # Keep at most 3 engine backups: delete the oldest beyond that.
             $backupParent=[System.IO.Path]::GetDirectoryName($engineBin)
             $oldBackups=@(Get-ChildItem -LiteralPath $backupParent -File -Filter 'engine-backup-*.zip' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike 'engine-backup-cudart-*' } | Sort-Object -Property Name -Descending)
@@ -6241,6 +6654,12 @@ Switching downloads only the files that are not already on disk and updates the 
                     [void]$log.Add(('CUDA runtime backup: '+$cudartBackupZip+' ('+$cudartToReplace.Count+' files)'))
                 } catch { [void]$log.Add(('WARNING: could not back up the CUDA runtime: '+$_.Exception.Message)) }
             }
+            # v0.3.50 fix (fresh install, error log 20261130_213706): on a
+            # FIRST SETUP the bin folder does not exist yet (missing engine
+            # is normal) - the staged <name>.sgnew copy then died with 'part
+            # of the path was not found' and the whole update aborted after
+            # the downloads had already finished. Create the folder first.
+            try { New-Item -ItemType Directory -Path $engineBin -Force | Out-Null } catch { throw ('Could not create the engine folder '+$engineBin+': '+$_.Exception.Message) }
             foreach($p in $plan){
                 $filesP=@($engineFiles[$p.Key])
                 if($p.Key -like 'cuda*'){
@@ -6360,8 +6779,14 @@ Switching downloads only the files that are not already on disk and updates the 
                     if(Test-Path -LiteralPath $cacheZip -PathType Leaf){ Remove-Item -LiteralPath $cacheZip -Force }
                     $cacheArchive=[System.IO.Compression.ZipFile]::Open($cacheZip,[System.IO.Compression.ZipArchiveMode]::Create)
                     try {
+                        # v0.3.50 (user: 'I would call it a backup'):
+                        # the old wording talked about caching, which was
+                        # developer jargon - this is a local backup copy
+                        # used for repair and offline rollback.
+                        $sgCk=0
                         foreach($srcC in $cacheFiles){
-                            $status.Text=('Caching engine file '+[System.IO.Path]::GetFileName($srcC)+'...'); [System.Windows.Forms.Application]::DoEvents(); & $cancelCheck
+                            $sgCk++
+                            $status.Text=('Saving the local backup copy (for repair + rollback) '+$sgCk+'/'+$cacheFiles.Count+': '+[System.IO.Path]::GetFileName($srcC)+'...'); [System.Windows.Forms.Application]::DoEvents(); & $cancelCheck
                             $lvlC=[System.IO.Compression.CompressionLevel]::Optimal
                             if((Get-Item -LiteralPath $srcC).Length -gt 8MB){ $lvlC=[System.IO.Compression.CompressionLevel]::Fastest }
                             $nameC=[System.IO.Path]::GetFileName($srcC)
@@ -6391,11 +6816,11 @@ Switching downloads only the files that are not already on disk and updates the 
                             } finally { $swE.Dispose() }
                         } finally { $esE.Dispose() }
                     } finally { $cacheArchive.Dispose() }
-                    [void]$log.Add(('Engine file cache saved: '+$cacheZip+' ('+$cacheFiles.Count+' files, '+[math]::Round((Get-Item -LiteralPath $cacheZip).Length/1MB)+' MB) - lost engine files can now be repaired locally without any download'))
+                    [void]$log.Add(('Local backup copy saved for repair + offline rollback: '+$cacheZip+' ('+$cacheFiles.Count+' files, '+[math]::Round((Get-Item -LiteralPath $cacheZip).Length/1MB)+' MB) - lost engine files can now be repaired locally without any download'))
                     # Keep at most 2 caches: delete the oldest beyond that.
                     $oldCaches=@(Get-ChildItem -LiteralPath $cacheRoot -File -Filter 'cache-*.zip' -ErrorAction SilentlyContinue | Where-Object { $_.FullName -ne $cacheZip } | Sort-Object -Property Name -Descending)
-                    for($ci=1; $ci -lt $oldCaches.Count; $ci++){ try { Remove-Item -LiteralPath $oldCaches[$ci].FullName -Force -ErrorAction Stop; [void]$log.Add(('Deleted old engine file cache beyond the limit of 2 (total): '+$oldCaches[$ci].Name)) } catch {} }
-                } catch { [void]$log.Add(('WARNING: the engine file cache could not be saved: '+$_.Exception.Message)) }
+                    for($ci=1; $ci -lt $oldCaches.Count; $ci++){ try { Remove-Item -LiteralPath $oldCaches[$ci].FullName -Force -ErrorAction Stop; [void]$log.Add(('Deleted an old local backup copy beyond the limit of 2 (total): '+$oldCaches[$ci].Name)) } catch {} }
+                } catch { [void]$log.Add(('WARNING: the local backup copy could not be saved: '+$_.Exception.Message)) }
             }
             $extraLines=''; $extraOk=0; $extraWarn=0
             foreach($p in @($plan | Where-Object { -not $_.IsPrimary })){
@@ -6574,11 +6999,32 @@ Switching downloads only the files that are not already on disk and updates the 
             [System.Windows.Forms.MessageBox]::Show($g,("The engine update failed: {0}`r`n`r`n{1}`r`n`r`nDetails: logs\engine-update-{2}.txt" -f $_.Exception.Message,$restoredNote,$stamp),'Engine update failed',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Error)|Out-Null
         } finally {
             $g.Cursor='Default'; $installBtn.Enabled=$true; $pageBtn.Enabled=$true; $closeBtn.Enabled=$true; Set-SgButtonText $closeBtn 'Close'; $script:SgEngineUpdateBusy=$false; $script:SgEngineUpdateCancel=$false; $busyBar.Visible=$false; $ProgressPreference=$oldProgress
-            $restoreBtn.Enabled=$true; $repairBtn.Enabled=($null -ne $script:SgDlgRepair -and [string]$script:SgDlgRepair.Commit -eq [string]$installedCommit); $releaseList.Enabled=$true; $variant.Enabled=$true; $modelBackupCheck.Enabled=$true; $modelsOnlyBtn.Enabled=($script:SgDlgModels.Count -gt 0); $precCombo.Enabled=$true; $modelsList.Enabled=$true
+            # v0.3.50: sizing is unlocked again only after the install ends
+            # (this finally also runs on cancel and failure).
+            try { $g.FormBorderStyle='Sizable'; $g.MinimumSize=New-Object System.Drawing.Size(770,748); $g.MaximumSize=New-Object System.Drawing.Size(16384,768) } catch {}
+            $restoreBtn.Enabled=$true; $repairBtn.Enabled=($null -ne $script:SgDlgRepair -and [string]$script:SgDlgRepair.Commit -eq [string]$installedCommit); $releaseList.Enabled=$true; $variant.Enabled=$true; $modelBackupCheck.Enabled=$true; $modelsOnlyBtn.Enabled=($script:SgDlgModels.Count -gt 0); $modelsOnlyBtn.Visible=$true; $modelBackupCheck.Visible=($script:SgDlgModels.Count -gt 0); $precCombo.Enabled=$true; $modelsList.Enabled=$true
             foreach($kX in @($script:SgDlgConcrete)){ $cbX=$script:SgDlgExtras[$kX]; if($cbX){ $cbX.Enabled=$true } }
             try { $logDir=Join-Path $script:AppRoot 'logs'; if(-not(Test-Path -LiteralPath $logDir)){New-Item -ItemType Directory -Path $logDir -Force|Out-Null}; ($log -join "`r`n") | Set-Content -LiteralPath (Join-Path $logDir ('engine-update-'+$stamp+'.txt')) -Encoding UTF8 } catch {}
             Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
         }
+    })
+    # v0.3.50: width reflow for the resizable engine dialog - full-width
+    # controls stretch to the client width; the right-hand column (release
+    # notes, variant description, Repair/Close buttons) stays glued to the
+    # right edge. Height never changes (MaximumSize lock), so the stacked
+    # layout cannot overlap.
+    $g.Add_Resize({
+        try {
+            $sgW = $g.ClientSize.Width; if ($sgW -lt 770) { $sgW = 770 }
+            foreach ($sgWide in @($sub,$verPanel,$extraLabel,$extraFlow,$modelsLabel,$modelsList,$modelBackupCheck,$status,$busyBar)) {
+                try { $sgWide.Width = $sgW - 24 } catch {}
+            }
+            $notesLabel.Left = $sgW - 12 - $notesLabel.Width
+            $notes.Left = $sgW - 12 - $notes.Width
+            $variantDesc.Left = $sgW - 12 - $variantDesc.Width
+            $closeBtn.Left = $sgW - 12 - $closeBtn.Width
+            $repairBtn.Left = $sgW - 12 - $repairBtn.Width
+        } catch {}
     })
     [void]$g.ShowDialog($Owner)
     $g.Dispose()
@@ -6823,8 +7269,14 @@ function Show-GeneratorWindow {
         # v0.2.4: the CACHED card name is shown instantly (no 'GPU:
         # detecting...' wait). The live scan runs on a background runspace and
         # refreshes the label when it lands.
-        $cachedGpu = Get-SgCachedGpuName
-        if ($cachedGpu) { $gpuSubtitle = "GPU: $(Get-SgShortName $cachedGpu 34)" } else { $gpuSubtitle = 'GPU: detecting...' }
+        # v0.3.50: automatic is now resolved BY Sootglass (fastest NVIDIA card
+        # by VRAM, pinned by UUID) - show exactly that card, not a guess.
+        $autoGpu = Get-SgFastestCuda
+        if ($autoGpu) { $gpuSubtitle = "GPU: automatic ($((Get-SgShortName $autoGpu.Name 34)))" }
+        else {
+            $cachedGpu = Get-SgCachedGpuName
+            if ($cachedGpu) { $gpuSubtitle = "GPU: automatic ($(Get-SgShortName $cachedGpu 34))" } else { $gpuSubtitle = 'GPU: automatic (detecting...)' }
+        }
     }
     $subt=New-Object System.Windows.Forms.Label; $subt.Text="LOCAL IMAGE GENERATION  -  $gpuSubtitle"; $subt.ForeColor=$cMuted; $subt.AutoSize=$true; $head.Controls.Add($subt)
     # DPI-SAFE HEADER STACK (artifact fix): the old fixed offsets (title y=5,
@@ -6853,7 +7305,17 @@ function Show-GeneratorWindow {
     # NOTE: inside a GetNewClosure '$script:' may point at the closure's own
     # module scope, so every write to the app state goes through a top-level
     # function (Set-SgInventory / Set-SgGpuScanDone) instead.
-    $script:RefreshGpuSubtitle={ $items=Get-SgGpuScanResult; if($null -eq $items){ return }; $all=@($items); if($all.Count -eq 0){ $all=@(Get-GpuInventory) }; Set-SgInventory $all; Set-SgGpuScanDone; $tryGpus=@($all | Where-Object { -not $_.IsVirtual -and $_.Vendor -ne 'Unknown' }); if($tryGpus.Count -gt 0){ $gname=[string]$tryGpus[0].Name; if($gname.Length -gt 34){ $gname=$gname.Substring(0,33).TrimEnd()+[char]0x2026 }; $subt.Text="LOCAL IMAGE GENERATION  -  GPU: $gname"; Save-SgCachedGpuName $gname } else { $subt.Text="LOCAL IMAGE GENERATION  -  GPU: not detected" } }.GetNewClosure()
+    # v0.3.50: this refresh used to stamp the FIRST physical card, clobbering
+    # the 'automatic (...)' subtitle. Automatic is Sootglass's own choice now
+    # (fastest NVIDIA by VRAM, pinned by UUID) - show that card and keep the
+    # 'automatic' word, so the header always says what a run will actually use.
+    # v0.3.50 CLOSURE RULES (error-20261130_192908): inside GetNewClosure
+    # $script: may point at the closure's own module scope, so reading
+    # $script:Settings there threw 'method on a null-valued expression' - and
+    # nested functions (Get-SgShortName) are invisible to closures. Both are
+    # resolved OUTSIDE the closure and passed in as captured locals.
+    $sgAutoGpuExplicit = $script:Settings.Contains('PreferredGpuIndex') -and [int]$script:Settings.PreferredGpuIndex -ge 0
+    $script:RefreshGpuSubtitle={ $items=Get-SgGpuScanResult; if($null -eq $items){ return }; $all=@($items); if($all.Count -eq 0){ $all=@(Get-GpuInventory) }; Set-SgInventory $all; Set-SgGpuScanDone; $autoExplicit = $sgAutoGpuExplicit; if(-not $autoExplicit){ $autoGpu=Get-SgFastestCuda; if($autoGpu){ $an=[string]$autoGpu.Name; if($an.Length -gt 34){ $an=$an.Substring(0,33).TrimEnd()+[char]0x2026 }; $subt.Text="LOCAL IMAGE GENERATION  -  GPU: automatic ($an)"; Save-SgCachedGpuName $autoGpu.Name; return } }; $tryGpus=@($all | Where-Object { -not $_.IsVirtual -and $_.Vendor -ne 'Unknown' }); if($tryGpus.Count -gt 0){ $gname=[string]$tryGpus[0].Name; if($gname.Length -gt 34){ $gname=$gname.Substring(0,33).TrimEnd()+[char]0x2026 }; $subt.Text="LOCAL IMAGE GENERATION  -  GPU: $gname"; Save-SgCachedGpuName $gname } else { $subt.Text="LOCAL IMAGE GENERATION  -  GPU: not detected" } }.GetNewClosure()
     $backendText=[string]$script:Settings.Backend; if (-not $script:Settings.BackendSelectionSaved) { $backendText='Not configured' }
     $backendBadge=New-Object System.Windows.Forms.Label; $backendBadge.Text="BACKEND  $backendText"; $backendBadge.AutoSize=$true; $backendBadge.ForeColor=[System.Drawing.Color]::FromArgb(125,205,164); $backendBadge.Location=New-Object System.Drawing.Point(535,17); $head.Controls.Add($backendBadge)
     # Header OPTIONS MENU (v0.1.97, user: 'these are really options'): the
@@ -6966,17 +7428,37 @@ function Show-GeneratorWindow {
     $miSwitch.ToolTipText='Switch installed model precisions instantly (Quantized / Q8 / BF16).'+"`r`n"+'Shares VAE, tokenizer and engine; only diffusion model and LLM differ.'
     $miTex=$sgOptionsMenu.Items.Add('Window texture...')
     # v0.3.46 (user: 'im happy, then arrrghhh'): the keep-face restore is a
-    # choice, not a forced last step. Click cycles Full -> Soft -> Off.
-    $miKeep=$sgOptionsMenu.Items.Add($(if([string]$script:Settings.KeepRestore -eq 'Soft'){'Keep-face restore: Soft'} elseif([string]$script:Settings.KeepRestore -eq 'Off'){'Keep-face restore: Off'} else {'Keep-face restore: Full'}))
-    $miKeep.ToolTipText='Masked inpaint: how much of the ORIGINAL survives in the kept region.'+"`r`n"+'Full = pixel-exact face. Soft = 85% original + engine grain.'+"`r`n"+'Off = raw engine output. Click to cycle.'
-    $miKeep.Add_Click({
-        $nextKeep='Full'
-        if($script:Settings.Contains('KeepRestore')){ $nextKeep=switch([string]$script:Settings.KeepRestore){ 'Full'{'Soft'} 'Soft'{'Off'} default{'Full'} } }
-        $script:Settings.KeepRestore=$nextKeep
-        try { [void](Save-Settings) } catch {}
-        $miKeep.Text=$(switch($nextKeep){ 'Soft'{'Keep-face restore: Soft'} 'Off'{'Keep-face restore: Off'} default{'Keep-face restore: Full'} })
-        $status.Text=('Keep-face restore: '+$nextKeep+' - applies to masked inpaint completions')
+    # choice, not a forced last step.
+    # v0.3.50 (user: 'requires user to keep clicking that line to change'):
+    # the click-to-cycle item was replaced by a submenu with checkmarks -
+    # one click picks the mode directly and the open menu shows what is
+    # active, instead of cycling Full -> Soft -> Off blind.
+    $miKeep=$sgOptionsMenu.Items.Add('Keep-face restore')
+    $miKeep.ToolTipText='Masked inpaint: how much of the ORIGINAL survives in the kept region.'+"`r`n"+'Full = pixel-exact face. Soft = 85% original + engine grain.'+"`r`n"+'Off = raw engine output.'
+    $sgKeepModes=@('Full','Soft','Off')
+    $sgKeepItems=@{}
+    foreach($km in $sgKeepModes){
+        $kmi=$miKeep.DropDownItems.Add($(switch($km){ 'Full'{'Full - pixel-exact face'} 'Soft'{'Soft - 85% original + engine grain'} default{'Off - raw engine output'} }))
+        $kmi.CheckOnClick=$false
+        $sgKeepItems[$km]=$kmi
+        $kmi.Add_Click({
+            $script:Settings.KeepRestore=$km
+            try { [void](Save-Settings) } catch {}
+            foreach($km2 in $sgKeepModes){ $sgKeepItems[$km2].Checked=($km2 -eq $km) }
+            $status.Text=('Keep-face restore: '+$km+' - applies to masked inpaint completions')
+        })
+    }
+    # checkmarks are refreshed every time the submenu opens, so an external
+    # change (settings reset) can never leave a stale checkmark behind.
+    # anything not Soft/Off (missing after a settings reset) means Full.
+    $miKeep.Add_DropDownOpening({
+        $effKeep=[string]$script:Settings.KeepRestore
+        if($effKeep -ne 'Soft' -and $effKeep -ne 'Off'){ $effKeep='Full' }
+        foreach($km2 in $sgKeepModes){ $sgKeepItems[$km2].Checked=($km2 -eq $effKeep) }
     })
+    $effKeep=[string]$script:Settings.KeepRestore
+    if($effKeep -ne 'Soft' -and $effKeep -ne 'Off'){ $effKeep='Full' }
+    foreach($km2 in $sgKeepModes){ $sgKeepItems[$km2].Checked=($km2 -eq $effKeep) }
     $miTex.ToolTipText='Use one of your created images as a dimmed background texture'+"`r`n"+'for the main window. The image stays on disk; only its path is saved.'
     $miTex.Add_Click({
         $d=New-Object System.Windows.Forms.Form
@@ -7178,7 +7660,15 @@ try {
     $script:SgWindowTextureBitmap=$null
     function Set-SgWindowTexture {
         try {
-            foreach($p in @($head,$left,$right)){ $p.BackgroundImage=$null }
+            # v0.3.51 (user: 'the resizing gets really hard' after picking a
+            # texture): the panels repaint continuously during a resize drag,
+            # and Stretch re-samples the WHOLE source each frame. Double
+            # buffering removes the flicker/repaint storm that made dragging
+            # the window feel heavy.
+            foreach($p in @($head,$left,$right)){
+                $p.BackgroundImage=$null
+                try { $p.GetType().GetProperty('DoubleBuffered',[System.Reflection.BindingFlags]'Instance,NonPublic').SetValue($p,$true) } catch {}
+            }
             if($script:SgWindowTextureBitmap){ try { $script:SgWindowTextureBitmap.Dispose() } catch {}; $script:SgWindowTextureBitmap=$null }
             $texPath=Get-AbsoluteAppPath ([string]$script:Settings.WindowTexturePath)
             $texDim=[string]$script:Settings.WindowTextureDim
@@ -7188,10 +7678,20 @@ try {
                     $texAlpha=55
                     switch($texDim){ 'Light' { $texAlpha=30 } 'Strong' { $texAlpha=78 } default { $texAlpha=55 } }
                     $texVeil=[int][Math]::Round(255*($texAlpha/100.0))
-                    $texBmp=New-Object System.Drawing.Bitmap $texImg.Width,$texImg.Height
+                    # v0.3.51: the composited copy is capped at a 1600 px
+                    # long edge. The panels never display more than ~1000 px
+                    # wide, so a full-resolution generated image (4 MP and
+                    # up) was being bicubic-resampled to a 600x430 panel
+                    # three times per frame during a resize drag - capping
+                    # the copy makes the same paint nearly free with no
+                    # visible quality loss.
+                    $texScale=[Math]::Min(1.0,1600/[double][Math]::Max($texImg.Width,$texImg.Height))
+                    $texOutW=[int][Math]::Round($texImg.Width*$texScale); $texOutH=[int][Math]::Round($texImg.Height*$texScale)
+                    $texBmp=New-Object System.Drawing.Bitmap $texOutW,$texOutH
                     $texGr=[System.Drawing.Graphics]::FromImage($texBmp)
                     try {
-                        $texGr.DrawImage($texImg,0,0,$texImg.Width,$texImg.Height)
+                        $texGr.InterpolationMode=[System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+                        $texGr.DrawImage($texImg,0,0,$texOutW,$texOutH)
                         $texBrush=New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb($texVeil,10,13,20))
                         try { $texGr.FillRectangle($texBrush,0,0,$texBmp.Width,$texBmp.Height) } finally { $texBrush.Dispose() }
                     } finally { $texGr.Dispose() }
@@ -7324,12 +7824,12 @@ try {
             $sumNegFlat=($sumNeg -replace '\s*\r?\n+\s*',', ').Trim()
             if([bool]$script:Settings.SafeMode){
                 if($sumNegFlat -notmatch '(?i)\b(nsfw|nude|naked)\b'){ $sumNegFlat=($sumNegFlat.Trim(', ')+', nsfw, nude, naked, explicit, gore').Trim(', ') }
-                $enabledOptions.Add('Negative prompt (Safe mode adds safety terms): '+$sumNegFlat)
+                $enabledOptions.Add('Negative prompt (Content filter adds safety terms): '+$sumNegFlat)
             } else {
                 $enabledOptions.Add('Negative prompt: '+$sumNegFlat)
             }
         } elseif([bool]$script:Settings.SafeMode){
-            $enabledOptions.Add('Safe mode (adds safety terms to the negative prompt)')
+            $enabledOptions.Add('Content filter (adds safety terms to the negative prompt)')
         }
         $sumSampler=[string]$script:Settings.SamplingMethod
         if($sumSampler -and $sumSampler -notmatch '^Default \('){$enabledOptions.Add('Sampler: '+$sumSampler)}
@@ -9439,13 +9939,13 @@ $speedScale = 0.0
         # the positive prompt.
         $effectiveNegative = [string]$job.NegativePrompt
         if ([bool]$script:Settings.SafeMode) {
-            # Safe mode: also steer the SAMPLING away from sexual content with
+            # Content filter (SafeMode key): also steer the SAMPLING away from sexual content with
             # concept words, in case a clean prompt still drifts that way.
             # Concept words only - a negative prompt cannot censor or follow
             # instructions (the real block is the prompt gate above).
             if ($effectiveNegative -notmatch '(?i)\b(nsfw|nude|naked)\b') {
                 $effectiveNegative = ($effectiveNegative.Trim(', ') + ', nsfw, nude, naked, explicit, gore').Trim(', ')
-                $log.AppendText("`r`nSafe mode: safety terms (nsfw, nude, naked, explicit, gore) added to the negative prompt.")
+                $log.AppendText("`r`nContent filter: safety terms (nsfw, nude, naked, explicit, gore) added to the negative prompt.")
             }
         }
         if ($effectiveNegative) { $argsList.Add('-n'); $argsList.Add((Quote-ProcessArgument $effectiveNegative)) }
@@ -9544,6 +10044,17 @@ $speedScale = 0.0
                 $psi.EnvironmentVariables[$deviceEnv] = $deviceValue
             }
         }
+        elseif ([string]$job.Backend -match '^CUDA') {
+            # Automatic GPU: make the choice ourselves - the fastest physical
+            # NVIDIA card, pinned by UUID (see Get-SgFastestCuda above).
+            $sgAuto = Get-SgFastestCuda
+            if ($sgAuto) { $psi.EnvironmentVariables['CUDA_VISIBLE_DEVICES'] = $sgAuto.Uuid }
+        }
+        # AMD (HIP) / Intel (SYCL): on Windows there is no driver tool we can
+        # rely on to enumerate device UUIDs (no nvidia-smi equivalent ships
+        # with the engine), so an automatic run stays at the engine's default
+        # device - correct on the usual single-card setup. A user with more
+        # than one AMD/Intel card picks one in Hardware / Setup explicitly.
 
         $proc = New-Object System.Diagnostics.Process
         $proc.StartInfo = $psi
@@ -10647,7 +11158,17 @@ $speedScale = 0.0
                 $script:SgLayoutInit=$null; Update-SgLayoutLabel
             }
         }
-        $generationPrompt=if($isLayoutPrompt){$p}elseif($stylePrefix -and -not $p.ToLowerInvariant().StartsWith($stylePrefix.ToLowerInvariant())){"$stylePrefix, $p"}else{$p}
+        # v0.3.50 (user: prompt 'impress me' produced a cat-dog chimera and
+        # melted arms): a very short prompt leaves the model to improvise,
+        # which is exactly where the mush lives - subject fusion and anatomy
+        # soup. A typed prompt shorter than 15 characters gets a small
+        # quality block appended, so even a lazy prompt inherits composition
+        # and detail guidance on top of the selected style. Layout prompts
+        # (their own steering) are exempt, and the history still records the
+        # prompt exactly as typed.
+        $sgShortBoost='highly detailed, sharp focus, strong composition, professional quality'
+        $sgShortPrompt=($p.Length -lt 15)
+        $generationPrompt=if($isLayoutPrompt){$p}elseif($stylePrefix -and -not $p.ToLowerInvariant().StartsWith($stylePrefix.ToLowerInvariant())){"$stylePrefix, $p$(if($sgShortPrompt){', '+$sgShortBoost})"}elseif($sgShortPrompt){"$p, $sgShortBoost"}else{$p}
         $basePrompt=$generationPrompt
         $pass2Prompt=$null; $initMask2=$null
         # v0.3.46: LAYOUT steering - with an init image active, tell the
@@ -10890,7 +11411,11 @@ $speedScale = 0.0
         # exiting, which used to race (the new instance could see the old one
         # as 'already running' and exit).
         $psExe=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-        if(Test-Path -LiteralPath $psExe){Start-Process -FilePath $psExe -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Quote-ProcessArgument $PSCommandPath),'-SetupOnly','-ReturnToGenerator')}
+        # v0.3.50: same treatment as the rescan relaunch - the fresh copy runs
+        # DIRECTLY (-SgHiddenConsole skips the second self-relaunch) with a
+        # born-minimized console, parked 1x1 by Hide-SgConsoleWindow. No black
+        # PowerShell window behind the setup dialog.
+        if(Test-Path -LiteralPath $psExe){Start-Process -FilePath $psExe -ArgumentList @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-STA','-File',(Quote-ProcessArgument $PSCommandPath),'-SetupOnly','-ReturnToGenerator','-SgHiddenConsole') -WindowStyle Minimized}
     }
 }
 
@@ -10900,6 +11425,23 @@ try { Hide-SgConsoleWindow } catch {}
 try {
     if ($SetupOnly -or -not [bool]$script:Settings.HardwareSetupComplete) {
         Show-SgSetupDialog
+        # v0.3.50: 'Rescan hardware' restarts the app straight back into this
+        # dialog (a fresh process does the fresh scan). Release the mutex
+        # BEFORE the relaunch - the same race the SETUP round-trip fixed.
+        if ($script:SgSetupRescanRequested) {
+            $psExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            try { [void]$script:InstanceMutex.ReleaseMutex() } catch {}
+            try { $script:InstanceMutex.Dispose() } catch {}
+            # -ReturnToGenerator so the flow continues to the generator after
+            # the rescan dialog is saved (first-run does the same on Save).
+            # -SgHiddenConsole + Minimized: the fresh copy runs DIRECTLY (no
+            # second self-relaunch) and its console is born minimized, then
+            # parked 1x1 by Hide-SgConsoleWindow - no black window behind the
+            # setup dialog. The dialog still forces itself Normal + centered
+            # in Shown, so the minimized launch state cannot hide it.
+            if (Test-Path -LiteralPath $psExe) { Start-Process -FilePath $psExe -ArgumentList @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-STA','-File',(Quote-ProcessArgument $PSCommandPath),'-SetupOnly','-ReturnToGenerator','-SgHiddenConsole') -WindowStyle Minimized }
+            exit 0
+        }
     }
     if ((-not $SetupOnly -or $ReturnToGenerator) -and [bool]$script:Settings.HardwareSetupComplete) {
         # v0.3.46 fix (2026-11-27): NO second Load-Settings here. Settings
