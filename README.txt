@@ -1,4 +1,4 @@
-﻿SOOTGLASS STUDIO (v0.3.49)
+﻿SOOTGLASS STUDIO (v0.3.50)
 ===========================
 Generate images with the open MOSS-Image model on your own computer - with
 one download, one window, and zero command line.

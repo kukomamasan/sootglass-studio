@@ -58,7 +58,7 @@ try {
 # any UI appears), so the password prompt and every window run without a
 # visible console. Startup problems still surface: a top-level try/catch
 # shows a message box and writes a log file.
-$script:AppVersion = '0.3.49'
+$script:AppVersion = '0.3.50'
 $script:ConfigDir = Join-Path $script:AppRoot 'config'
 $script:ConfigFile = Join-Path $script:ConfigDir 'settings.json'
 $script:Settings = [ordered]@{ Backend = 'Auto'; BackendSelectionSaved = $false; EnginePath = (Join-Path $script:AppRoot 'bin\sd-cli.exe'); HardwareSetupComplete = $false; ImageStyle = 'Photorealistic'; PreferredGpuIndex = -1; PreferredGpuName = ''; ShowEngineCommandLine = '1'; SafeMode = $false; PowerSaver = 'Off'; KeepRestore = 'Full' }
@@ -987,7 +987,12 @@ foreach($action in @($browse,$refresh,$test,$setupHistoryCode,$save)) {
 }
 foreach($action in @($refresh,$test,$setupHistoryCode,$save)) { $action.Top=628; $action.Height=34 }
 
-$form.Add_Shown({ if (-not $script:Settings.HardwareSetupComplete) { [System.Windows.Forms.MessageBox]::Show('Welcome to Sootglass Studio. Review the detected adapters and choose the backend that matches your engine build.','First-run setup',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null } })
+# v0.3.50: the launcher relaunches minimized and Windows applies the process
+# show state to the FIRST window shown. When hardware setup is pending that is
+# this form - without the explicit restore it came up minimized, so the
+# welcome box disappeared and the user saw nothing after clicking OK.
+$form.Add_Shown({ try { if ($this.WindowState -ne [System.Windows.Forms.FormWindowState]::Normal) { $this.WindowState = [System.Windows.Forms.FormWindowState]::Normal } } catch {};
+    if (-not $script:Settings.HardwareSetupComplete) { [System.Windows.Forms.MessageBox]::Show('Welcome to Sootglass Studio. Review the detected adapters and choose the backend that matches your engine build.','First-run setup',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null } })
 [void]$form.ShowDialog()
 }
 
