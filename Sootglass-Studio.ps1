@@ -992,6 +992,16 @@ foreach($action in @($refresh,$test,$setupHistoryCode,$save)) { $action.Top=628;
 # this form - without the explicit restore it came up minimized, so the
 # welcome box disappeared and the user saw nothing after clicking OK.
 $form.Add_Shown({ try { if ($this.WindowState -ne [System.Windows.Forms.FormWindowState]::Normal) { $this.WindowState = [System.Windows.Forms.FormWindowState]::Normal } } catch {};
+    # CenterScreen is decided before the show, and the minimized first-window
+    # show state restores the window at the console's default position instead.
+    # Re-center on the work area AFTER the restore, so the setup dialog always
+    # opens in the middle of the screen.
+    # New-Object Point(A,B) with computed A,B trips over PowerShell's comma
+    # (Object[] before the constructor call), so X and Y are built separately.
+    try { $sgWa=[System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea;
+          $sgX=[int](($sgWa.Width-$this.Width)/2)+$sgWa.X;
+          $sgY=[int](($sgWa.Height-$this.Height)/2)+$sgWa.Y;
+          $this.Location=New-Object System.Drawing.Point($sgX,$sgY) } catch {};
     if (-not $script:Settings.HardwareSetupComplete) { [System.Windows.Forms.MessageBox]::Show('Welcome to Sootglass Studio. Review the detected adapters and choose the backend that matches your engine build.','First-run setup',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null } })
 [void]$form.ShowDialog()
 }
