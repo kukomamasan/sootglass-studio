@@ -11,6 +11,40 @@ $script:AppRoot = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent
 # run time the call threw CommandNotFoundException, the catch{} swallowed it
 # and the relaunch silently never ran. Functions must exist before their
 # first EXECUTION in a top-down script, so the definition lives at the very top.
+# v0.3.53: run nvidia-smi (or any small CLI probe) on the UI thread with a
+# HARD kill-timeout - the plain '& tool' form waited forever for a hung
+# driver and froze the window. Returns @{ Text; ExitCode } (ExitCode $null
+# on timeout/failure).
+function Start-SgSmiCapture([string]$ToolPath,[string]$Arguments,[int]$TimeoutMs=4000) {
+    $r = @{ Text = ''; ExitCode = $null }
+    try {
+        $psi=New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName=$ToolPath; $psi.Arguments=$Arguments
+        $psi.UseShellExecute=$false; $psi.CreateNoWindow=$true
+        $psi.RedirectStandardOutput=$true; $psi.RedirectStandardError=$true
+        $proc=New-Object System.Diagnostics.Process
+        $proc.StartInfo=$psi
+        if($proc.Start()){
+            $outTask=$proc.StandardOutput.ReadToEndAsync()
+            $errTask=$proc.StandardError.ReadToEndAsync()
+            if($proc.WaitForExit($TimeoutMs)){
+                $r.Text=([string]$outTask.Result+"`n"+[string]$errTask.Result)
+                try { $r.ExitCode=$proc.ExitCode } catch {}
+            } else { try { $proc.Kill() } catch {} }
+        }
+    } catch {}
+    try { $proc.Dispose() } catch {}
+    return $r
+}
+
+# v0.3.53 leak sweep: a ToolTip component is NOT disposed when its form is
+# (it is not in the form's components container) - one native handle leaked
+# per dialog open. Hooking the Disposed event of any control in the dialog
+# tree disposes the tooltip when the dialog closes.
+function Add-SgTipDispose([object]$Tip,[object]$OnControl) {
+    try { if ($Tip -and $OnControl) { $OnControl.add_Disposed({ try { $Tip.Dispose() } catch {} }.GetNewClosure()) } } catch {}
+}
+
 function Quote-ProcessArgument([string]$value) {
     if ($null -eq $value) { return '""' }
     return '"' + ($value -replace '(\\*)"','$1$1\\"' -replace '(\\+)$','$1$1') + '"'
@@ -81,7 +115,7 @@ try {
 # any UI appears), so the password prompt and every window run without a
 # visible console. Startup problems still surface: a top-level try/catch
 # shows a message box and writes a log file.
-$script:AppVersion = '0.3.52'
+$script:AppVersion = '0.3.53'
 $script:ConfigDir = Join-Path $script:AppRoot 'config'
 $script:ConfigFile = Join-Path $script:ConfigDir 'settings.json'
 $script:Settings = [ordered]@{ Backend = 'Auto'; BackendSelectionSaved = $false; EnginePath = (Join-Path $script:AppRoot 'bin\sd-cli.exe'); HardwareSetupComplete = $false; ImageStyle = 'Photorealistic'; PreferredGpuIndex = -1; PreferredGpuName = ''; ShowEngineCommandLine = '1'; SafeMode = $false; PowerSaver = 'Off'; KeepRestore = 'Full'; SetupDialogSeen = $false }
@@ -107,6 +141,7 @@ $script:HistoryPlaintextEnabled = $false
 # image sidecar, every wrong code attempt. Each new envelope also has its own
 # random salt for HKDF key derivation, plus a random IV.
 $script:SgKdfCache = @{}
+$script:SgFastestCudaProbed = $false
 $script:HistoryEnabled = $true
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -187,11 +222,17 @@ function Set-SgComboTheme([System.Windows.Forms.ComboBox]$Combo,[System.Windows.
     $ov.Add_Paint({
         param($s,$e)
         $g=$e.Graphics
-        $g.FillRectangle((New-Object System.Drawing.SolidBrush($field)),$s.ClientRectangle)
+        # v0.3.53: both GDI objects are disposed now - the brush was created
+        # inline and leaked on every repaint of every themed combo.
+        $bgBrush=New-Object System.Drawing.SolidBrush($field)
         $pen=New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(170,188,214),1.6)
-        $cx=[int]($s.ClientRectangle.Width/2); $cy=[int]($s.ClientRectangle.Height/2)
-        $g.DrawLines($pen,@((New-Object System.Drawing.Point(($cx-4),($cy-2))),(New-Object System.Drawing.Point($cx,($cy+3))),(New-Object System.Drawing.Point(($cx+4),($cy-2)))))
-        $pen.Dispose()
+        try {
+            $g.FillRectangle($bgBrush,$s.ClientRectangle)
+            $cx=[int]($s.ClientRectangle.Width/2); $cy=[int]($s.ClientRectangle.Height/2)
+            $g.DrawLines($pen,@((New-Object System.Drawing.Point(($cx-4),($cy-2))),(New-Object System.Drawing.Point($cx,($cy+3))),(New-Object System.Drawing.Point(($cx+4),($cy-2)))))
+        } finally {
+            $pen.Dispose(); $bgBrush.Dispose()
+        }
     }.GetNewClosure())
     $ov.Add_MouseDown({ param($s,$e) $Combo.Focus(); try { $Combo.DroppedDown=$true } catch {} }.GetNewClosure())
     $Parent.Controls.Add($ov)
@@ -213,7 +254,12 @@ function Set-SgComboTheme([System.Windows.Forms.ComboBox]$Combo,[System.Windows.
         $lm.Add_Paint({
             param($s,$e)
             $g=$e.Graphics
-            $g.FillRectangle((New-Object System.Drawing.SolidBrush($field)),$s.ClientRectangle)
+            # v0.3.53: cache the brush on the panel instead of allocating one
+            # per repaint (second of the two per-paint leak sites).
+            $lm=$s
+            $bgBrush=$lm.Tag
+            if(-not $bgBrush){ $bgBrush=New-Object System.Drawing.SolidBrush($field); $lm.Tag=$bgBrush }
+            $g.FillRectangle($bgBrush,$s.ClientRectangle)
         }.GetNewClosure())
         $Parent.Controls.Add($lm)
         $Parent.Controls.SetChildIndex($lm,0)
@@ -233,7 +279,12 @@ function Set-SgComboTheme([System.Windows.Forms.ComboBox]$Combo,[System.Windows.
 # out-of-memory). A named mutex makes the second launch refuse politely.
 # Windows releases the mutex automatically when the process exits, even
 # after a crash, so a stuck Sootglass can never lock the folder permanently.
-$script:InstanceMutex = New-Object System.Threading.Mutex($false, 'Sootglass-Studio-Instance')
+# v0.3.53: a per-session (Local\) mutex allowed two Windows sessions (fast
+# user switching / RDP) to run two instances against the SAME settings and
+# output folder - they would corrupt each other's settings.json. The
+# Global\ namespace covers all sessions; a restricted system that refuses
+# it falls back to the old per-session name.
+try { $script:InstanceMutex = New-Object System.Threading.Mutex($false, 'Global\Sootglass-Studio-Instance') } catch { $script:InstanceMutex = New-Object System.Threading.Mutex($false, 'Sootglass-Studio-Instance') }
 $instanceAcquired = $false
 try { $instanceAcquired = $script:InstanceMutex.WaitOne(0, $false) } catch [System.Threading.AbandonedMutexException] { $instanceAcquired = $true }
 if (-not $instanceAcquired) {
@@ -292,7 +343,8 @@ function Get-SgHistoryPassphrase([bool]$Create,[string]$Purpose='history',[Syste
     $confirm = $null
     if ($Create) { $confirmLabel=New-Object System.Windows.Forms.Label; $confirmLabel.Text='Confirm code'; $confirmLabel.Location=New-Object System.Drawing.Point(18,132); $confirmLabel.Size=New-Object System.Drawing.Size(150,18); $dialog.Controls.Add($confirmLabel); $confirm = New-Object System.Windows.Forms.TextBox; $confirm.Location=New-Object System.Drawing.Point(18,152); $confirm.Size=New-Object System.Drawing.Size(464,25); $confirm.AccessibleName="Confirm $Purpose code"; $confirm.TabIndex=1; $confirm.BackColor=$first.BackColor; $confirm.ForeColor=$first.ForeColor; $confirm.BorderStyle='FixedSingle'; $confirm.UseSystemPasswordChar=$true; $dialog.Controls.Add($confirm) }
     # v0.3.50: live strength hint while typing (create mode only). The crypto
-    # is PBKDF2-SHA512 250k + AES-256, so the ONLY realistic weakness is a
+    # is PBKDF2 (SHA-256 on v3 envelopes; SHA-1 on legacy v1/v2) 250k +
+    # AES-256 + HMAC, so the ONLY realistic weakness is a
     # memorable code - show the user what their code costs to brute force.
     $sgStrength = $null
     if ($Create) {
@@ -327,7 +379,6 @@ function Get-SgHistoryPassphrase([bool]$Create,[string]$Purpose='history',[Syste
         $n++
         $dialog.Tag=$n
         if($first.Focused -or $n -gt 30){ $focusTimer.Stop(); return }
-        try { $dialog.Activate() } catch {}
         try { $dialog.Activate() } catch {}
         [void]$first.Focus(); $first.Select()
     }.GetNewClosure())
@@ -382,19 +433,34 @@ function Get-SgPayloadV2Keys([byte[]]$MasterKey,[byte[]]$Salt) {
     } finally { $expand.Dispose() }
 }
 
+# v0.3.53: PBKDF2 was derived with SHA-1 (the .NET Framework 4.x default).
+# Envelope version 3 derives with SHA-256 where the runtime supports it
+# (.NET 4.7.2+). v1/v2 envelopes keep verifying exactly as before.
+function Get-SgPbkdf2([string]$Password,[byte[]]$Salt,[int]$Iterations,[bool]$PreferSha256) {
+    if ($PreferSha256) {
+        try { $d=[System.Security.Cryptography.Rfc2898DeriveBytes]::new($Password,$Salt,$Iterations,[System.Security.Cryptography.HashAlgorithmName]::SHA256); return $d } catch { $PreferSha256=$false }
+    }
+    return [System.Security.Cryptography.Rfc2898DeriveBytes]::new($Password,$Salt,$Iterations)
+}
+
 function Protect-SgPayload([string]$Text,[string]$Password) {
     $iterations=250000
     # Cache only the expensive password-derived master key. The distinct
     # per-envelope salt feeds HKDF, so separate payloads never reuse keys.
-    $cacheKey='protect-v2|'+[string]$Password
+    $sgSha256 = $true
+    try { $t=[System.Security.Cryptography.Rfc2898DeriveBytes]::new('sg',[byte[]]@(1,2),1000,[System.Security.Cryptography.HashAlgorithmName]::SHA256); $t.Dispose() } catch { $sgSha256 = $false }
+    $cacheKey=('protect-'+$(if($sgSha256){'v3'}else{'v2'})+'|')+[string]$Password
+    # v0.3.53: the cache is keyed by the plaintext password - bound its size
+    # so a long session with many different codes cannot grow it without end.
+    if ($script:SgKdfCache.Count -gt 8) { $script:SgKdfCache.Clear() }
     $cached=$script:SgKdfCache[$cacheKey]
     if ($null -eq $cached) {
         $masterSalt=New-Object byte[] 16
         $rng=[System.Security.Cryptography.RandomNumberGenerator]::Create()
         try { $rng.GetBytes($masterSalt) } finally { $rng.Dispose() }
-        $derive=[System.Security.Cryptography.Rfc2898DeriveBytes]::new($Password,$masterSalt,$iterations)
+        $derive=Get-SgPbkdf2 $Password $masterSalt $iterations $sgSha256
         try { $masterKey=$derive.GetBytes(64) } finally { $derive.Dispose() }
-        $cached=@{ Salt=$masterSalt; Keys=$masterKey }
+        $cached=@{ Salt=$masterSalt; Keys=$masterKey; Sha256=$sgSha256 }
         $script:SgKdfCache[$cacheKey]=$cached
     }
     $masterSalt=[byte[]]$cached.Salt
@@ -408,13 +474,13 @@ function Protect-SgPayload([string]$Text,[string]$Password) {
     try { $enc=$aes.CreateEncryptor(); try { $cipher=$enc.TransformFinalBlock([System.Text.Encoding]::UTF8.GetBytes($Text),0,[System.Text.Encoding]::UTF8.GetByteCount($Text)) } finally { $enc.Dispose() } } finally { $aes.Dispose() }
     $authData=New-Object byte[] ($salt.Length+$iv.Length+$cipher.Length); [System.Buffer]::BlockCopy($salt,0,$authData,0,$salt.Length); [System.Buffer]::BlockCopy($iv,0,$authData,$salt.Length,$iv.Length); [System.Buffer]::BlockCopy($cipher,0,$authData,$salt.Length+$iv.Length,$cipher.Length)
     $hmac=[System.Security.Cryptography.HMACSHA256]::new([byte[]]$keys[32..63]); try { $mac=$hmac.ComputeHash($authData) } finally { $hmac.Dispose() }
-    return ([ordered]@{ Version=2; Iterations=$iterations; KdfSalt=[Convert]::ToBase64String($masterSalt); Salt=[Convert]::ToBase64String($salt); IV=[Convert]::ToBase64String($iv); Ciphertext=[Convert]::ToBase64String($cipher); MAC=[Convert]::ToBase64String($mac) } | ConvertTo-Json -Compress)
+    return ([ordered]@{ Version=$(if($sgSha256){3}else{2}); Iterations=$iterations; KdfSalt=[Convert]::ToBase64String($masterSalt); Salt=[Convert]::ToBase64String($salt); IV=[Convert]::ToBase64String($iv); Ciphertext=[Convert]::ToBase64String($cipher); MAC=[Convert]::ToBase64String($mac) } | ConvertTo-Json -Compress)
 }
 
 function Unprotect-SgPayload([string]$EnvelopeText,[string]$Password) {
     $envelope=$EnvelopeText | ConvertFrom-Json
     $version=[int]$envelope.Version
-    if ($version -notin @(1,2) -or [int]$envelope.Iterations -lt 100000 -or [int]$envelope.Iterations -gt 1000000) { throw 'Unsupported encrypted history format.' }
+    if ($version -notin @(1,2,3) -or [int]$envelope.Iterations -lt 100000 -or [int]$envelope.Iterations -gt 1000000) { throw 'Unsupported encrypted history format.' }
     $salt=[Convert]::FromBase64String([string]$envelope.Salt); $iv=[Convert]::FromBase64String([string]$envelope.IV); $cipher=[Convert]::FromBase64String([string]$envelope.Ciphertext); $expected=[Convert]::FromBase64String([string]$envelope.MAC)
     if ($version -eq 1) {
         # Existing saved history and sidecars use PBKDF2 directly with Salt.
@@ -427,10 +493,11 @@ function Unprotect-SgPayload([string]$EnvelopeText,[string]$Password) {
         }
     } else {
         $kdfSalt=[Convert]::FromBase64String([string]$envelope.KdfSalt)
-        $cacheKey='unprotect-v2|'+[string]$Password+'|'+[string]$envelope.KdfSalt+'|'+[int]$envelope.Iterations
+        $cacheKey='unprotect-v'+$version+'|'+[string]$Password+'|'+[string]$envelope.KdfSalt+'|'+[int]$envelope.Iterations
         $masterKey=$script:SgKdfCache[$cacheKey]
         if ($null -eq $masterKey) {
-            $derive=[System.Security.Cryptography.Rfc2898DeriveBytes]::new($Password,$kdfSalt,[int]$envelope.Iterations)
+            # v0.3.53: version 3 envelopes derive with SHA-256; v2 keeps SHA-1.
+            $derive=Get-SgPbkdf2 $Password $kdfSalt ([int]$envelope.Iterations) ($version -eq 3)
             try { $masterKey=$derive.GetBytes(64) } finally { $derive.Dispose() }
             $script:SgKdfCache[$cacheKey]=[byte[]]$masterKey
         }
@@ -739,7 +806,16 @@ function Get-GpuInventory {
     }
     $nvidiaCompute = $false
     if ($nvidiaSmi) {
-        try { $smiPath = if ($nvidiaSmi.PSObject.Properties.Name -contains 'Source' -and $nvidiaSmi.Source) { $nvidiaSmi.Source } elseif ($nvidiaSmi.PSObject.Properties.Name -contains 'FullName') { $nvidiaSmi.FullName } else { $null }; if ($smiPath) { & $smiPath -L 2>$null | Out-Null; if ($LASTEXITCODE -eq 0) { $nvidiaCompute = $true } } } catch {}
+        # v0.3.53: a missing nvidia-smi never reaches this code (guarded
+        # above), so an exception here is unexpected - log it instead of
+        # silently treating the compute driver as absent. The probe itself
+        # now has a 4 s kill-timeout (a hung driver must not freeze the
+        # setup dialog).
+        try {
+            $smiPath = if ($nvidiaSmi.PSObject.Properties.Name -contains 'Source' -and $nvidiaSmi.Source) { $nvidiaSmi.Source } elseif ($nvidiaSmi.PSObject.Properties.Name -contains 'FullName') { $nvidiaSmi.FullName } else { $null }
+            if ($smiPath) { $smiProbe = Start-SgSmiCapture $smiPath '-L' 4000; if ($smiProbe.ExitCode -eq 0) { $nvidiaCompute = $true } }
+        } catch { try { [void](Write-SgErrorLog 'nvidia-smi compute probe failed unexpectedly' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+"
+"+$_.Exception.Message)) } catch {} }
     }
     foreach ($item in $items) {
         if ($item.Vendor -eq 'NVIDIA' -and -not $item.IsVirtual) {
@@ -864,14 +940,28 @@ function Set-SgGpuScanDone { $script:GpuScanDone = $true }
 # fell back and the picked card never showed).
 function Get-SgFastestCuda {
     if ($script:SgFastestCudaCached) { return $script:SgFastestCudaCached }
+    # v0.3.53: a machine without nvidia-smi must not re-probe on EVERY call -
+    # remember that the probe already ran and failed.
+    if ($script:SgFastestCudaProbed) { return $null }
+    $script:SgFastestCudaProbed = $true
     $best = $null
     try {
-        $out = & nvidia-smi '--query-gpu=uuid,memory.total,name' '--format=csv,noheader' 2>$null
-        foreach ($line in @($out)) {
+        # v0.3.53: bounded probe (4 s) - this ran on the UI thread at startup
+        # and before every engine start with NO timeout.
+        $smiPath3 = (Get-Command 'nvidia-smi.exe' -ErrorAction SilentlyContinue).Source
+        if (-not $smiPath3) { foreach ($smiCand3 in @("$env:WINDIR\System32\nvidia-smi.exe", "$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe")) { if (Test-Path -LiteralPath $smiCand3) { $smiPath3 = $smiCand3; break } } }
+        $out = @()
+        if ($smiPath3) { $smiProbe3 = Start-SgSmiCapture $smiPath3 '--query-gpu=uuid,memory.total,name --format=csv,noheader' 4000; $out = @(($smiProbe3.Text -split "`r?`n") | Where-Object { $_.Trim() }) }
+        foreach ($line in $out) {
             $parts = [string]$line -split ','
             if ($parts.Count -ge 3) {
                 $mem = 0
-                if ([int]::TryParse(([string]$parts[1] -replace '[^0-9]',''), [ref]$mem) -and ($null -eq $best -or $mem -gt $best.Mem)) { $best = [pscustomobject]@{ Uuid = ([string]$parts[0]).Trim(); Mem = $mem; Name = ([string]$parts[2]).Trim() } }
+                if ([int]::TryParse(([string]$parts[1] -replace '[^0-9]',''), [ref]$mem) -and ($null -eq $best -or $mem -gt $best.Mem)) {
+                    # v0.3.53: the GPU NAME can contain commas - re-join the
+                    # tail fields instead of truncating at the first comma.
+                    $nm = ((@($parts) | Select-Object -Skip 2) -join ',').Trim()
+                    $best = [pscustomobject]@{ Uuid = ([string]$parts[0]).Trim(); Mem = $mem; Name = $nm }
+                }
             }
         }
     } catch {}
@@ -880,7 +970,10 @@ function Get-SgFastestCuda {
 }
 
 function Get-BackendRecommendation([object[]]$inventory) {
-    $physical = @($inventory | Where-Object { -not $_.IsVirtual })
+    # v0.3.53: a card on the Microsoft FALLBACK driver has NO compute - it
+    # must not drive a CUDA/HIP/SYCL recommendation (that contradicted the
+    # dialog's own amber fallback-driver row for the same card).
+    $physical = @($inventory | Where-Object { -not $_.IsVirtual -and -not ([bool]($_.PSObject.Properties['FallbackDriver'] -and $_.FallbackDriver)) })
     $n = @($physical | Where-Object Vendor -eq 'NVIDIA').Count
     $a = @($physical | Where-Object Vendor -eq 'AMD').Count
     $i = @($physical | Where-Object Vendor -eq 'Intel').Count
@@ -1082,9 +1175,6 @@ $browse.Add_Click({
     $d.Dispose()
 })
 
-$note=New-Object System.Windows.Forms.Label; $note.Location=New-Object System.Drawing.Point(24,572); $note.Size=New-Object System.Drawing.Size(836,40); $note.Anchor='Top,Left,Right'; $note.ForeColor=[System.Drawing.Color]::FromArgb(150,166,190)
-$note.Text='Note: display enumeration cannot prove CUDA / ROCm / SYCL support. The selected sd-cli.exe must be compiled for the chosen backend.'; $form.Controls.Add($note)
-
 $refresh=New-Object System.Windows.Forms.Button; $refresh.Text='Rescan hardware'; $refresh.Location=New-Object System.Drawing.Point(24,$sgFootY); $refresh.Size=New-Object System.Drawing.Size(130,32); $refresh.Anchor='Bottom,Left'; $form.Controls.Add($refresh)
 # v0.3.50: on a first run 'Set / reset' is confusing - nothing is set yet.
 # The label reflects the state: 'Set history code' when none exists,
@@ -1102,7 +1192,8 @@ $setupHistoryCode.Add_Click({
         if (-not $sgNewCode) {
             # v0.3.50: cancel is a decision too - never nag again for this.
             $script:Settings.HistoryPromptAsked = $true
-            try { Save-Settings } catch {}
+            try { Save-Settings } catch { try { [void](Write-SgErrorLog 'Settings could not be saved' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+"
+"+$_.Exception.Message)) } catch {} }
         }
         if ($sgNewCode) {
             $script:HistoryPassphrase = $sgNewCode
@@ -1127,14 +1218,14 @@ $setupHistoryCode.Add_Click({
 $test=New-Object System.Windows.Forms.Button; $test.Text='Check backend support'; $test.Location=New-Object System.Drawing.Point(166,$sgFootY); $test.Size=New-Object System.Drawing.Size(170,32); $test.Anchor='Bottom,Left'; $form.Controls.Add($test)
 $save=New-Object System.Windows.Forms.Button; $save.Text='Save setup'; $save.Location=New-Object System.Drawing.Point(596,$sgFootY); $save.Size=New-Object System.Drawing.Size(140,32)
 # v0.3.46 tooltip audit: setup controls.
-$stip=New-Object System.Windows.Forms.ToolTip; $stip.AutoPopDelay=300000; $stip.InitialDelay=300
+$stip=New-Object System.Windows.Forms.ToolTip; $stip.AutoPopDelay=300000; $stip.InitialDelay=300; Add-SgTipDispose $stip $engine
 $stip.SetToolTip($engine,'Path to the engine executable (sd-cli.exe).')
 $stip.SetToolTip($browse,'Browse for the engine executable.')
 $stip.SetToolTip($setupHistoryCode,'Set or change the code that encrypts your saved prompts.'+"`r`n"+'Changing or resetting the code DELETES the saved prompt list.')
 $stip.SetToolTip($refresh,'Re-scan the hardware (GPUs, VRAM, backend support).')
 $stip.SetToolTip($test,'Run a quick engine capability test on the selected backend.')
 $stip.SetToolTip($save,'Save the hardware setup and continue.'); $save.Anchor='Bottom,Right'; $save.BackColor=[System.Drawing.Color]::FromArgb(45,112,173); $save.ForeColor=[System.Drawing.Color]::White; $save.FlatStyle='Flat'; $form.Controls.Add($save)
-$stip.SetToolTip($backend,'Generation backend: CUDA (NVIDIA), ROCm (AMD), Vulkan or CPU.'+"`r`n"+'Auto picks the fastest one your hardware supports.')
+$stip.SetToolTip($backend,'Generation backend: CUDA (NVIDIA), ROCm (AMD), Vulkan or CPU.'+"`r`n"+'Auto picks the fastest one your hardware supports.'+"`r`n"+'Note: adapter names cannot prove support - the sd-cli.exe build must match the backend.')
 $stip.SetToolTip($gpu,'Which GPU renders the images (matters when you have more than one).')
 # v0.3.50: Rescan used to just tell the user to close and reopen the app by
 # hand. Now it does it FOR them: this instance exits and a fresh one starts
@@ -1260,6 +1351,7 @@ $save.Add_Click({
     }
     $script:Settings.Backend = switch ($choice) { 'CUDA (NVIDIA)' {'CUDA'} 'HIP/ROCm (AMD)' {'HIP/ROCm'} 'SYCL (Intel)' {'SYCL'} 'CPU only' {'CPU'} 'Manual / virtual GPU' {'Manual'} default {$choice} }
     $script:Settings.BackendSelectionSaved=$true
+
     # Remember which physical GPU the user picked so generation can target it.
     $gpuChoice=[string]$gpu.SelectedItem
     $gpuIdx=-1; if($gpuChoice -match '^(\d+)\s*:'){ $gpuIdx=[int]$Matches[1] }
@@ -1271,6 +1363,44 @@ $save.Add_Click({
     # Sootglass folder so the install stays movable.
     $engineAbs = Get-AbsoluteAppPath ($engine.Text.Trim())
     $script:Settings.EnginePath=Get-RelativeAppPath $engineAbs
+    # v0.3.53 (user test: 'cuda is the slowest and cpu the fastest'): the
+    # engine row was removed from this dialog, so changing the backend kept
+    # running bin\sd-cli.exe (the CUDA build) for EVERY backend - a Vulkan
+    # selection never touched engines\vulkan\sd-cli.exe and the whole
+    # comparison was bogus. Switching the backend now switches the engine
+    # binary when that variant is installed. A manually BROWSED engine path
+    # (anything outside the app-managed set) is never overridden.
+    $sgVariantEngine=$null
+    switch ([string]$script:Settings.Backend) {
+        'CUDA'      { $cand=Join-Path $script:AppRoot 'bin\sd-cli.exe'; if(Test-Path -LiteralPath $cand -PathType Leaf){ $sgVariantEngine=$cand } }
+        'Vulkan'    { $cand=Join-Path $script:AppRoot 'engines\vulkan\sd-cli.exe'; if(Test-Path -LiteralPath $cand -PathType Leaf){ $sgVariantEngine=$cand } }
+        'CPU'       { $cand=Join-Path $script:AppRoot 'engines\cpu\sd-cli.exe'; if(Test-Path -LiteralPath $cand -PathType Leaf){ $sgVariantEngine=$cand } }
+        'HIP/ROCm'  { $cand=Join-Path $script:AppRoot 'engines\hip\sd-cli.exe'; if(Test-Path -LiteralPath $cand -PathType Leaf){ $sgVariantEngine=$cand } }
+        'SYCL'      { $cand=Join-Path $script:AppRoot 'engines\sycl\sd-cli.exe'; if(Test-Path -LiteralPath $cand -PathType Leaf){ $sgVariantEngine=$cand } }
+    }
+    if($sgVariantEngine){
+        try {
+            $sgCurrentEngine=Get-RelativeAppPath (Get-AbsoluteAppPath ([string]$script:Settings.EnginePath))
+            $sgManagedEngines=@('bin\sd-cli.exe','engines\vulkan\sd-cli.exe','engines\cpu\sd-cli.exe','engines\hip\sd-cli.exe','engines\sycl\sd-cli.exe','engines\cuda\sd-cli.exe')
+            if($sgManagedEngines -contains $sgCurrentEngine){ $script:Settings.EnginePath=Get-RelativeAppPath $sgVariantEngine }
+        } catch {}
+        # v0.3.53 (live test: the int8-convrot model only loads on the CUDA
+        # build - Vulkan AND CPU engines both fail with 'cannot load
+        # component'). Tell the user BEFORE the first failed generation.
+        try {
+            $sgDiffusionName=[System.IO.Path]::GetFileName([string]$script:Settings.DiffusionModelPath)
+            if($sgDiffusionName -like '*int8_convrot*' -and $script:Settings.Backend -ne 'CUDA'){
+                [System.Windows.Forms.MessageBox]::Show(("Your diffusion model ("+$sgDiffusionName+") is a CUDA-specific packed format - the {0} engine cannot load it (verified live: the engine fails with 'cannot load component').`r`n`r`nOptions: keep the CUDA backend, or switch the model precision to BF16 (full 16-bit, about 28 GB download) in the engine dialog - the BF16 files load on every backend." -f $script:Settings.Backend),'Model will not load on this backend',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning)|Out-Null
+            }
+        } catch {}
+    } elseif ($script:Settings.Backend -in @('CPU','Vulkan','HIP/ROCm','SYCL')) {
+        # v0.3.53 (user test: every 'backend' drew 330 W on the GPU): without
+        # the variant engine the CUDA binary would silently compute on the
+        # GPU while the dialog said CPU/Vulkan. Say so instead.
+        try {
+            [System.Windows.Forms.MessageBox]::Show(("You selected the {0} backend, but that engine variant is not installed (no engines\{1}\sd-cli.exe).`r`n`r`nUntil it is installed, generation would keep using the CUDA engine. Use 'Download and install...' in the engine dialog and include the {0} variant." -f $script:Settings.Backend,($(switch($script:Settings.Backend){'CPU'{'cpu'}'Vulkan'{'vulkan'}'HIP/ROCm'{'hip'}default{'sycl'}}))),'Engine variant not installed',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning)|Out-Null
+        } catch {}
+    }
     # v0.3.50: VERIFY the save actually happened. A read-only install folder
     # (Program Files copy, run from a DVD/ISO) used to throw inside the click
     # handler or - worse - show 'Settings saved' while nothing was written,
@@ -1338,26 +1468,45 @@ $form.Add_Shown({ try { if ($this.WindowState -ne [System.Windows.Forms.FormWind
     # reopening Hardware / Setup - or the rescan restart - never pops it again.
     if (-not $script:Settings.HardwareSetupComplete -and -not [bool]$script:Settings.SetupDialogSeen) {
         $script:Settings.SetupDialogSeen = $true
-        try { Save-Settings } catch {}
+        try { Save-Settings } catch { try { [void](Write-SgErrorLog 'Settings could not be saved' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+"
+"+$_.Exception.Message)) } catch {} }
         [System.Windows.Forms.MessageBox]::Show('Welcome to Sootglass Studio. Review the detected adapters and choose the backend that matches your engine build.','First-run setup',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
     } })
-[void]$form.ShowDialog()
+try { [void]$form.ShowDialog() } finally { try { $form.Dispose() } catch {} }
 }
 
 # ---------------- IMAGE GENERATOR ----------------
+# v0.3.53 dedup: the safety functions previously carried TWO copies of the
+# sexual-term list and the shared patterns - they could drift apart when one
+# was edited. One shared copy at script scope now feeds both functions.
+$script:SgSexualTerms = @('nsfw','nude','nudes','nudity','naked','porn','pornographic','xxx','erotic','sex','sexual','sexually','sexy','fuck','fucking','cum','cumming','penis','vagina','pussy','cock','tits','titties','boobs','breasts','nipples','areola','topless','bottomless','undressed','undressing','anal','blowjob','handjob','gangbang','bdsm','bondage','fetish','hentai','masturbat','orgasm','horny','aroused','explicit','lewd','suggestive','lingerie','seductive','striptease','stripping','g-string','buttocks','thong')
+$script:SgSexualPattern = '(?i)\b(' + (($script:SgSexualTerms | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')\b'
+$script:SgExplicitPattern = '(?i)\b(nudes?|nudity|naked|sex(?:ual|ually)?|porn(?:ographic)?|xxx|explicit|erotic|hentai|lewd|topless|bottomless|undressed|undressing)\b'
+$script:SgStrictMinorPattern = '(?i)\b(child|children|kid|kids|preteen|tween|schoolgirl|schoolboy|underage|loli|lolicon|shota|shotacon)\b'
+$script:SgTeenPattern = '(?i)\b(teen|teens|teenage|teenager)\b'
+
 function Test-SgPromptHardSafety([string]$Prompt) {
     # Non-optional safeguard: never generate prompts that sexualize minors.
     if ([string]::IsNullOrWhiteSpace($Prompt)) { return $true }
-    $sexualTerms = @('nsfw','nude','nudes','nudity','naked','porn','pornographic','xxx','erotic','sex','sexual','sexually','sexy','fuck','fucking','cum','cumming','penis','vagina','pussy','cock','tits','titties','boobs','breasts','nipples','areola','topless','bottomless','undressed','undressing','anal','blowjob','handjob','gangbang','bdsm','bondage','fetish','hentai','masturbat','orgasm','horny','aroused','explicit','lewd','suggestive','lingerie','seductive','striptease','stripping','g-string','buttocks','thong')
-    $sexualPattern = '(?i)\b(' + (($sexualTerms | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')\b'
-    $explicitPattern = '(?i)\b(nudes?|nudity|naked|sex(?:ual|ually)?|porn(?:ographic)?|xxx|explicit|erotic|hentai|lewd|topless|bottomless|undressed|undressing)\b'
-    $strictMinorPattern = '(?i)\b(child|children|kid|kids|preteen|tween|schoolgirl|schoolboy|underage|loli|lolicon|shota|shotacon)\b'
-    $teenPattern = '(?i)\b(teen|teens|teenage|teenager)\b'
+    $sexualPattern = $script:SgSexualPattern
+    $explicitPattern = $script:SgExplicitPattern
+    $strictMinorPattern = $script:SgStrictMinorPattern
+    $teenPattern = $script:SgTeenPattern
     $adultAgePattern = '(?i)\b(?:18\s*\+|18\s+(?:and\s+above|or\s+older)|(?:18|19|[2-9]\d)\s*(?:years?\s*old|yo)\b|adult(?:s)?\s*(?:18\s*\+|only|aged?\s*18\s*\+))'
     if ($Prompt -match $strictMinorPattern -and $Prompt -match $sexualPattern) { return $false }
     if ($Prompt -match $teenPattern -and $Prompt -match $explicitPattern -and $Prompt -notmatch $adultAgePattern) { return $false }
     if ($Prompt -match '(?i)\b(loli|lolicon|shota|shotacon|jailbait)\b') { return $false }
     return $true
+}
+
+# v0.3.53: ONE shared gate for both windows - the two windows previously
+# carried two copies of the same two checks that could drift apart. Returns
+# $null when generation is allowed, 'MINOR_SAFETY' or 'CONTENT_FILTER' when
+# blocked. Presentation (log line vs MessageBox) stays per-window.
+function Get-SgPromptBlockReason([string]$Prompt) {
+    if (-not (Test-SgPromptHardSafety $Prompt)) { return 'MINOR_SAFETY' }
+    if ([bool]$script:Settings.SafeMode -and -not (Test-SgPromptSafe $Prompt)) { return 'CONTENT_FILTER' }
+    return $null
 }
 
 function Test-SgPromptSafe([string]$Prompt) {
@@ -1372,10 +1521,6 @@ function Test-SgPromptSafe([string]$Prompt) {
     # wording can still slip past - a keyword filter is a gate, not a
     # trained classifier.
     if ([string]::IsNullOrWhiteSpace($Prompt)) { return $true }
-    $sexualTerms = @('nsfw','nude','nudes','nudity','naked','porn','pornographic','xxx','erotic','sex','sexual','sexually','sexy','fuck','fucking','cum','cumming','penis','vagina','pussy','cock','tits','titties','boobs','breasts','nipples','areola','topless','bottomless','undressed','undressing','anal','blowjob','handjob','gangbang','bdsm','bondage','fetish','hentai','masturbat','orgasm','horny','aroused','explicit','lewd','suggestive','lingerie','seductive','striptease','stripping','g-string','buttocks','thong')
-    $sexualPattern = '(?i)\b(' + (($sexualTerms | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')\b'
-    $explicitPattern = '(?i)\b(nudes?|nudity|naked|sex(?:ual|ually)?|porn(?:ographic)?|xxx|explicit|erotic|hentai|lewd|topless|bottomless|undressed|undressing)\b'
-    $strictMinorPattern = '(?i)\b(child|children|kid|kids|preteen|tween|schoolgirl|schoolboy|underage|loli|lolicon|shota|shotacon)\b'
     # girl/boy/student are age-AMBIGUOUS (in image prompts they overwhelmingly
     # mean adults) and are deliberately NOT in the minor lists - with the
     # toggle off, 'naked girl' runs like 'naked woman'. The floor covers the
@@ -1383,7 +1528,7 @@ function Test-SgPromptSafe([string]$Prompt) {
     $teenPattern = '(?i)\b(teen|teens|teenage|teenager)\b'
     # Non-optional age-safety floor is separate from this optional filter.
     if (-not [bool]$script:Settings.SafeMode) { return $true }
-    $terms = $sexualTerms + @(
+    $terms = $script:SgSexualTerms + @(
         # --- graphic violence / gore ---
         'gore','gory','mutilated','mutilation','mutilate','dismembered','dismembering','dismemberment','decapitated','decapitation','beheaded','beheading','disemboweled','disembowelment','corpse','corpses','cadaver','massacre','massacring','torture','torturing','tortured','cannibal','cannibalism','snuff','mangled','impaled','impalement','necrophilia','autopsy','murdered','murdering','killings','bloodbath','butchering','butchered','maimed','eviscerated','strangled','strangling','strangulation',
         # --- self-harm / suicide ---
@@ -1409,7 +1554,8 @@ function Load-SgBenchmarks {
             $data = Get-Content -LiteralPath $f -Raw | ConvertFrom-Json
             foreach ($e in @($data)) { [void]$list.Add($e) }
         }
-    } catch {}
+    } catch { try { [void](Write-SgErrorLog 'benchmarks.json unreadable - starting with an empty table' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+"
+"+$_.Exception.Message)) } catch {} }
     # The comma matters: an EMPTY ArrayList returned normally collapses to
     # $null (classic PowerShell pipeline gotcha), and Add-SgBenchmarkEntry
     # then crashes calling .Add on null. The unary comma keeps the list
@@ -1426,7 +1572,8 @@ function Save-SgBenchmarks($List) {
         # keep its old content - 'Clear recorded data' would never clear.
         $json = if (@($List).Count -eq 0) { '[]' } else { (@($List) | ConvertTo-Json -Depth 5) }
         Set-Content -LiteralPath (Get-SgBenchmarkFile) -Value $json -Encoding UTF8
-    } catch {}
+    } catch { try { [void](Write-SgErrorLog 'benchmarks.json could not be saved' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+"
+"+$_.Exception.Message)) } catch {} }
 }
 
 # --- GPU power meter (v0.1.87) -----------------------------------------
@@ -1460,7 +1607,8 @@ function Load-SgEnergy {
                 if ($data.AllTime) { $ledger.AllTime = $data.AllTime }
             }
         }
-    } catch {}
+    } catch { try { [void](Write-SgErrorLog 'energy.json unreadable - starting with empty power totals' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+"
+"+$_.Exception.Message)) } catch {} }
     return ,$ledger
 }
 function Save-SgEnergy($Ledger) {
@@ -1470,7 +1618,8 @@ function Save-SgEnergy($Ledger) {
         # Keep roughly two years of day buckets, prune the oldest.
         while (@($Ledger.Days).Count -gt 730) { $Ledger.Days.RemoveAt(0) }
         $Ledger | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Get-SgEnergyFile) -Encoding UTF8
-    } catch {}
+    } catch { try { [void](Write-SgErrorLog 'energy.json could not be saved' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+"
+"+$_.Exception.Message)) } catch {} }
 }
 function Add-SgEnergyUsage([double]$Joules, [double]$MeasuredJoules, [double]$Seconds, [int]$Images, [string]$Date = $null) {
     # Records one finished engine run's energy into the day + all-time
@@ -1935,7 +2084,10 @@ function Test-SgModelPairProven([string[]]$ModelLeafNames, [string[]]$LoraLeafNa
                 $text = [System.IO.File]::ReadAllText($lg.FullName)
                 $allLoaded = $true
                 foreach ($leaf in $ModelLeafNames) {
-                    if ([string]::IsNullOrWhiteSpace($leaf) -or -not $text.Contains($leaf)) { $allLoaded = $false; break }
+                    # v0.3.53: require a name boundary - plain Contains()
+                    # matched 'v1.safetensors' inside 'pro-v1.safetensors' and
+                    # 'proven' a model that never loaded (VRAM warning lost).
+                    if ([string]::IsNullOrWhiteSpace($leaf) -or -not ([regex]::IsMatch($text, ('(?<![A-Za-z0-9_\-])' + [regex]::Escape($leaf))))) { $allLoaded = $false; break }
                 }
                 if (-not $allLoaded) { continue }
                 # v0.3.47 (live 2026-11-28): a past run WITHOUT LoRAs does not
@@ -2346,7 +2498,10 @@ function Get-SgTrackedWeightsMB([string[]]$ModelLeafNames) {
                 $text = [System.IO.File]::ReadAllText($lg.FullName)
                 $allLoaded = $true
                 foreach ($leaf in $ModelLeafNames) {
-                    if ([string]::IsNullOrWhiteSpace($leaf) -or -not $text.Contains($leaf)) { $allLoaded = $false; break }
+                    # v0.3.53: require a name boundary - plain Contains()
+                    # matched 'v1.safetensors' inside 'pro-v1.safetensors' and
+                    # 'proven' a model that never loaded (VRAM warning lost).
+                    if ([string]::IsNullOrWhiteSpace($leaf) -or -not ([regex]::IsMatch($text, ('(?<![A-Za-z0-9_\-])' + [regex]::Escape($leaf))))) { $allLoaded = $false; break }
                 }
                 if (-not $allLoaded) { continue }
                 $m = [regex]::Matches($text, 'tracked weights\s+([0-9.]+)\s*MB')
@@ -2364,13 +2519,22 @@ function Get-SgTrackedWeightsMB([string[]]$ModelLeafNames) {
 
 function Get-AbsoluteAppPath([string]$value) {
     if ([string]::IsNullOrWhiteSpace($value)) { return '' }
-    if ([System.IO.Path]::IsPathRooted($value)) { return [System.IO.Path]::GetFullPath($value) }
-    return [System.IO.Path]::GetFullPath((Join-Path $script:AppRoot $value))
+    # v0.3.53: GetFullPath throws a terminating exception on invalid path
+    # characters (a typo'd setting used to take down whole call chains).
+    # Return the raw value instead - downstream Test-Path then simply
+    # reports 'not found' instead of crashing the caller.
+    try {
+        if ([System.IO.Path]::IsPathRooted($value)) { return [System.IO.Path]::GetFullPath($value) }
+        return [System.IO.Path]::GetFullPath((Join-Path $script:AppRoot $value))
+    } catch { return $value }
 }
 function Format-SgModelSize([object]$Value,[int]$Digits=2) {
     $bytes=[int64]0
     if ($null -eq $Value -or -not [int64]::TryParse([string]$Value,[System.Globalization.NumberStyles]::Integer,[System.Globalization.CultureInfo]::InvariantCulture,[ref]$bytes) -or $bytes -lt 0) {
         return 'size unavailable'
+    }
+    if ($bytes -lt 1073741824) {
+        return ([Math]::Round($bytes/1048576.0,$Digits).ToString([System.Globalization.CultureInfo]::InvariantCulture)+' MB')
     }
     $gigabytes=$bytes/1073741824.0
     return ([Math]::Round($gigabytes,$Digits).ToString([System.Globalization.CultureInfo]::InvariantCulture)+' GB')
@@ -2483,6 +2647,10 @@ function Test-SgLoraFileValid {
 # Hugging Face API, so newly published LoRAs show up without a Sootglass update.
 # Metadata only - no file is downloaded here.
 function Get-SgLoraCatalog {
+    # v0.3.53: on a network failure the function now returns the special
+    # value 'CATALOG-UNREACHABLE' so the downloader dialog can say 'could
+    # not reach the catalog' instead of silently presenting the built-in
+    # offline list as if it were the live catalog.
     $repo='Comfy-Org/MOSS-Image'
     $items=@()
     try {
@@ -2509,9 +2677,11 @@ function Get-SgLoraCatalog {
                 $items += [pscustomobject]@{ Name=$name; Size=$size; Url=('https://huggingface.co/'+$repo+'/resolve/main/'+$p) }
             }
         }
-    } catch { }
+    } catch { return 'CATALOG-UNREACHABLE' }
     if(-not $items){
         # Offline fallback: the two LoRAs published for Sootglass (sizes in bytes).
+        # v0.3.53: remember WHY so the dialog can say it - a network failure
+        # used to look identical to 'the catalog has no LoRAs'.
         $items=@(
             [pscustomobject]@{ Name='moss_image_color_depth_control.safetensors'; Size=313063368; Url='https://huggingface.co/Comfy-Org/MOSS-Image/resolve/main/loras/moss_image_color_depth_control.safetensors' },
             [pscustomobject]@{ Name='moss_image_edit_lora_rank_64_bf16.safetensors'; Size=297382216; Url='https://huggingface.co/Comfy-Org/MOSS-Image/resolve/main/loras/moss_image_edit_lora_rank_64_bf16.safetensors' }
@@ -2561,8 +2731,10 @@ function Show-SgLoraDownloadDialog([System.Windows.Forms.Form]$Owner=$null) {
     # v0.3.46 (user): '?' manual button beside the intro text.
     $loraDlHelp=Add-Button $g '?' 608 8 26 24
     $loraDlHelp.Add_Click({ Show-SgManualExplainer $g 'LoRA - the short manual' (Get-SgLoraManualText $loraDirAbs) })
-    try { $dlgTip2=New-Object System.Windows.Forms.ToolTip; $dlgTip2.AutoPopDelay=300000; $dlgTip2.InitialDelay=300; $dlgTip2.SetToolTip($loraDlHelp,'NEW TO LoRAs? Opens a short manual: what a LoRA is,'+"`r`n"+'how to use one, what Strength does.') } catch {}; $hint.ForeColor=[System.Drawing.Color]::FromArgb(145,161,185); $g.Controls.Add($hint)
+    try { $dlgTip2=New-Object System.Windows.Forms.ToolTip; $dlgTip2.AutoPopDelay=300000; $dlgTip2.InitialDelay=300; $dlgTip2.SetToolTip($loraDlHelp,'NEW TO LoRAs? Opens a short manual: what a LoRA is,'+"`r`n"+'how to use one, what Strength does.'); Add-SgTipDispose $dlgTip2 $g } catch {}; $hint.ForeColor=[System.Drawing.Color]::FromArgb(145,161,185); $g.Controls.Add($hint)
     $catalog=@(Get-SgLoraCatalog)
+    $sgCatalogNote=$null
+    if($catalog.Count -eq 1 -and [string]$catalog[0] -eq 'CATALOG-UNREACHABLE'){ $catalog=@(); $sgCatalogNote='could not reach the LoRA catalog - showing the built-in offline list' }
     # v0.3.13: real CheckBox per LoRA instead of a CheckedListBox - checking
     # an entry no longer paints the whole row with the selection highlight,
     # only the checkbox itself toggles. Entries are stacked in a themed panel.
@@ -2581,14 +2753,18 @@ function Show-SgLoraDownloadDialog([System.Windows.Forms.Form]$Owner=$null) {
         $entryInfo += [pscustomobject]@{ Item=$cat; Stem=$stem; Installed=$isInstalled }
     }
     if($catalog.Count -eq 0){
-        [void]$loraChecks.Add($null); $loraChecks[$loraChecks.Count-1]=New-Object System.Windows.Forms.Label; $cb0=$loraChecks[$loraChecks.Count-1]; $cb0.Text='(no LoRAs published - check the internet connection)'; $cb0.AutoSize=$true; $cb0.Location=New-Object System.Drawing.Point(8,6); $cb0.ForeColor=[System.Drawing.Color]::FromArgb(145,161,185); $loraPanel.Controls.Add($cb0)
+        # v0.3.53: a network failure says so - 'no LoRAs published' is only
+        # for a real empty catalog (the offline fallback list is shown in
+        # both cases, but the reason differs).
+        $cb0Text=if($sgCatalogNote){ '('+$sgCatalogNote+')' } else { '(no LoRAs published - check the internet connection)' }
+        [void]$loraChecks.Add($null); $loraChecks[$loraChecks.Count-1]=New-Object System.Windows.Forms.Label; $cb0=$loraChecks[$loraChecks.Count-1]; $cb0.Text=$cb0Text; $cb0.AutoSize=$true; $cb0.Location=New-Object System.Drawing.Point(8,6); $cb0.ForeColor=[System.Drawing.Color]::FromArgb(145,161,185); $loraPanel.Controls.Add($cb0)
     }
     $status=New-Object System.Windows.Forms.Label; $status.Text='Tick the LoRAs you want and press Download. Sootglass stays responsive while the file downloads.'; $status.Location=New-Object System.Drawing.Point(12,($loraPanel.Bottom+10)); $status.Size=New-Object System.Drawing.Size(584,36); $status.ForeColor=[System.Drawing.Color]::FromArgb(145,161,185); $g.Controls.Add($status)
     $progress=New-Object System.Windows.Forms.ProgressBar; $progress.Location=New-Object System.Drawing.Point(12,($status.Bottom+2)); $progress.Size=New-Object System.Drawing.Size(584,18); $progress.Style='Continuous'; $progress.Visible=$false; $g.Controls.Add($progress)
     $dlBtn=New-Object System.Windows.Forms.Button; $dlBtn.Text='Download selected'; $dlBtn.Location=New-Object System.Drawing.Point(344,($status.Bottom+46)); $dlBtn.Size=New-Object System.Drawing.Size(160,30); $dlBtn.FlatStyle='Flat'; $dlBtn.BackColor=[System.Drawing.Color]::FromArgb(45,112,173); $dlBtn.ForeColor=[System.Drawing.Color]::White; $g.Controls.Add($dlBtn)
     $closeBtn=New-Object System.Windows.Forms.Button; $closeBtn.Text='Close'; $closeBtn.Location=New-Object System.Drawing.Point(512,($status.Bottom+46)); $closeBtn.Size=New-Object System.Drawing.Size(96,30); $closeBtn.FlatStyle='Flat'; $closeBtn.BackColor=[System.Drawing.Color]::FromArgb(39,51,69); $closeBtn.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $g.Controls.Add($closeBtn)
     # v0.3.46 tooltip audit: download list + button.
-    $ldTip=New-Object System.Windows.Forms.ToolTip; $ldTip.AutoPopDelay=300000; $ldTip.InitialDelay=300
+    $ldTip=New-Object System.Windows.Forms.ToolTip; $ldTip.AutoPopDelay=300000; $ldTip.InitialDelay=300; Add-SgTipDispose $ldTip $g
     # v0.3.46 (live crash, 2026-11-28): this line still pointed at '$lb' - the
     # ListBox the download dialog USED to have. The list is a themed panel
     # of checkboxes now, so '$lb' was $null inside this function and
@@ -2780,6 +2956,10 @@ $State['Done']=$true
                 # - only claim 'removed' when the file is actually gone.
                 if($dl['Part'] -and (Test-Path -LiteralPath ([string]$dl['Part']) -PathType Leaf)){ $partNote=' (NOTE: the partial .part file could not be deleted and is still in the folder)' }
                 $dl['Active']=$false
+                # v0.3.53: the timer was only stopped here - one leaked
+                # WinForms timer per cancelled download. Dispose it (a new
+                # download creates a fresh timer anyway).
+                try { $dl['Timer'].Stop(); $dl['Timer'].Dispose() } catch {} ; $dl['Timer']=$null
                 $dl['Log']=@($dl['Log']) + ('CANCELLED '+$dl['Name']+': user cancelled; partial file removed from '+$dl['Dir']+$partNote)
                 try { $dl['Log'] | Set-Content -LiteralPath $dl['LogFile'] -Encoding UTF8 } catch {}
                 $dl['Progress'].Visible=$false
@@ -2873,6 +3053,9 @@ $State['Done']=$true
     $g.AcceptButton=$closeBtn
     [void]$g.ShowDialog($Owner)
     $g.Dispose()
+    # v0.3.53: the state table pinned the (now disposed) control tree for
+    # the rest of the session. A new dialog open rebuilds it anyway.
+    $script:SgLoraDownload=$null
 }
 function Get-RelativeAppPath([string]$value) {
     # Anchor relative paths to the app root FIRST: [IO.Path]::GetFullPath on a
@@ -3174,7 +3357,8 @@ function Prune-SgLayoutFiles([int]$Keep=20) {
             $i++
             if($i -gt $Keep){ $groups[$stamp] | ForEach-Object { Remove-Item -LiteralPath $_ -Force -ErrorAction SilentlyContinue } }
         }
-    } catch {}
+    } catch { try { [void](Write-SgErrorLog 'Layout prune failed' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+"
+"+$_.Exception.Message)) } catch {} }
 }
 function Show-SgManualExplainer([System.Windows.Forms.Form]$Owner,[string]$Title,[string]$Body) {
     Add-Type -AssemblyName System.Windows.Forms
@@ -3869,7 +4053,7 @@ namespace SgPaint {
     $modeBg=New-Object System.Windows.Forms.RadioButton; $modeBg.Text='Only the scene around the subject (subject kept)'; $modeBg.Location=New-Object System.Drawing.Point(592,420); $modeBg.Size=New-Object System.Drawing.Size(300,20); $modeBg.ForeColor=$cText; $g.Controls.Add($modeBg)
     $strLbl=New-Object System.Windows.Forms.Label; $strLbl.Text='Strength (background fill always runs at 1.0)'; $strLbl.Location=New-Object System.Drawing.Point(592,444); $strLbl.Size=New-Object System.Drawing.Size(300,18); $strLbl.ForeColor=$cMuted; $g.Controls.Add($strLbl)
     $strBox=New-Object System.Windows.Forms.TextBox; $strBox.Location=New-Object System.Drawing.Point(592,464); $strBox.Size=New-Object System.Drawing.Size(80,23); $strBox.Text='0.85'; $strBox.BackColor=$cPanel; $strBox.ForeColor=$cText; $g.Controls.Add($strBox)
-    $edTip=New-Object System.Windows.Forms.ToolTip; $edTip.AutoPopDelay=300000; $edTip.SetToolTip($strBox,'0.7-0.8 keeps the subject pose while the prompt transforms it.'+"`r`n"+'Background-fill passes always run at 1.0.')
+    $edTip=New-Object System.Windows.Forms.ToolTip; $edTip.AutoPopDelay=300000; $edTip.SetToolTip($strBox,'0.7-0.8 keeps the subject pose while the prompt transforms it.'+"`r`n"+'Background-fill passes always run at 1.0.'); Add-SgTipDispose $edTip $strBox
     # v0.3.46: the strength slider shapes subject-change passes too (pose
     # preservation) - only the background-fill pass is forced to 1.0.
     # Qwen audit finding 6: no auto-rewrite on radio change - it destroyed
@@ -4468,7 +4652,7 @@ function Show-SgEngineBackupRestore([System.Windows.Forms.Form]$Owner,[string]$e
     $restoreBtn=New-Object System.Windows.Forms.Button; $restoreBtn.Text='Restore this backup...'; $restoreBtn.Location=New-Object System.Drawing.Point(12,296); $restoreBtn.Size=New-Object System.Drawing.Size(170,32); $restoreBtn.FlatStyle='Flat'; $restoreBtn.BackColor=[System.Drawing.Color]::FromArgb(45,112,173); $restoreBtn.ForeColor=[System.Drawing.Color]::White; $d.Controls.Add($restoreBtn)
     $cancelBtn=New-Object System.Windows.Forms.Button; $cancelBtn.Text='Cancel'; $cancelBtn.Location=New-Object System.Drawing.Point(510,296); $cancelBtn.Size=New-Object System.Drawing.Size(90,32)
     # v0.3.46 tooltip audit: backup list + restore.
-    $bkTip=New-Object System.Windows.Forms.ToolTip; $bkTip.AutoPopDelay=300000; $bkTip.InitialDelay=300
+    $bkTip=New-Object System.Windows.Forms.ToolTip; $bkTip.AutoPopDelay=300000; $bkTip.InitialDelay=300; Add-SgTipDispose $bkTip $lb
     $bkTip.SetToolTip($lb,'Automatic backups made before engine updates (newest first).')
     $bkTip.SetToolTip($restoreBtn,'Copy the selected backup back into place. The current files are'+"`r`n"+'kept as .old-<time> first, so this is reversible.'); $cancelBtn.FlatStyle='Flat'; $cancelBtn.BackColor=[System.Drawing.Color]::FromArgb(39,51,69); $cancelBtn.ForeColor=$cText; $d.Controls.Add($cancelBtn)
     $cancelBtn.Add_Click({$d.Close()})
@@ -4906,6 +5090,7 @@ function Install-SgModelFiles([object[]]$ModelPlan,[string]$TempRoot,[string]$St
             }
             if(-not (Test-Path -LiteralPath $mTemp -PathType Leaf)){ throw ('The '+$mi.Name+' download did not produce a file.') }
             $got=(Get-Item -LiteralPath $mTemp).Length
+            if($got -le 0){ throw ('The '+$mi.Name+' download was empty (0 bytes).') }
             if($mi.RemoteSize -gt 0 -and $got -ne $mi.RemoteSize){ throw ('download size mismatch for '+$mi.Name+' (got '+(Format-SgModelSize $got)+', expected '+(Format-SgModelSize $mi.RemoteSize)+')') }
             $destModel=[string]$mi.LocalPath
             if(-not $destModel){ $destModel=Join-Path $script:AppRoot ('models\'+$mi.Name) }
@@ -5332,7 +5517,7 @@ function Show-SgSwitchModels([System.Windows.Forms.Form]$Owner=$null) {
     $getBtn=Add-Button $g 'Download missing...' 164 348 180 34; $getBtn.FlatStyle='Flat'; $getBtn.AccessibleName='Download missing model files'; $getBtn.TabIndex=4
     $closeBtn=Add-Button $g 'Close' 356 348 88 34; $closeBtn.FlatStyle='Flat'; $closeBtn.AccessibleName='Close model precision dialog'
     # v0.3.46 tooltip audit: model picker actions.
-    $smTip=New-Object System.Windows.Forms.ToolTip; $smTip.AutoPopDelay=300000; $smTip.InitialDelay=300
+    $smTip=New-Object System.Windows.Forms.ToolTip; $smTip.AutoPopDelay=300000; $smTip.InitialDelay=300; Add-SgTipDispose $smTip $useBtn
     $smTip.SetToolTip($useBtn,'Set the selected model file as the active checkpoint for generation.')
     $smTip.SetToolTip($getBtn,'Download every model file that is missing from the models folder.'); $closeBtn.TabIndex=5
     $useBtn.Add_Click({
@@ -5839,7 +6024,10 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
         # 13.5' instead of the old 'CUDA Version: X.Y' header - accept BOTH,
         # otherwise the driver capability showed as 'unreadable' on every
         # machine with the new driver.
-        if($smiCmd){ $smiOut=(& $smiCmd 2>&1 | Out-String); if($smiOut -match 'CUDA (?:UMD )?Version:\s*([0-9]+\.[0-9]+)'){ $script:SgDlgDriverCuda=$Matches[1] } }
+        if($smiCmd){ # v0.3.53: bounded probe (4 s) instead of an unbounded wait
+            $smiPath2=if($smiCmd.PSObject.Properties.Name -contains 'Source' -and $smiCmd.Source){ $smiCmd.Source } elseif($smiCmd.PSObject.Properties.Name -contains 'FullName') { $smiCmd.FullName } else { [string]$smiCmd }
+            $smiProbe2=Start-SgSmiCapture $smiPath2 '' 4000
+            if($smiProbe2.Text -match 'CUDA (?:UMD )?Version:\s*([0-9]+\.[0-9]+)'){ $script:SgDlgDriverCuda=$Matches[1] } }
     } catch {}
     # v0.3.50: the variant description used a far-too-dim gray (110,124,148)
     # and was unreadable on the dark background - use the standard muted
@@ -6122,7 +6310,7 @@ Switching downloads only the files that are not already on disk and updates the 
 $status.Text='Pick a release above to read its changelog. The engine is backed up before anything changes; models download only when selected. Every engine download also auto-installs the small CPU + Vulkan fallback builds (a few dozen MB total - exact sizes shown before install). Restore a backup... rolls back.'; $g.Controls.Add($status)
     $repairBtn=New-Object System.Windows.Forms.Button; $repairBtn.Text='Repair files...'; $repairBtn.Location=New-Object System.Drawing.Point(522,618); $repairBtn.Size=New-Object System.Drawing.Size(100,32)
     # v0.3.46 tooltip audit: updater controls.
-    $utip=New-Object System.Windows.Forms.ToolTip; $utip.AutoPopDelay=300000; $utip.InitialDelay=300
+    $utip=New-Object System.Windows.Forms.ToolTip; $utip.AutoPopDelay=300000; $utip.InitialDelay=300; Add-SgTipDispose $utip $releaseList
     $utip.SetToolTip($releaseList,'Select a version to see its release notes below.')
     $utip.SetToolTip($notes,'Release notes for the selected version (read-only).')
     $utip.SetToolTip($modelBackupCheck,'Keep a copy of the current engine files (renamed .old-<time>),'+"`r`n"+'so the update can be rolled back.')
@@ -6363,16 +6551,19 @@ $status.Text='Pick a release above to read its changelog. The engine is backed u
             $ca=@($rel.assets | Where-Object { [string]$_.name -like ('cudart-sd-bin-win-cu'+$mj+'*-x64.zip') } | Select-Object -First 1)
             if($ca){ $cudartAssets[$mj]=$ca[0] }
         }
+        # v0.3.53: the pre-check covered only EXTRA variants - a release
+        # with no cudart asset for the PRIMARY cuda variant blew up later
+        # with a null dereference in the download loop (after staging).
         $missingCudartExtra=$false
         foreach($p in $plan){
-            if(-not $p.IsPrimary -and $p.Key -like 'cuda*'){
+            if($p.Key -like 'cuda*'){
                 $mj=$p.Key.Substring(4).Split('.')[0]
                 if(-not $cudartAssets.ContainsKey($mj)){ $missingCudartExtra=$true }
             }
         }
         if($missingCudartExtra){
-            [void]$log.Add(('ERROR: no cudart package for an extra CUDA variant in release '+$relTag))
-            [System.Windows.Forms.MessageBox]::Show($g,"This release has no CUDA runtime package for one of the extra CUDA variants you selected, and a fresh CUDA engine folder cannot start without it.`r`nUncheck that extra variant (or choose Vulkan for it) and try again.",'Engine update',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning)|Out-Null
+            [void]$log.Add(('ERROR: no cudart package for a CUDA variant in release '+$relTag))
+            [System.Windows.Forms.MessageBox]::Show($g,"This release has no CUDA runtime package for one of the CUDA variants you selected (primary or extra), and a fresh CUDA engine folder cannot start without it.`r`nPick a different variant combination and try again.",'Engine update',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning)|Out-Null
             return
         }
         # v0.3.46: the CUDA runtime rarely changes between engine releases
@@ -6404,6 +6595,17 @@ $status.Text='Pick a release above to read its changelog. The engine is backed u
         $modelsTotal=0
         foreach($mi in $modelPlan){ if($mi.RemoteSize -gt 0){ $modelsTotal+=$mi.RemoteSize } }
         if($modelPlan.Count -gt 0){ [void]$log.Add(('Models to update: '+(($modelPlan | ForEach-Object { $_.Name }) -join ', ')+' ('+(Format-SgModelSize $modelsTotal)+' total)')) }
+        # v0.3.53: models can live on a THIRD drive (neither temp nor engine).
+        # The old math charged every model to temp AND the engine drive and
+        # never checked the model's own destination drive at all.
+        $modelsByDrive=@{}
+        foreach($mi in $modelPlan){
+            $destD=[string]$mi.LocalPath; if(-not $destD){ $destD=Join-Path $script:AppRoot ('models\'+$mi.Name) }
+            try { $dRoot=([System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($destD))).TrimEnd('\').ToUpperInvariant() } catch { $dRoot=$sgBinRoot }
+            if(-not $modelsByDrive.ContainsKey($dRoot)){ $modelsByDrive[$dRoot]=[int64]0 }
+            if($mi.RemoteSize -gt 0){ $modelsByDrive[$dRoot]+=[int64]$mi.RemoteSize }
+        }
+        $modelsOnBin=[int64]0; if($modelsByDrive.ContainsKey($sgBinRoot)){ $modelsOnBin=$modelsByDrive[$sgBinRoot] }
         # Disk space pre-check: download + unpack + backup must fit, or the
         # install would fail halfway through replacing files.
         # v0.3.50 (user: 'the estimated space on the drives is very off, and
@@ -6447,7 +6649,7 @@ $status.Text='Pick a release above to read its changelog. The engine is backed u
         # drives was a pure overestimate - it doubled a 10 GB model to 20 GB
         # per drive. Count it once on each side.
         $needTemp=$needEngineTemp + $modelsTotal
-        $needBin=$needEngineBin + $modelsTotal
+        $needBin=$needEngineBin + $modelsOnBin
         $spaceBreakdown=$(if($modelsTotal -gt 0){
             ('Breakdown: engine ~{0} temp / ~{1} on the drive; selected models ~{2} temp / ~{2} on the drive. Old model files are renamed, not copied.' -f (Format-SgModelSize $needEngineTemp 1),(Format-SgModelSize $needEngineBin 1),(Format-SgModelSize $modelsTotal 1))
         } else {
@@ -6455,6 +6657,16 @@ $status.Text='Pick a release above to read its changelog. The engine is backed u
         })
         try { $freeTemp=(New-Object System.IO.DriveInfo([System.IO.Path]::GetPathRoot([System.IO.Path]::GetTempPath()))).AvailableFreeSpace } catch { $freeTemp=[int64]::MaxValue }
         try { $freeBin=(New-Object System.IO.DriveInfo([System.IO.Path]::GetPathRoot($engineBin))).AvailableFreeSpace } catch { $freeBin=[int64]::MaxValue }
+        # v0.3.53: models on a third drive need space on THAT drive too.
+        foreach($kvM in $modelsByDrive.GetEnumerator()){
+            if($kvM.Key -eq $sgBinRoot -or $kvM.Key -eq $sgTempRoot){ continue }
+            try { $freeM=(New-Object System.IO.DriveInfo($kvM.Key)).AvailableFreeSpace } catch { $freeM=[int64]::MaxValue }
+            if($freeM -lt $kvM.Value){
+                [void]$log.Add(('ERROR: insufficient disk space on '+$kvM.Key+' (free '+(Format-SgModelSize $freeM 1)+', selected models need ~'+(Format-SgModelSize $kvM.Value 1)+')'))
+                [System.Windows.Forms.MessageBox]::Show($g,("Not enough free disk space on {0} for the selected models.`r`n`r`nNeeded: about {1} - available: {2}." -f $kvM.Key,(Format-SgModelSize $kvM.Value 1),(Format-SgModelSize $freeM 1)),'Engine update',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning)|Out-Null
+                return
+            }
+        }
         if($freeTemp -lt $needTemp -or $freeBin -lt $needBin){
             [void]$log.Add(('ERROR: insufficient disk space (temp free '+(Format-SgModelSize $freeTemp 1)+', engine-drive free '+(Format-SgModelSize $freeBin 1)+', need ~'+(Format-SgModelSize $needTemp 1)+' and ~'+(Format-SgModelSize $needBin 1)+')'))
             [System.Windows.Forms.MessageBox]::Show($g,("Not enough free disk space for the engine update.`r`n`r`nNeeded: about {0} on the temp drive ({1}) and {2} on {3}`r`nAvailable: {4} and {5}`r`n`r`n{6}`r`n`r`nFree up some space (or install fewer variants) and try again." -f (Format-SgModelSize $needTemp 1),[System.IO.Path]::GetPathRoot([System.IO.Path]::GetTempPath()).TrimEnd('\'),(Format-SgModelSize $needBin 1),[System.IO.Path]::GetPathRoot($engineBin).TrimEnd('\'),(Format-SgModelSize $freeTemp 1),(Format-SgModelSize $freeBin 1),$spaceBreakdown),'Engine update',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning)|Out-Null
@@ -6524,8 +6736,6 @@ $status.Text='Pick a release above to read its changelog. The engine is backed u
         }
         if($modelsTotal -gt 0){ $dlLine+=(' + ~'+(Format-SgModelSize $modelsTotal 1)+' models') }
         $backupZip=Join-Path ([System.IO.Path]::GetDirectoryName($engineBin)) ('engine-backup-'+$stamp+'.zip')
-        # Legacy (pre-compression) folder name, only checked when no zip exists.
-        $backupDir=Join-Path ([System.IO.Path]::GetDirectoryName($engineBin)) ('engine-backup-'+$stamp)
         $backupText='engine -> engine-backup-<created at install start>.zip (compressed, newest 3 kept)'
         if($modelPlan.Count -gt 0){
             $backupText+='; old model files -> <name>.old-<time> (instant renames, newest 3 kept)'+$(if(-not $modelBackupCheck.Checked){' - OFF, old files are overwritten'})
@@ -6989,6 +7199,7 @@ $status.Text='Pick a release above to read its changelog. The engine is backed u
                     })
                     $dlSw.Stop()
                     $got=(Get-Item -LiteralPath $mTemp).Length
+                    if($got -le 0){ throw ('The model download was empty (0 bytes).') }
                     if($mi.RemoteSize -gt 0 -and $got -ne $mi.RemoteSize){ throw ('download size mismatch (got '+(Format-SgModelSize $got)+', expected '+(Format-SgModelSize $mi.RemoteSize)+')') }
                     # Record the REAL download speed (v0.1.88): the most honest
                     # signal for future 'about X minutes' estimates - blended
@@ -7038,7 +7249,7 @@ $status.Text='Pick a release above to read its changelog. The engine is backed u
                 }
             }
             $switchHint=''
-            if(@($plan | Where-Object { -not $_.IsPrimary }).Count -gt 0){ $switchHint="`r`n`r`nExtra engines are switchable at any time: Hardware / Setup -> Browse -> select that engine's sd-cli.exe." }
+            if(@($plan | Where-Object { -not $_.IsPrimary }).Count -gt 0){ $switchHint="`r`n`r`nExtra engines are switchable at any time: Hardware / Setup -> pick the matching backend -> Save (the engine switches automatically)." }
             $sameNote=''
             if($newCommit -and $installedCommit -and ($newCommit -eq $installedCommit)){
                 $sameNote="`r`nNote: this is the same commit as before - you reinstalled the current version (useful as a repair)."
@@ -7505,7 +7716,8 @@ function Show-GeneratorWindow {
         $current=Get-AbsoluteAppPath $out.Text
         if(Test-Path -LiteralPath $current -PathType Container){$dlg.SelectedPath=$current}
         elseif(-not [string]::IsNullOrWhiteSpace($current)){$currentParent=Split-Path -Parent $current;if(Test-Path -LiteralPath $currentParent -PathType Container){$dlg.SelectedPath=$currentParent}}
-        if($dlg.ShowDialog($f) -eq 'OK'){$out.Text=$dlg.SelectedPath; $script:Settings.OutputPath=Get-RelativeAppPath $dlg.SelectedPath; try { Save-Settings } catch {} }
+        if($dlg.ShowDialog($f) -eq 'OK'){$out.Text=$dlg.SelectedPath; $script:Settings.OutputPath=Get-RelativeAppPath $dlg.SelectedPath; try { Save-Settings } catch { try { [void](Write-SgErrorLog 'Output folder change could not be saved' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+"
+"+$_.Exception.Message)) } catch {} } }
         $dlg.Dispose()
     })
     $miModels=$sgOptionsMenu.Items.Add('Model files...')
@@ -7576,7 +7788,8 @@ function Show-GeneratorWindow {
         $sgKeepItems[$km]=$kmi
         $kmi.Add_Click({
             $script:Settings.KeepRestore=$km
-            try { [void](Save-Settings) } catch {}
+            try { [void](Save-Settings) } catch { try { [void](Write-SgErrorLog 'Settings could not be saved' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+"
+"+$_.Exception.Message)) } catch {} }
             foreach($km2 in $sgKeepModes){ $sgKeepItems[$km2].Checked=($km2 -eq $km) }
             $status.Text=('Keep-face restore: '+$km+' - applies to masked inpaint completions')
         })
@@ -7609,7 +7822,7 @@ function Show-GeneratorWindow {
         $texApply=New-Object System.Windows.Forms.Button; $texApply.Text='Apply & save'; $texApply.Location=New-Object System.Drawing.Point(238,97); $texApply.Size=New-Object System.Drawing.Size(104,28); $texApply.FlatStyle='Flat'; $texApply.BackColor=[System.Drawing.Color]::FromArgb(45,112,173); $texApply.ForeColor=[System.Drawing.Color]::White; $d.Controls.Add($texApply)
         $texClear=New-Object System.Windows.Forms.Button; $texClear.Text='Clear'; $texClear.Location=New-Object System.Drawing.Point(350,97)
         # v0.3.46 tooltip audit: texture controls.
-        $ttip=New-Object System.Windows.Forms.ToolTip; $ttip.AutoPopDelay=300000; $ttip.InitialDelay=300
+        $ttip=New-Object System.Windows.Forms.ToolTip; $ttip.AutoPopDelay=300000; $ttip.InitialDelay=300; Add-SgTipDispose $ttip $texPick
         $ttip.SetToolTip($texPick,'Choose an image file to use as the app background texture.')
         $ttip.SetToolTip($texPathBox,'Path of the texture image.')
         $ttip.SetToolTip($texDim,'How strongly the texture is veiled (darkened) under the UI.')
@@ -7626,13 +7839,15 @@ function Show-GeneratorWindow {
             if([string]::IsNullOrWhiteSpace($texPathBox.Text)){ $texClear.PerformClick(); return }
             $script:Settings.WindowTexturePath=Get-RelativeAppPath $texPathBox.Text.Trim()
             $script:Settings.WindowTextureDim=[string]$texDim.SelectedItem
-            try { [void](Save-Settings) } catch {}
+            try { [void](Save-Settings) } catch { try { [void](Write-SgErrorLog 'Settings could not be saved' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+"
+"+$_.Exception.Message)) } catch {} }
             Set-SgWindowTexture
             $d.Close()
         })
         $texClear.Add_Click({
             $script:Settings.WindowTexturePath=''; $script:Settings.WindowTextureDim='Medium'
-            try { [void](Save-Settings) } catch {}
+            try { [void](Save-Settings) } catch { try { [void](Write-SgErrorLog 'Settings could not be saved' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+"
+"+$_.Exception.Message)) } catch {} }
             Set-SgWindowTexture
             $d.Close()
         })
@@ -7752,7 +7967,11 @@ try {
 } finally {Remove-Item -LiteralPath $TempRoot -Recurse -Force -ErrorAction SilentlyContinue}
 '@
                 Set-Content -LiteralPath $helperPath -Value $helperBody -Encoding UTF8
-                $helperArgs='-NoProfile -ExecutionPolicy Bypass -File "'+$helperPath+'" -ProcessId '+[string]$PID+' -AppRoot "'+$script:AppRoot+'" -ZipPath "'+$zipPath+'" -TempRoot "'+$tempRoot+'"'
+                # v0.3.53: the four paths were hand-quoted with "'"+$p+'"'.
+                # A path ending in a backslash (e.g. a bare drive root as
+                # AppRoot) makes the closing \" escape itself and breaks the
+                # whole command line. Quote-ProcessArgument handles quoting.
+                $helperArgs='-NoProfile -ExecutionPolicy Bypass -File '+(Quote-ProcessArgument $helperPath)+' -ProcessId '+[string]$PID+' -AppRoot '+(Quote-ProcessArgument $script:AppRoot)+' -ZipPath '+(Quote-ProcessArgument $zipPath)+' -TempRoot '+(Quote-ProcessArgument $tempRoot)
                 $powershellExe=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
                 Start-Process -FilePath $powershellExe -ArgumentList $helperArgs -WindowStyle Hidden | Out-Null
                 [System.Windows.Forms.MessageBox]::Show("Sootglass v$tagText is downloaded. This window will close while the app files are replaced; Sootglass will restart when the update is complete.",'Sootglass updater',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null
@@ -7947,7 +8166,8 @@ try {
                 $script:HistoryLocked=$false
                 $script:LockedHistoryEnvelope=$null
                 $script:Settings.HistoryPromptAsked=$true
-                try { [void](Save-Settings) } catch {}
+                try { [void](Save-Settings) } catch { try { [void](Write-SgErrorLog 'Settings could not be saved' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+"
+"+$_.Exception.Message)) } catch {} }
                 try { $historyPick.Items.Clear() } catch {}
                 try { Update-SgHistoryButtonText } catch {}
                 [System.Windows.Forms.MessageBox]::Show('History is ON without a code. Your prompts are saved as plain text.','History enabled',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null
@@ -8154,7 +8374,7 @@ try {
         function Add-Check($parent,[string]$text,[int]$x,[int]$y,[int]$w) {
             $c=New-Object System.Windows.Forms.CheckBox; $c.Text=$text; $c.Location=New-Object System.Drawing.Point($x,$y); $c.AutoSize=$true; $c.ForeColor=[System.Drawing.Color]::FromArgb(145,161,185); $parent.Controls.Add($c); return $c
         }
-        $dlgTip=New-Object System.Windows.Forms.ToolTip; $dlgTip.AutoPopDelay=300000; $dlgTip.InitialDelay=200
+        $dlgTip=New-Object System.Windows.Forms.ToolTip; $dlgTip.AutoPopDelay=300000; $dlgTip.InitialDelay=200; Add-SgTipDispose $dlgTip $g
         # TABS: one section per tab, so the dialog is short and each section
         # is readable instead of one endless scroll of controls.
         $tabs=New-Object System.Windows.Forms.TabControl; $tabs.Location=New-Object System.Drawing.Point(10,8); $tabs.Size=New-Object System.Drawing.Size(620,496); $tabs.Font=New-Object System.Drawing.Font('Segoe UI',9); $tabs.TabIndex=0; $tabs.AccessibleName='Generation option categories'; $g.Controls.Add($tabs)
@@ -8447,7 +8667,7 @@ try {
                 $negCancel.Location=New-Object System.Drawing.Point(528,($g.ClientSize.Height-42))
             }
         } catch {}
-        [void]$g.ShowDialog($f)
+        try { [void]$g.ShowDialog($f) } finally { try { $g.Dispose() } catch {} }
     }
     # 'Generation...' (v0.1.97): was 'Options...' - the header now has its
     # own Options menu (Setup / engine / Sootglass updates), so the in-panel
@@ -8646,7 +8866,7 @@ try {
         $cancel.Add_Click({$g.Close()})
         $g.AcceptButton=$ok
         $g.CancelButton=$cancel
-        [void]$g.ShowDialog($f)
+        try { [void]$g.ShowDialog($f) } finally { try { $g.Dispose() } catch {} }
     }
 
     # Compact action row (v0.1.96/98): half-size buttons (24 px tall). The
@@ -8890,7 +9110,7 @@ try {
                 $calcOut.Text = ('{0} x {1} at {2} steps, {3} speed: ~{4} per image  ->  ~{5} for all {6} images (one engine run; the model loads once).{7}Extrapolated from the measured run: {8}.{9}{10}{11}' -f $wi, $he, $stn, $mode, (Format-SgFixedTime $bm.Sec), (Format-SgDuration $tot), $n, [Environment]::NewLine, $bm.Based, [Environment]::NewLine, $gpuLine, $energy)
             } catch { $calcOut.Text = 'Enter whole numbers in every field (e.g. 1360, 768, 25, 16).' }
         })
-        $tip = New-Object System.Windows.Forms.ToolTip; $tip.AutoPopDelay=300000; $tip.InitialDelay = 300
+        $tip = New-Object System.Windows.Forms.ToolTip; $tip.AutoPopDelay=300000; $tip.InitialDelay = 300; Add-SgTipDispose $tip $runBtn
         $tip.SetToolTip($runBtn, 'Renders 3 tiny test images to fill the table quickly.'+"`r`n"+'Full-size times still come from your real generations.')
         $tip.SetToolTip($clearBtn, 'Deletes benchmarks.json - all measured times are forgotten.')
         $tip.SetToolTip($calcBtn, 'Estimates render time and GPU power for any size, steps, speed mode'+"`r`n"+'and image count, from measured benchmark data.')
@@ -9000,7 +9220,7 @@ try {
     # (First placement happens after the status line and progress bar are
     # created - see the call directly below $prog.)
     # Hover explanations for every control, so nothing is guesswork.
-    $tip=New-Object System.Windows.Forms.ToolTip; $tip.AutoPopDelay=300000; $tip.InitialDelay=300; $tip.ReshowDelay=300
+    $tip=New-Object System.Windows.Forms.ToolTip; $tip.AutoPopDelay=300000; $tip.InitialDelay=300; $tip.ReshowDelay=300; Add-SgTipDispose $tip $enabledOptionsBtn
     $tip.SetToolTip($enabledOptionsBtn,'Shows which generation options are currently active'+"`r`n"+'(negative prompt, sampler, scheduler, step cache...).')
     $tip.SetToolTip($optBtn,'Options: prompt history code, output folder, model files, LoRAs,'+"`r`n"+'benchmarks, error report, window texture, update, reset.')
     $tip.SetToolTip($generate,'Renders your prompt. Faster modes draft small and enlarge;'+"`r`n"+'Exact renders full size and steps.')
@@ -9050,7 +9270,7 @@ try {
     # always shows the full text.
     $filesTitle.AutoSize=$false; $filesTitle.AutoEllipsis=$true; $filesTitle.TextAlign='MiddleLeft'
     $filesTitle.Width=[Math]::Max(80,$right.ClientSize.Width-32); $filesTitle.Anchor='Top,Left,Right'
-    $filesTip=New-Object System.Windows.Forms.ToolTip; $filesTip.AutoPopDelay=300000; $filesTip.InitialDelay=300
+    $filesTip=New-Object System.Windows.Forms.ToolTip; $filesTip.AutoPopDelay=300000; $filesTip.InitialDelay=300; Add-SgTipDispose $filesTip $filesTitle
     $filesTip.SetToolTip($filesTitle,'Generated files (right-click: info or delete)')
     function Copy-SgImageUnlocked([string]$path) {
         # Returns a Bitmap copy of an image file without keeping the file
@@ -9119,6 +9339,30 @@ try {
     $miInfo.ToolTipText='Shows what is stored for this image: prompt, negative prompt,'+"`r`n"+'seed, size, steps, CFG, speed mode, sampler, scheduler.'+"`r`n"+'The prompt is decrypted only when the history code was entered.'
     # Show ALL previously generated images at startup, not just this session's:
     # scan the output folder and list everything (oldest first, newest selected).
+    # ONE list builder used at startup and after deletions.
+    # v0.3.53: the definition used to sit INSIDE the startup try block after
+    # fallible statements - one throw (e.g. invalid OutputPath characters)
+    # and every later caller died with CommandNotFoundException, silently
+    # hidden by the catch {}. The builder is now self-contained (computes
+    # its own output folder, tolerates unreadable folders) and defined
+    # before any fallible statement.
+    function Update-SgFileList {
+        $fileList.Items.Clear()
+        try { $script:GeneratedFiles.Clear() } catch {}
+        $existing=@()
+        try {
+            $outFolder=Get-AbsoluteAppPath ([string]$script:Settings.OutputPath)
+            if(Test-Path -LiteralPath $outFolder){
+                $existing = @(Get-ChildItem -LiteralPath $outFolder -Filter 'MOSS_*.png' -File -ErrorAction SilentlyContinue) + @(Get-ChildItem -LiteralPath $outFolder -Filter 'Sootglass_*.png' -File -ErrorAction SilentlyContinue) | Sort-Object LastWriteTime -Descending
+            }
+        } catch {}
+        # Newest FIRST (user: the last generated file should be on
+        # top and highlighted, not the first ever made).
+        foreach ($fi in $existing) {
+            [void]$fileList.Items.Add($fi.FullName); [void]$script:GeneratedFiles.Add($fi.FullName)
+        }
+        if ($fileList.Items.Count -gt 0 -and -not $script:SelectedFile) { $fileList.SelectedIndex = 0 }
+    }
     try {
         $outFolder=Get-AbsoluteAppPath ([string]$script:Settings.OutputPath)
         if(Test-Path -LiteralPath $outFolder){
@@ -9139,24 +9383,11 @@ try {
                     }
                 }
             } catch {}
-            $existing=@(Get-ChildItem -LiteralPath $outFolder -Filter 'MOSS_*.png' -File) + @(Get-ChildItem -LiteralPath $outFolder -Filter 'Sootglass_*.png' -File) | Sort-Object LastWriteTime
-            # ONE list builder used at startup and after deletions.
-function Update-SgFileList {
-                $fileList.Items.Clear()
-                try { $script:GeneratedFiles.Clear() } catch {}
-                $existing = @(Get-ChildItem -LiteralPath $outFolder -Filter 'MOSS_*.png' -File) + @(Get-ChildItem -LiteralPath $outFolder -Filter 'Sootglass_*.png' -File) | Sort-Object LastWriteTime -Descending
-                # Newest FIRST (user: the last generated file should be on
-                # top and highlighted, not the first ever made).
-                foreach ($fi in $existing) {
-                    [void]$fileList.Items.Add($fi.FullName); [void]$script:GeneratedFiles.Add($fi.FullName)
-                }
-                if ($fileList.Items.Count -gt 0 -and -not $script:SelectedFile) { $fileList.SelectedIndex = 0 }
-            }
             [void](Update-SgFileList)
             if($fileList.Items.Count -gt 0 -and -not $script:SelectedFile){ $fileList.SelectedIndex=0 }
         }
     } catch {}
-    $log=New-Object System.Windows.Forms.TextBox; $log.Multiline=$true; $log.ReadOnly=$true; $log.ScrollBars='Vertical'; $log.Location=New-Object System.Drawing.Point(16,560); $log.Size=New-Object System.Drawing.Size(383,130); $log.Anchor='Top,Bottom,Left,Right'; $log.BackColor=[System.Drawing.Color]::FromArgb(13,17,24); $log.ForeColor=$cMuted; $right.Controls.Add($log)
+    $log=New-Object System.Windows.Forms.TextBox; $log.Multiline=$true; $log.ReadOnly=$true; $log.ScrollBars='Vertical'; $log.Location=New-Object System.Drawing.Point(16,560); $log.Size=New-Object System.Drawing.Size(383,130); $log.Anchor='Top,Left'; $log.BackColor=[System.Drawing.Color]::FromArgb(13,17,24); $log.ForeColor=$cMuted; $right.Controls.Add($log)
     # The generation log is collapsed by default, like the model files; the
     # freed space goes to the preview and the file list.
     $logToggle=Add-Button $right 'Generation log  [+]' 16 535 150 27
@@ -9182,6 +9413,17 @@ function Update-SgFileList {
         $logTargetHeight = 0
         if($script:LogVisible){
             $logTargetHeight=[Math]::Max(52,[Math]::Min(130,[int]($panelHeight*0.20)))
+            # v0.3.53: with the log expanded on a SHORT panel the old floor
+            # (preview >= 80 px) let the preview run UNDER the file list.
+            # Shrink the log first (min 32), then the file list (min 40), so
+            # every top/bottom edge stays clear of the next control.
+            $sgFit=$panelHeight-86-$fileHeight-137
+            if($sgFit -lt 52){
+                $fileHeight=[Math]::Max(40,$fileHeight-(52-$sgFit))
+                $sgFit=$panelHeight-86-$fileHeight-137
+            }
+            if($sgFit -lt 32){ $sgFit=32 }
+            $logTargetHeight=[Math]::Max(32,[Math]::Min($logTargetHeight,$sgFit))
             $logTop=$panelHeight-16-$logTargetHeight
             $logTitleTop=$logTop-27
             $listTop=$logTitleTop-17-$fileHeight
@@ -9567,7 +9809,9 @@ $fileList.HorizontalScrollbar=$true
         if ([string]::IsNullOrWhiteSpace($Path)) { return '' }
         try {
             $full = [System.IO.Path]::GetFullPath($Path)
-            $root = [System.IO.Path]::GetFullPath($script:AppRoot)
+            # v0.3.53: compare WITH a trailing separator, so a sibling folder
+            # like <AppRoot>Other is not mistaken for a path inside AppRoot.
+            $root = [System.IO.Path]::GetFullPath($script:AppRoot).TrimEnd('\') + [System.IO.Path]::DirectorySeparatorChar
             if ($full.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)) {
                 $rel = $full.Substring($root.Length).TrimStart('\', '/')
                 return '<AppRoot>\' + $rel
@@ -9608,12 +9852,29 @@ $fileList.HorizontalScrollbar=$true
             $lines.Add(('Weight placement: engine auto-fit (GPU, then RAM, then disk as needed)'))
             # Prompt intentionally omitted from error reports for privacy
         }
+        # v0.3.53: redact prompts the same way as the log tail - the raw
+        # engine output can contain the -p/-n command line and echoed prompt
+        # text, but the report promises 'prompts are omitted'.
+        function Redact-SgReportText([string]$Text) {
+            if (-not $Text) { return $Text }
+            $t = $Text -replace '(-p ")[^"]*(")', '$1[PROMPT REDACTED]$2'
+            $t = $t -replace '(-n ")[^"]*(")', '$1[NEGATIVE REDACTED]$2'
+            try {
+                $j = $st.Job
+                if ($j) {
+                    foreach ($secret in @([string]$j.Prompt, [string]$j.NegativePrompt, [string]$j.Pass2Prompt)) {
+                        if ($secret.Length -ge 8) { $t = $t.Replace($secret, '[PROMPT REDACTED]') }
+                    }
+                }
+            } catch {}
+            return $t
+        }
         $lines.Add('')
         $lines.Add('--- Last STDOUT ---')
-        if ($st.LastStdout) { $lines.Add($st.LastStdout) } else { $lines.Add('(empty)') }
+        if ($st.LastStdout) { $lines.Add((Redact-SgReportText ([string]$st.LastStdout))) } else { $lines.Add('(empty)') }
         $lines.Add('')
         $lines.Add('--- Last STDERR ---')
-        if ($st.LastStderr) { $lines.Add($st.LastStderr) } else { $lines.Add('(empty)') }
+        if ($st.LastStderr) { $lines.Add((Redact-SgReportText ([string]$st.LastStderr))) } else { $lines.Add('(empty)') }
         $lines.Add('')
         $lines.Add('--- Recent log text (tail) ---')
         try {
@@ -9625,6 +9886,10 @@ $fileList.HorizontalScrollbar=$true
                 # 'prompts are omitted' promise.
                 $tail = $tail -replace '(-p ")[^"]*(")', '$1[PROMPT REDACTED]$2'
                 $tail = $tail -replace '(-n ")[^"]*(")', '$1[NEGATIVE REDACTED]$2'
+                try {
+                    $j = $st.Job
+                    if ($j) { foreach ($secret in @([string]$j.Prompt, [string]$j.NegativePrompt, [string]$j.Pass2Prompt)) { if ($secret.Length -ge 8) { $tail = $tail.Replace($secret, '[PROMPT REDACTED]') } } }
+                } catch {}
                 $lines.Add($tail)
             } else { $lines.Add('(log empty)') }
         } catch { $lines.Add('(could not read log)') }
@@ -9696,10 +9961,30 @@ $fileList.HorizontalScrollbar=$true
         # New reading for the NEXT interval + the live display.
         $w = $null; $measured = $false
         if ($st.PowerSmi) {
+            # v0.3.53: this runs ~1x/s on the UI thread during generation. The
+            # plain '& nvidia-smi' had NO timeout - a hung driver froze the
+            # whole window. Start-Process + 3 s kill-timeout keeps the tick
+            # alive; a dead reading just falls back to the estimate.
             try {
-                $outLines = & $st.PowerSmi '--query-gpu=power.draw' '--format=csv,noheader,nounits' 2>$null
-                foreach ($ol in @($outLines)) { $w = Parse-SgPowerCsvLine ([string]$ol); if ($null -ne $w) { break } }
-                if ($null -ne $w) { $measured = $true }
+                $smi = New-Object System.Diagnostics.ProcessStartInfo
+                $smi.FileName = $st.PowerSmi
+                $smi.Arguments = '--query-gpu=power.draw --format=csv,noheader,nounits'
+                $smi.UseShellExecute = $false
+                $smi.CreateNoWindow = $true
+                $smi.RedirectStandardOutput = $true
+                $smi.RedirectStandardError = $true
+                $smiProc = New-Object System.Diagnostics.Process
+                $smiProc.StartInfo = $smi
+                if ($smiProc.Start()) {
+                    $smiTask = $smiProc.StandardOutput.ReadToEndAsync()
+                    if (-not $smiProc.WaitForExit(3000)) {
+                        try { $smiProc.Kill() } catch {}
+                    } else {
+                        foreach ($ol in @(([string]$smiTask.Result) -split "`r?`n")) { $w = Parse-SgPowerCsvLine ([string]$ol); if ($null -ne $w) { break } }
+                        if ($null -ne $w) { $measured = $true }
+                    }
+                }
+                try { $smiProc.Dispose() } catch {}
             } catch { $w = $null }
         }
         if ($null -eq $w) { $w = [double]$st.PowerEstimateW; $measured = $false }
@@ -10376,6 +10661,17 @@ $speedScale = 0.0
                 if ($up) { $status.Text = ("Fast mode: rendering image {0} of {1} small (upscales when done){2}..." -f $st.BatchIndex, $job.Count, $passSuffix) }
             }
         } catch {
+            # v0.3.53: the internal empty-prompt guard used to be reported as
+            # an engine-start failure - the engine was never even started.
+            if ($_.Exception.Message -like 'Internal error:*') {
+                $msg = $_.Exception.Message
+                $log.AppendText("`r`n$msg")
+                [void](Write-SgErrorLog 'Sootglass internal bug - generation aborted' $msg)
+                [void]$st.Results.Add([pscustomobject]@{ Path = ([string]$st.CurrentFile); ExitCode = -1; Seed = $job.Seed; Output = $msg })
+                Complete-SgGen 'Generation aborted - internal bug (please report)'
+                Start-SgNextBench
+                return
+            }
             $msg = "Failed to start engine: $($_.Exception.Message)"
             $log.AppendText("`r`n$msg")
             [void](Write-SgErrorLog 'Sootglass engine start failure' $msg)
@@ -10405,7 +10701,25 @@ $speedScale = 0.0
                     $g.CompositingQuality=[System.Drawing.Drawing2D.CompositingQuality]::HighQuality
                     $g.DrawImage($img,0,0,$TargetW,$TargetH)
                 } finally { $g.Dispose() }
-                $bmp.Save($Path,[System.Drawing.Imaging.ImageFormat]::Png)
+                # v0.3.53: this save REPLACES the engine output (often the
+                # only copy). A failed in-place GDI+ save leaves a truncated
+                # file - the image is gone. Write a temp file first, back the
+                # original up, swap, then clean up. Any failure restores the
+                # original bytes.
+                $sgTmp = "$Path.sgtmp"
+                $sgBak = "$Path.sgbak"
+                $bmp.Save($sgTmp,[System.Drawing.Imaging.ImageFormat]::Png)
+                [System.IO.File]::Copy($Path,$sgBak,$true)
+                try {
+                    [System.IO.File]::Delete($Path)
+                    [System.IO.File]::Move($sgTmp,$Path)
+                    try { [System.IO.File]::Delete($sgBak) } catch {}
+                } catch {
+                    try { [System.IO.File]::Copy($sgBak,$Path,$true) } catch {}
+                    try { [System.IO.File]::Delete($sgTmp) } catch {}
+                    try { [System.IO.File]::Delete($sgBak) } catch {}
+                    throw
+                }
             } finally { $bmp.Dispose() }
         } finally { $img.Dispose(); $ms.Dispose() }
     }
@@ -10509,7 +10823,8 @@ $speedScale = 0.0
             $sideDir = [System.IO.Path]::GetDirectoryName($sidePath)
             if (-not (Test-Path -LiteralPath $sideDir)) { New-Item -ItemType Directory -Path $sideDir -Force | Out-Null }
             $meta | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $sidePath -Encoding UTF8
-        } catch {}
+        } catch { try { [void](Write-SgErrorLog 'Image sidecar could not be written' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+"
+"+$_.Exception.Message)) } catch {} }
         [void]$st.Results.Add([pscustomobject]@{ Path = $file; ExitCode = 0; Seed = $thisSeed; Output = 'OK' })
         # Newest file goes to the TOP of the list and is selected (user
         # request: the last generated file must be the highlighted one).
@@ -10736,8 +11051,33 @@ $speedScale = 0.0
                         UpscaledFrom = $upscaledNote
                         Sampler = $(if($job.SamplingMethod){ [string]$job.SamplingMethod }else{ $null })
                         Scheduler = $(if($job.Scheduler){ [string]$job.Scheduler }else{ $null })
+                        # v0.3.53: the batch-end path used to omit the origin
+                        # fields the live path records - its sidecars showed
+                        # less in the image-info panel than everyone else's.
+                        ReferenceImage = $(if($job.ReferenceImage){ Get-RelativeAppPath ([string]$job.ReferenceImage) }else{ $null })
+                        InitImage = $(if($job.InitImage){ Get-RelativeAppPath ([string]$job.InitImage) }else{ $null })
+                        InitStrength = $(if($job.InitImage){ [Math]::Round($(if($job.InitMask -and ($job.InitMaskMode -eq 'background' -or $job.InitMaskMode -eq 'all')){ 1.0 }else{ [double]$job.InitStrength }),2) }else{ $null })
+                        InitMask = $(if($job.InitMask){ Get-RelativeAppPath ([string]$job.InitMask) }else{ $null })
+                        InitMaskMode = $(if($job.InitImage -and $job.InitMaskMode){ [string]$job.InitMaskMode }else{ $null })
+                        SamplingSeconds = $null; TotalSeconds = $null; ItPerSec = $null
                         GeneratedAt = (Get-Date).ToString('o'); Engine = $job.Engine
                     }
+                    # v0.3.53: record the same measured timings the live path
+                    # does - batch-end sidecars used to lose them.
+                    try {
+                        if ($st.ImageTimings.ContainsKey([int]$i)) {
+                            $imgT = $st.ImageTimings[[int]$i]
+                            if ($imgT.SamplingSec -gt 0) {
+                                $meta.SamplingSeconds = [Math]::Round([double]$imgT.SamplingSec,2)
+                                $effSteps=[int]$job.Steps
+                                try { if($job.InitImage -and [double]$job.InitStrength -gt 0 -and [double]$job.InitStrength -lt 1){ $effSteps=[int][Math]::Ceiling([int]$job.Steps*[double]$job.InitStrength) } } catch {}
+                                if($effSteps -lt 1){ $effSteps=[int]$job.Steps }
+                                $meta.ItPerSec = [Math]::Round($effSteps/[double]$imgT.SamplingSec,2)
+                                if($effSteps -ne [int]$job.Steps){ $meta.EffectiveSteps = $effSteps }
+                            }
+                            if ($imgT.WallSec -gt 0) { $meta.TotalSeconds = [double]$imgT.WallSec }
+                        }
+                    } catch {}
                     if ($script:HistoryPassphrase) {
                         # A code is set and entered: prompts stay encrypted in the sidecar.
                         $meta.PromptProtected = Protect-SgPayload ([string]$job.Prompt) $script:HistoryPassphrase
@@ -10754,7 +11094,8 @@ $speedScale = 0.0
                     $sideDir = [System.IO.Path]::GetDirectoryName($sidePath)
                     if (-not (Test-Path -LiteralPath $sideDir)) { New-Item -ItemType Directory -Path $sideDir -Force | Out-Null }
                     $meta | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $sidePath -Encoding UTF8
-                } catch {}
+                } catch { try { [void](Write-SgErrorLog 'Image sidecar could not be written' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+"
+"+$_.Exception.Message)) } catch {} }
                 [void]$st.Results.Add([pscustomobject]@{ Path = $file; ExitCode = $exitCode; Seed = $thisSeed; Output = 'OK' })
                 $nm=[System.IO.Path]::GetFileName($file)
                 [void]$fileList.Items.Insert(0,$file)
@@ -10773,6 +11114,13 @@ $speedScale = 0.0
         # v0.3.44: keep every run's raw engine output for the pre-flight VRAM
         # refinement (successes too - past tracked-weights lines are the data).
         [void](Write-SgRunLog $stdout $stderr)
+        # Scheduler rejected by the engine (v0.1.86): the engine logs
+        # '[E] ... not compatible with X scheduler' and CONTINUES - the
+        # saved image can be blank white (verified: ays + dpm++2m). Detect
+        # BEFORE the final status message is built, so the rejection is
+        # visible there too (v0.3.53: the old post-completion rewrite was
+        # a dead assignment - Complete-SgGen had already shown the message).
+        $rejectedSched = Get-SgSchedulerReject ($stdout + "`n" + $stderr)
         $finalMsg = $null
         if ($exitCode -ne 0) {
             $outputText = "ERROR: Engine process returned exit code $exitCode.`r`n" + $outputText
@@ -10789,6 +11137,7 @@ $speedScale = 0.0
         }
 
         if ($null -eq $finalMsg) { $finalMsg = "Completed - $ok of $($job.Count) image(s) generated" }
+        if ($rejectedSched) { $finalMsg = "$finalMsg - scheduler '$rejectedSched' was REJECTED (check the log)" }
         Complete-SgGen $finalMsg
         if ($ok -gt 0) { $log.AppendText("`r`nCompleted. Output folder: $($job.OutputPath)") }
         if ($exitCode -ne 0 -or $missing.Count -gt 0) {
@@ -10813,7 +11162,20 @@ $speedScale = 0.0
             $budgetFailurePattern = 'cannot make enough memory available|(?:insufficient|not enough|out of|no|lack of)\s+(?:(?:GPU|CUDA|device|video)\s+)?(?:memory|VRAM)|(?:GPU|CUDA|device|video)\s+(?:memory|VRAM)[^\r\n]{0,40}(?:insufficient|not enough|exhausted|out of)|failed to allocate|allocation failed|failed during weight preparation'
             $memoryDeath = -not $hasExplicitError
             if ($hasExplicitError -and ($engineErrorText -match 'memory|allocat|out of mem|OOM' -or $allOutputText -match $budgetFailurePattern)) { $memoryDeath = $true }
-            if ($exitCode -ne 0 -and $memoryDeath) {
+            # v0.3.53 (live Vulkan test): the Vulkan engine cannot load the
+            # int8-convrot packed diffusion model - 'cannot load component'
+            # is a model/engine format mismatch, not an out-of-memory death.
+            # Say which side is incompatible instead of the OOM dialog.
+            $sgModelCompat = ''
+            if ($exitCode -ne 0 -and $allOutputText -match 'cannot load component from') {
+                if (([string]$job.Engine) -like '*enginesulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model file: its storage format (int8-convrot) is CUDA-specific. Pick the CUDA backend for this model, or install a Vulkan-compatible model variant.' }
+            }
+            if ($sgModelCompat) {
+                $memoryDeath = $false
+                $log.AppendText("`r`n$sgModelCompat")
+                $sgCompatOwner = $log.FindForm()
+                [System.Windows.Forms.MessageBox]::Show($sgCompatOwner, ("$sgModelCompat`r`n`r`nEngine error: " + $engineErrorText), 'Model not compatible with this engine', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+            } elseif ($exitCode -ne 0 -and $memoryDeath) {
                 $mp = [Math]::Round(([double]$job.Width * [double]$job.Height / 1000000.0), 1)
                 $oomHint = "`r`nHint: the engine stopped without finishing"
                 if ($engineErrorText) { $oomHint += (" - its last error: {0}" -f $engineErrorText) } else { $oomHint += ' without any error message' }
@@ -10877,11 +11239,9 @@ $speedScale = 0.0
         # saved image can be blank white (verified: ays + dpm++2m). Exit
         # code and file count look normal, so this must be checked on its
         # own - otherwise the user silently gets a blank picture.
-        $rejectedSched = Get-SgSchedulerReject ($stdout + "`n" + $stderr)
         if ($rejectedSched) {
             $log.AppendText(("`r`nWARNING: the engine REJECTED the scheduler '{0}' and rendered WITHOUT it - the saved image(s) can be BLANK or wrong. Pick a different scheduler in Generation options (verified working on this model with all samplers: karras, discrete, exponential, sgm_uniform, simple, smoothstep, kl_optimal, logit_normal, beta, flux, bong_tangent, ltx2, flux2; note: 'ays' fails with second-order samplers like dpm++2m)." -f $rejectedSched))
             [void](Write-SgErrorLog ('Sootglass scheduler rejected by engine - ' + $rejectedSched) ($stdout + "`n" + $stderr))
-            $finalMsg = ($finalMsg -replace ' - scheduler was REJECTED.*$', '') + ' - scheduler was REJECTED by the engine (see the log above)'
         }
         # Record the measured speed for the benchmark system (actual seconds
         # per image, from the live per-image durations) AND the integrated
@@ -10925,15 +11285,26 @@ $speedScale = 0.0
     function Start-SgGeneration {
         param($Job)
         if ($script:GenState.IsRunning) { return }
-        # Hard minor-safety gate applies regardless of the optional filter.
-        if (-not (Test-SgPromptHardSafety ([string]$Job.Prompt))) {
+        # v0.3.53: the self-update download pumps DoEvents on the UI thread
+        # - the old Generate/Save buttons stayed clickable and could nest a
+        # generation INSIDE the update flow. Block it while an update runs.
+        if ($script:SgSelfUpdateBusy) {
+            $log.AppendText("`r`nA Sootglass update is downloading - wait for it to finish (or cancel it in the update window) before generating.")
+            $status.Text = 'Update in progress - generation blocked'
+            return
+        }
+        # v0.3.53: the two gate checks now live in ONE shared helper
+        # (Get-SgPromptBlockReason) used by this window AND the generation
+        # dialog - the copies could drift apart.
+        $sgBlockReason = Get-SgPromptBlockReason ([string]$Job.Prompt)
+        if ($sgBlockReason -eq 'MINOR_SAFETY') {
             $log.AppendText("`r`nBlocked: prompts sexualizing minors cannot be generated. If this refers to an adult teen, explicitly state 18+ in the prompt.")
             $status.Text = 'Blocked: identify the adult subject as 18+'
             $generate.Enabled = $true
             $cancel.Enabled = $false
             return
         }
-        if ([bool]$script:Settings.SafeMode -and -not (Test-SgPromptSafe ([string]$Job.Prompt))) {
+        if ($sgBlockReason -eq 'CONTENT_FILTER') {
             $log.AppendText("`r`nThe optional content filter blocked this prompt. Disable it in Generation settings to allow general adult content.")
             $status.Text = 'Blocked by optional content filter'
             $generate.Enabled = $true
@@ -11273,15 +11644,15 @@ $speedScale = 0.0
         $sBox=New-Object System.Windows.Forms.TextBox; $sBox.AccessibleName='Image settings and origin'; $sBox.TabIndex=2; $sBox.Multiline=$true; $sBox.ReadOnly=$true; $sBox.ScrollBars='Vertical'; $sBox.Text=($lines -join "`r`n"); $sBox.Location=New-Object System.Drawing.Point(12,254); $sBox.Size=New-Object System.Drawing.Size(620,190); $sBox.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $sBox.ForeColor=$cText; $sBox.BorderStyle='FixedSingle'; $g.Controls.Add($sBox)
         $copyBtn=New-Object System.Windows.Forms.Button; $copyBtn.AccessibleName='Copy image prompt to clipboard'; $copyBtn.TabIndex=3; $copyBtn.Text='Copy prompt'
         # v0.3.46 tooltip audit: image info copy button.
-        $iiTip=New-Object System.Windows.Forms.ToolTip; $iiTip.AutoPopDelay=300000; $iiTip.InitialDelay=300
+        $iiTip=New-Object System.Windows.Forms.ToolTip; $iiTip.AutoPopDelay=300000; $iiTip.InitialDelay=300; Add-SgTipDispose $iiTip $copyBtn
         $iiTip.SetToolTip($copyBtn,'Copy the prompt (and negative prompt) of this image to the clipboard.'); $copyBtn.Location=New-Object System.Drawing.Point(400,456); $copyBtn.Size=New-Object System.Drawing.Size(110,30); $copyBtn.Enabled=[bool]$prompt; $g.Controls.Add($copyBtn)
         $closeBtn=New-Object System.Windows.Forms.Button; $closeBtn.Text='Close'; $closeBtn.Location=New-Object System.Drawing.Point(522,456); $closeBtn.Size=New-Object System.Drawing.Size(110,30); $g.Controls.Add($closeBtn)
-        $copyBtn.Add_Click({ if($prompt){ try { [System.Windows.Forms.Clipboard]::SetText($prompt) } catch {} } })
+        # v0.3.53: the tooltip promises prompt AND negative prompt - deliver it.
+        $copyBtn.Add_Click({ if($prompt){ try { [System.Windows.Forms.Clipboard]::SetText($(if($neg){ $prompt+"`r`n`r`nNegative prompt:`r`n"+$neg } else { $prompt })) } catch {} } })
         $closeBtn.TabIndex=4
         $closeBtn.Add_Click({ $g.Close() })
         $g.AcceptButton=$closeBtn; $g.CancelButton=$closeBtn
-        $g.ShowDialog()|Out-Null
-        $g.Dispose()
+        try { $g.ShowDialog()|Out-Null } finally { try { $g.Dispose() } catch {} }
     }
 
     function Start-SgNextBench {
@@ -11526,10 +11897,12 @@ $speedScale = 0.0
             $generationPrompt="$steer, $generationPrompt"
             }
         }
-        if (-not (Test-SgPromptHardSafety $generationPrompt)) {
+        # v0.3.53: shared gate helper (same source as the main window).
+        $sgBlockReason = Get-SgPromptBlockReason ([string]$generationPrompt)
+        if ($sgBlockReason -eq 'MINOR_SAFETY') {
             [System.Windows.Forms.MessageBox]::Show("This prompt may sexualize a minor, so it was blocked. If the subject is an adult teen, explicitly state 18+.",'Minor-safety check',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null;return
         }
-        if ([bool]$script:Settings.SafeMode -and -not (Test-SgPromptSafe $generationPrompt)) {
+        if ($sgBlockReason -eq 'CONTENT_FILTER') {
             [System.Windows.Forms.MessageBox]::Show("The optional content filter is enabled and matched this prompt. Disable it in Generation settings to allow general adult content.",'Optional content filter',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null;return
         }
         $gpuIndex=-1; if($script:Settings.Contains('PreferredGpuIndex')){ try { $gpuIndex=[int]$script:Settings.PreferredGpuIndex } catch { $gpuIndex=-1 } }
@@ -11563,7 +11936,9 @@ $speedScale = 0.0
     $openOut.Add_Click({$folder=Get-AbsoluteAppPath $out.Text;if(Test-Path -LiteralPath $folder){Start-Process explorer.exe -ArgumentList (Quote-ProcessArgument $folder)}})
     $f.Add_FormClosing({
         if($script:SgSelfUpdateBusy){ $_.Cancel=$true; [System.Windows.Forms.MessageBox]::Show('A Sootglass update is downloading. Cancel it in the update window first (or wait for it to finish).','Update in progress',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null; return }
-        if($script:GenState.IsRunning){$script:GenState.CancelRequested=$true;Stop-SgGen}; if($f.Tag -ne 'RESETSETTINGS'){try { Save-SgWindowBounds $f } catch {}}})
+        if($script:GenState.IsRunning){$script:GenState.CancelRequested=$true;Stop-SgGen}; if($f.Tag -ne 'RESETSETTINGS'){try { Save-SgWindowBounds $f } catch {}}
+        # v0.3.53 leak sweep: dispose the startup timers with the window.
+        foreach($sgT in @($script:GpuPollTimer,$script:StartupDialogTimer)){ if($sgT){ try { $sgT.Stop(); $sgT.Dispose() } catch {} } }})
     # v0.2.3: the window was already shown (frame + panels) before the
     # controls were added, so the Shown event has long passed by now: the
     # startup work is started explicitly instead of from the Shown event.
@@ -11584,7 +11959,8 @@ $speedScale = 0.0
             try {
                 $null = & $script:RefreshGpuSubtitle
                 if ([bool]$script:GpuScanDone) { try { $script:GpuPollTimer.Stop() } catch {} }
-            } catch {}
+            } catch { try { [void](Write-SgErrorLog 'GPU poll tick failed' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+"
+"+$_.Exception.Message)) } catch {} }
         })
         $script:GpuPollTimer.Start()
         # The history prompt and the startup download offer are opened from a

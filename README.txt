@@ -1,4 +1,4 @@
-﻿SOOTGLASS STUDIO (v0.3.52)
+﻿SOOTGLASS STUDIO (v0.3.53)
 ===========================
 Generate images with the open MOSS-Image model on your own computer - with
 one download, one window, and zero command line.
@@ -159,6 +159,21 @@ ____________________________________________________________________________
  GOOD TO KNOW
 ____________________________________________________________________________
 
+ - v0.3.53 backend honesty: switching the backend in Setup now really
+   switches the engine binary (Vulkan/CPU variants were silently ignored and
+   every 'backend' kept running the CUDA engine - a live test drew GPU-level
+   power on all three). Saving a backend without its engine variant installed
+   now warns instead of silently using CUDA, and choosing Vulkan/CPU with the
+   CUDA-only int8 model warns immediately that it cannot load (BF16 precision
+   is the cross-backend variant). Model-format load failures show an honest
+   dialog instead of a cryptic engine error.
+ - v0.3.53 hardening from the second audit sweep (MED/LOW): envelope v3 uses
+   PBKDF2-SHA256 key derivation (legacy envelopes still open), shared safe-prompt
+   gate for both windows, bounded nvidia-smi probes, one Global\ mutex so two
+   launches cannot corrupt settings.json, atomic quick-mode settings saves,
+   batch-end timing/raw-fields parity in the image info panel, per-drive disk
+   space math for model installs, ToolTip/timer/brush disposal cleanup, and
+   dead-code removal with silent-exception logging.
  - Quality defaults follow the model guidance: 50 steps, CFG 3, sizes in
    multiples of 16. JSON layout prompts use centered yxyx boxes and skip the
    style prefix.
