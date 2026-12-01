@@ -5,6 +5,16 @@ param([switch]$SetupOnly,[switch]$ReturnToGenerator,[switch]$SgHiddenConsole)
 
 $ErrorActionPreference = 'Stop'
 $script:AppRoot = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+# v0.3.52 (audit HIGH): Quote-ProcessArgument is used by the FIRST-SCREEN
+# self-relaunch below and by the setup/rescan relaunches at the very end of
+# the file. It used to be DEFINED at line ~2800, after that first use - at
+# run time the call threw CommandNotFoundException, the catch{} swallowed it
+# and the relaunch silently never ran. Functions must exist before their
+# first EXECUTION in a top-down script, so the definition lives at the very top.
+function Quote-ProcessArgument([string]$value) {
+    if ($null -eq $value) { return '""' }
+    return '"' + ($value -replace '(\\*)"','$1$1\\"' -replace '(\\+)$','$1$1') + '"'
+}
 # v0.3.49 (audit): Add-Type compiles C# and the compiler drops a randomly
 # named, UNSIGNED dll into %TEMP% while it works. An AV that scans that
 # folder (Avast) flags the fresh dll as a trojan and either deletes it or
@@ -71,7 +81,7 @@ try {
 # any UI appears), so the password prompt and every window run without a
 # visible console. Startup problems still surface: a top-level try/catch
 # shows a message box and writes a log file.
-$script:AppVersion = '0.3.51'
+$script:AppVersion = '0.3.52'
 $script:ConfigDir = Join-Path $script:AppRoot 'config'
 $script:ConfigFile = Join-Path $script:ConfigDir 'settings.json'
 $script:Settings = [ordered]@{ Backend = 'Auto'; BackendSelectionSaved = $false; EnginePath = (Join-Path $script:AppRoot 'bin\sd-cli.exe'); HardwareSetupComplete = $false; ImageStyle = 'Photorealistic'; PreferredGpuIndex = -1; PreferredGpuName = ''; ShowEngineCommandLine = '1'; SafeMode = $false; PowerSaver = 'Off'; KeepRestore = 'Full'; SetupDialogSeen = $false }
@@ -87,6 +97,7 @@ function Set-SgPowerSaver([string]$Mode) {
     try { Save-Settings } catch { try { [void](Write-SgErrorLog 'Settings save failed (power saver)' ($_.Exception.Message)) } catch {} }
 }
 $script:HistoryLocked = $false
+$script:SgConfigUnreadable = $false
 $script:LockedHistoryEnvelope = $null
 $script:HistoryPasswordVerifier = $null
 $script:HistoryPlaintextEnabled = $false
@@ -274,7 +285,9 @@ function Get-SgHistoryPassphrase([bool]$Create,[string]$Purpose='history',[Syste
     $dialog.Font=New-Object System.Drawing.Font('Segoe UI',9); $dialog.BackColor=[System.Drawing.Color]::FromArgb(18,22,31); $dialog.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $dialog.StartPosition='CenterParent'; $dialog.FormBorderStyle='FixedDialog'; $dialog.MaximizeBox=$false; $dialog.MinimizeBox=$false
     $head=New-Object System.Windows.Forms.Panel; $head.Dock='Top'; $head.Height=if ($Create) { 40 } else { 34 }; $head.BackColor=[System.Drawing.Color]::FromArgb(25,32,45); $dialog.Controls.Add($head)
     $headTitle=New-Object System.Windows.Forms.Label; $headTitle.Text=if ($Create) { "SET $Purpose CODE" } else { "ENTER $purpose CODE" }; $headTitle.Text=$headTitle.Text.ToUpper(); $headTitle.Font=New-Object System.Drawing.Font('Segoe UI Semibold',10,[System.Drawing.FontStyle]::Bold); $headTitle.ForeColor=[System.Drawing.Color]::FromArgb(142,158,181); $headTitle.AutoSize=$true; $headTitle.Location=New-Object System.Drawing.Point(16,8); $head.Controls.Add($headTitle)
-    $label = New-Object System.Windows.Forms.Label; $label.Text = if ($Create) { "Choose a 4 to 16 character $Purpose code. Letters and numbers in ANY language are fine (æøå, 中文, ...). Not allowed: spaces and invisible characters." } else { "Enter the $Purpose code." }; $labelTopY = if ($Create) { 52 } else { 44 }; $label.Location=New-Object System.Drawing.Point(18,$labelTopY); $label.Size=New-Object System.Drawing.Size(464,42); $dialog.Controls.Add($label)
+    # v0.3.52 (user: the dialog repeats 'history code' three times): title and
+    # banner already say it - the label carries the actual rules instead.
+    $label = New-Object System.Windows.Forms.Label; $label.Text = if ($Create) { "4 to 16 characters. Letters and numbers in ANY language are fine (æøå, 中文, ...), and so are common symbols. Not allowed: spaces and invisible characters." } else { "Type the code that unlocks your saved prompts." }; $labelTopY = if ($Create) { 52 } else { 44 }; $label.Location=New-Object System.Drawing.Point(18,$labelTopY); $label.Size=New-Object System.Drawing.Size(464,42); $dialog.Controls.Add($label)
     $first = New-Object System.Windows.Forms.TextBox; $firstY = if ($Create) { 100 } else { 92 }; $first.Location=New-Object System.Drawing.Point(18,$firstY); $first.Size=New-Object System.Drawing.Size(464,25); $first.AccessibleName="$Purpose code"; $first.TabIndex=0; $first.BackColor=[System.Drawing.Color]::FromArgb(24,30,42); $first.ForeColor=$dialog.ForeColor; $first.BorderStyle='FixedSingle'; $first.UseSystemPasswordChar=$true; $dialog.Controls.Add($first)
     $confirm = $null
     if ($Create) { $confirmLabel=New-Object System.Windows.Forms.Label; $confirmLabel.Text='Confirm code'; $confirmLabel.Location=New-Object System.Drawing.Point(18,132); $confirmLabel.Size=New-Object System.Drawing.Size(150,18); $dialog.Controls.Add($confirmLabel); $confirm = New-Object System.Windows.Forms.TextBox; $confirm.Location=New-Object System.Drawing.Point(18,152); $confirm.Size=New-Object System.Drawing.Size(464,25); $confirm.AccessibleName="Confirm $Purpose code"; $confirm.TabIndex=1; $confirm.BackColor=$first.BackColor; $confirm.ForeColor=$first.ForeColor; $confirm.BorderStyle='FixedSingle'; $confirm.UseSystemPasswordChar=$true; $dialog.Controls.Add($confirm) }
@@ -288,7 +301,7 @@ function Get-SgHistoryPassphrase([bool]$Create,[string]$Purpose='history',[Syste
             $t=[string]$first.Text; $n=$t.Length
             $classes=0; if($t -cmatch '[a-z]'){$classes++}; if($t -cmatch '[A-Z]'){$classes++}; if($t -match '[0-9]'){$classes++}; if($t -notmatch '[a-zA-Z0-9]'){$classes++}
             $alpha=@('','lowercase only','two character types','three character types','full keyboard')[$classes]
-            if($n -eq 0){ $msg='Optional. Longer = stronger; 12+ mixed characters is uncrackable.'; $col=[System.Drawing.Color]::FromArgb(145,161,185) }
+            if($n -eq 0){ $msg='Type a code - longer is stronger; 12+ mixed characters is uncrackable.'; $col=[System.Drawing.Color]::FromArgb(145,161,185) }
             elseif($n -lt 8){ $msg=("Short ($n characters, $alpha) - guessed fast. Aim for 12+ mixed characters. (No liability if someone cracks it in 2 minutes - the AI that wrote this says so.)"); $col=[System.Drawing.Color]::FromArgb(255,140,110) }
             elseif($n -lt 12){ $msg=("Okay ($n characters, $alpha) - decent, but 12+ mixed characters would be safer."); $col=[System.Drawing.Color]::FromArgb(255,214,102) }
             elseif($n -lt 16){ $msg=("Strong ($n characters, $alpha) - a GPU farm would be at it for tens of thousands of years."); $col=[System.Drawing.Color]::FromArgb(140,220,150) }
@@ -324,7 +337,7 @@ function Get-SgHistoryPassphrase([bool]$Create,[string]$Purpose='history',[Syste
             $maxLength = if ($Create) { 16 } else { 64 }
             if ($first.Text.Length -lt 4 -or $first.Text.Length -gt $maxLength) {
                 $limit = if ($Create) { '4 to 16' } else { '4 to 64 (older codes may be longer)' }
-                [System.Windows.Forms.MessageBox]::Show("Use $limit characters.",'Password length') | Out-Null
+                [System.Windows.Forms.MessageBox]::Show("Use $limit characters.",'Code length') | Out-Null
                 continue
             }
             # v0.3.50: any language's letters and digits are allowed (a Chinese
@@ -338,7 +351,7 @@ function Get-SgHistoryPassphrase([bool]$Create,[string]$Purpose='history',[Syste
                 [System.Windows.Forms.MessageBox]::Show(("$shown is not allowed. Use letters and numbers in ANY language (no spaces or invisible characters), plus these symbols:`r`n!@#`$%^&*()-_=+[]{};:'`",.<>/\|`~?+"),'Character not allowed') | Out-Null
                 continue
             }
-            if ($Create -and $first.Text -cne $confirm.Text) { [System.Windows.Forms.MessageBox]::Show('The passwords do not match.','Check password') | Out-Null; continue }
+            if ($Create -and $first.Text -cne $confirm.Text) { [System.Windows.Forms.MessageBox]::Show('The two codes do not match.','Check code') | Out-Null; continue }
             return [string]$first.Text
         }
         return $null
@@ -347,8 +360,8 @@ function Get-SgHistoryPassphrase([bool]$Create,[string]$Purpose='history',[Syste
 
 function Show-SgHistoryRecoveryChoice {
     $f=New-Object System.Windows.Forms.Form; $f.Text='Prompt history options'; $f.ClientSize=New-Object System.Drawing.Size(520,270); $f.Font=New-Object System.Drawing.Font('Segoe UI',9); $f.BackColor=[System.Drawing.Color]::FromArgb(18,22,31); $f.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $f.StartPosition='CenterScreen'; $f.FormBorderStyle='FixedDialog'; $f.MaximizeBox=$false; $f.MinimizeBox=$false
-    $label=New-Object System.Windows.Forms.Label; $label.Text='The code was not accepted. Choose how Sootglass should continue. Turning off the code discards the locked history; future history will be saved unencrypted.'; $label.Location=New-Object System.Drawing.Point(18,12); $label.Size=New-Object System.Drawing.Size(484,52); $f.Controls.Add($label)
-    $items=@(@('Try again','retry'),@('Continue without history','skip'),@('Turn off password for prompt history','plaintext'),@('Set a new code','reset'),@('Turn off prompt history','disable'))
+    $label=New-Object System.Windows.Forms.Label; $label.Text='The code was not accepted. Your saved prompts stay locked - nothing is lost. Choose how to continue.'; $label.Location=New-Object System.Drawing.Point(18,12); $label.Size=New-Object System.Drawing.Size(484,52); $f.Controls.Add($label)
+    $items=@(@('Try again','retry'),@('Continue without typing the code (prompts stay locked)','skip'),@('Save future prompts as plain text (deletes the locked list)','plaintext'),@('Set a new code (deletes the locked list)','reset'),@('Turn history OFF (stops saving; deletes the locked list)','disable'))
     $positions=@(@(18,72),@(266,72),@(18,122),@(266,122),@(18,172))
     for($i=0;$i -lt $items.Count;$i++) { $b=New-Object System.Windows.Forms.Button; $b.Text=$items[$i][0]; $b.Location=New-Object System.Drawing.Point($positions[$i][0],$positions[$i][1]); $b.Size=New-Object System.Drawing.Size(236,40); $b.TabIndex=$i; $b.AccessibleName=[string]$items[$i][0]; $b.FlatStyle='Flat'; $b.BackColor=[System.Drawing.Color]::FromArgb(38,48,65); $b.ForeColor=$f.ForeColor; $choiceTag=[string]$items[$i][1]; $b.Add_Click({$f.Tag=$choiceTag;$f.Close()}.GetNewClosure()); $f.Controls.Add($b) }
     try { [void]$f.ShowDialog(); if($f.Tag){return [string]$f.Tag}; return 'skip' } finally { $f.Dispose() }
@@ -432,10 +445,56 @@ function Unprotect-SgPayload([string]$EnvelopeText,[string]$Password) {
     return [System.Text.Encoding]::UTF8.GetString($plain)
 }
 
-function Reset-SgHistoryPassword([System.Windows.Forms.Form]$Owner=$null) {
+function Get-SgFlatHistoryItems($Value) {
+    # v0.3.52 (user: 'the history keeps adding the previously typed prompts in
+    # one single line' + 'a new prompt deletes the previously entered ones'):
+    # PS 5.1 quirk, probe-verified - '["a","b"]' | ConvertFrom-Json yields ONE
+    # nested Object[], NOT two strings, and @() does not unroll it. Every
+    # unlock therefore stored the WHOLE history as a single blob element that
+    # grew one level per session: the dropdown showed one merged line, and a
+    # new prompt sat next to the blob so the old entries 'disappeared'.
+    # Flatten recursively; strings survive, nested arrays dissolve, nulls and
+    # empty strings drop, duplicates collapse. Applied at every place a saved
+    # history enters memory - this also self-heals envelopes that were
+    # written nested by earlier sessions.
+    $out=@()
+    foreach($item in @($Value)){
+        if($null -eq $item){ continue }
+        # SECOND PS 5.1 quirk (probe-verified): ConvertTo-Json serializes a
+        # NESTED array (array inside array) as {'value':[...],'Count':N} - the
+        # buried prompts live in the wrapper's 'value' property. Recurse into
+        # it BEFORE anything gets stringified, and drop wrapper text that
+        # earlier saves already mangled into a plain string.
+        if($item -is [pscustomobject] -and $null -ne $item.PSObject.Properties['value']){
+            $out+=@(Get-SgFlatHistoryItems $item.value)
+            continue
+        }
+        if($item -is [System.Collections.IEnumerable] -and $item -isnot [string]){
+            $out+=@(Get-SgFlatHistoryItems $item)
+            continue
+        }
+        $t=[string]$item
+        if($t -like '@{value=*'){ continue }
+        if($t.Trim().Length -gt 0 -and $out -notcontains $t){ $out+=$t }
+    }
+    # plain return (no comma): the comma trick re-nests the array at every @() call site
+    return $out
+}
+
+function Reset-SgHistoryPassword([System.Windows.Forms.Form]$Owner=$null,[switch]$TurnOn) {
     # v0.3.46: the warning now also names the sidecar re-key gap: image info
     # panels encrypted with the OLD code become permanently undecryptable.
-    $answer=[System.Windows.Forms.MessageBox]::Show('This clears the saved prompt history and replaces its code. The old history cannot be recovered afterward, and the hidden info of images saved with the old code will no longer be readable. Continue?','Reset history code',[System.Windows.Forms.MessageBoxButtons]::YesNo,[System.Windows.Forms.MessageBoxIcon]::Warning)
+    # v0.3.52 (wording audit): the same function also serves 'Turn history ON
+    # with a code' from the OFF state - there nothing can be deleted (the list
+    # is already empty) and there may be no OLD code at all, so the delete
+    # warning would be false. A $TurnOn caller gets the honest turn-on text.
+    $sgWarn='Setting this code DELETES all saved prompts - the list starts empty and cannot be recovered. Info panels of images generated before this still need the OLD code. Continue?'
+    $sgTitle='Reset history code'
+    if($TurnOn){
+        $sgWarn='History turns ON. From now on prompts are saved ENCRYPTED with this code - nobody without the code can read them, and if you forget it they stay unreadable. Continue?'
+        $sgTitle='Turn on history'
+    }
+    $answer=[System.Windows.Forms.MessageBox]::Show($sgWarn,$sgTitle,[System.Windows.Forms.MessageBoxButtons]::YesNo,[System.Windows.Forms.MessageBoxIcon]::Warning)
     if($answer -ne [System.Windows.Forms.DialogResult]::Yes){return $false}
     $newPassword=Get-SgHistoryPassphrase $true 'history' $Owner
     if(-not $newPassword){return $false}
@@ -452,7 +511,7 @@ function Reset-SgHistoryPassword([System.Windows.Forms.Form]$Owner=$null) {
 }
 
 function Disable-SgHistoryPassword {
-    $answer=[System.Windows.Forms.MessageBox]::Show('The existing encrypted history cannot be unlocked without its code and will be deleted. Future recent prompts will be saved in plain text in settings.json. Turn off the code and continue?','Turn off history code',[System.Windows.Forms.MessageBoxButtons]::YesNo,[System.Windows.Forms.MessageBoxIcon]::Warning)
+    $answer=[System.Windows.Forms.MessageBox]::Show('The saved prompts cannot be unlocked without the code and will be deleted. From now on prompts are saved as PLAIN TEXT in settings.json - anyone with that file can read them. Continue?','Turn off history code',[System.Windows.Forms.MessageBoxButtons]::YesNo,[System.Windows.Forms.MessageBoxIcon]::Warning)
     if($answer -ne [System.Windows.Forms.DialogResult]::Yes){return $false}
     # v0.3.50: turning the code off is an explicit choice - remember it so the
     # first-run jump never pops the creation dialog again for this decision.
@@ -469,7 +528,7 @@ function Disable-SgHistoryPassword {
 }
 
 function Disable-SgHistory {
-    $answer=[System.Windows.Forms.MessageBox]::Show('This permanently deletes saved prompt history and stops Sootglass from storing future prompts. Continue?','Turn off prompt history',[System.Windows.Forms.MessageBoxButtons]::YesNo,[System.Windows.Forms.MessageBoxIcon]::Warning)
+    $answer=[System.Windows.Forms.MessageBox]::Show('This DELETES all saved prompts and stops Sootglass from saving future ones. You can turn history back on any time. Continue?','Turn off prompt history',[System.Windows.Forms.MessageBoxButtons]::YesNo,[System.Windows.Forms.MessageBoxIcon]::Warning)
     if($answer -ne [System.Windows.Forms.DialogResult]::Yes){return $false}
     # v0.3.50: same as above - an explicit no is a decision, not 'never asked'.
     $script:Settings.HistoryPromptAsked = $true
@@ -520,7 +579,17 @@ function Load-Settings {
             if (($saved.PSObject.Properties.Name -notcontains 'BackendSelectionSaved' -or -not [bool]$saved.BackendSelectionSaved) -and [string]$script:Settings.Backend -eq 'CPU') {
                 $script:Settings.Backend = 'Auto'
             }
-        } catch { Write-Warning "Settings could not be read; defaults will be used. $($_.Exception.Message)" }
+        } catch {
+            # v0.3.52 (user: 'no code prompt after restart - not every time'):
+            # an unreadable settings file used to only Write-Warning (into a
+            # console the user never sees) and continue with defaults - the
+            # NEXT save then rewrote the file WITHOUT the encrypted history
+            # and permanently erased it. Log it properly and mark the state,
+            # so Save-Settings re-attaches the history keys it did not manage.
+            try { [void](Write-SgErrorLog 'Settings could not be read' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+"
+"+$_.Exception.GetType().FullName+': '+$_.Exception.Message)) } catch {}
+            $script:SgConfigUnreadable=$true
+        }
     }
 }
 function Save-Settings {
@@ -529,7 +598,11 @@ function Save-Settings {
     foreach ($key in $script:Settings.Keys) { if ($key -ne 'PromptHistory') { $persist[$key] = $script:Settings[$key] } }
     $persist.PromptHistoryEnabled=[bool]$script:HistoryEnabled
     $persist.PromptHistoryPlaintextEnabled=[bool]($script:HistoryEnabled -and $script:HistoryPlaintextEnabled -and -not $script:HistoryLocked)
-    $history = @($script:Settings.PromptHistory)
+    # v0.3.52: flatten BEFORE encrypting - a flat string array is the only
+    # shape ConvertTo-Json round-trips without the {'value':...,'Count':N}
+    # nested-array wrapper, so the envelope can never grow a nesting level
+    # again even if corrupted state reaches this point.
+    $history = @(Get-SgFlatHistoryItems $script:Settings.PromptHistory)
     if (-not $script:HistoryEnabled) {
         # Disabled means no prompt history or password verifier is persisted.
     } elseif ($script:HistoryLocked) {
@@ -546,6 +619,30 @@ function Save-Settings {
     } else {
         # Without a configured history code, recent prompts stay in memory
         # for this session only and are never written to settings.json.
+        # v0.3.52 (user: 'no code prompt after restart - not every time'):
+        # this branch also catches a CORRUPTED state (enabled, unlocked, no
+        # code, not plain). It used to silently drop the verifier and the
+        # encrypted envelope - forgetting the code and erasing the history.
+        # Keep whatever still exists and say so in the log instead.
+        if($script:HistoryPasswordVerifier){
+            $persist.HistoryPasswordVerifier=$script:HistoryPasswordVerifier
+            try { [void](Write-SgErrorLog 'History state inconsistency - the code was kept' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+"
+"+'Enabled='+$script:HistoryEnabled+' Locked='+$script:HistoryLocked+' Code entered='+[bool]$script:HistoryPassphrase+' Verifier=present Plain='+$script:HistoryPlaintextEnabled)) } catch {}
+        }
+        if($script:LockedHistoryEnvelope){ $persist.PromptHistoryProtected=$script:LockedHistoryEnvelope }
+    }
+    # v0.3.52: if the file could not be READ at startup, defaults are in
+    # memory and the branches above omit every history key - writing would
+    # erase the encrypted history. Re-attach the previous file's history
+    # keys that this save does not explicitly manage.
+    if ($script:SgConfigUnreadable -and (Test-Path -LiteralPath $script:ConfigFile)) {
+        try {
+            $sgPrev = Get-Content -LiteralPath $script:ConfigFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            foreach($sgKey in @('PromptHistoryProtected','HistoryPasswordVerifier','PromptHistory')){
+                if (($persist.Keys -notcontains $sgKey) -and ($sgPrev.PSObject.Properties.Name -contains $sgKey)) { $persist[$sgKey] = $sgPrev.$sgKey }
+            }
+        } catch { try { [void](Write-SgErrorLog 'History keys could not be re-attached after an unreadable settings file' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+"
+"+$_.Exception.Message)) } catch {} }
     }
     $tmpCfg=Join-Path $script:ConfigDir ('settings.json.new-'+[guid]::NewGuid().ToString('N'))
     try { $persist | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $tmpCfg -Encoding UTF8 -ErrorAction Stop; Move-Item -LiteralPath $tmpCfg -Destination $script:ConfigFile -Force -ErrorAction Stop } catch { try { Remove-Item -LiteralPath $tmpCfg -Force -ErrorAction SilentlyContinue } catch {}; throw }
@@ -992,7 +1089,7 @@ $refresh=New-Object System.Windows.Forms.Button; $refresh.Text='Rescan hardware'
 # v0.3.50: on a first run 'Set / reset' is confusing - nothing is set yet.
 # The label reflects the state: 'Set history code' when none exists,
 # 'Change / remove history code' once one is configured.
-$setupHistoryCode=New-Object System.Windows.Forms.Button; $setupHistoryCode.Text= if ($script:HistoryPasswordVerifier) { 'Change / remove history code' } else { 'Set history code (optional)' }; $setupHistoryCode.Location=New-Object System.Drawing.Point(350,$sgFootY); $setupHistoryCode.Size=New-Object System.Drawing.Size(210,32); $setupHistoryCode.Anchor='Bottom,Left'; $form.Controls.Add($setupHistoryCode)
+$setupHistoryCode=New-Object System.Windows.Forms.Button; $setupHistoryCode.Text= if ($script:HistoryPasswordVerifier) { 'Change / reset history code' } else { 'Set history code (optional)' }; $setupHistoryCode.Location=New-Object System.Drawing.Point(350,$sgFootY); $setupHistoryCode.Size=New-Object System.Drawing.Size(210,32); $setupHistoryCode.Anchor='Bottom,Left'; $form.Controls.Add($setupHistoryCode)
 # v0.3.50: state-aware - with no code set there is NOTHING to reset, so the
 # scary 'clears the saved prompt history' warning is skipped and the code
 # dialog opens directly. With a code set, the real reset flow (with warning)
@@ -1033,7 +1130,7 @@ $save=New-Object System.Windows.Forms.Button; $save.Text='Save setup'; $save.Loc
 $stip=New-Object System.Windows.Forms.ToolTip; $stip.AutoPopDelay=300000; $stip.InitialDelay=300
 $stip.SetToolTip($engine,'Path to the engine executable (sd-cli.exe).')
 $stip.SetToolTip($browse,'Browse for the engine executable.')
-$stip.SetToolTip($setupHistoryCode,'Set or change the passphrase that encrypts your saved prompt history.')
+$stip.SetToolTip($setupHistoryCode,'Set or change the code that encrypts your saved prompts.'+"`r`n"+'Changing or resetting the code DELETES the saved prompt list.')
 $stip.SetToolTip($refresh,'Re-scan the hardware (GPUs, VRAM, backend support).')
 $stip.SetToolTip($test,'Run a quick engine capability test on the selected backend.')
 $stip.SetToolTip($save,'Save the hardware setup and continue.'); $save.Anchor='Bottom,Right'; $save.BackColor=[System.Drawing.Color]::FromArgb(45,112,173); $save.ForeColor=[System.Drawing.Color]::White; $save.FlatStyle='Flat'; $form.Controls.Add($save)
@@ -1490,6 +1587,14 @@ function Add-SgBenchmarkEntry {
         # at a full-size reference), so they must not pollute the plain or
         # img2img estimates. Old entries have no Reference property (false).
         Reference = [bool]($null -ne $Job.ReferenceImage)
+        # v0.3.52 (audit): Get-SgBenchmarkEstimate's detail-regeneration guard
+        # reads HiresScale >= 1.5, but nothing ever WROTE the field, so the
+        # guard only ever worked on the (legacy) entries that carried it.
+        # Every new entry now carries HiresScale = 1.0 (= plain workload)
+        # explicitly: today nothing renders LARGER than the requested size;
+        # if a hires-like code path is ever added, it MUST set this >= 1.5
+        # or its runs will poison the plain estimates again.
+        HiresScale = 1.0
         SecondsPerImage = [Math]::Round([double]$SecondsPerImage, 2); Images = [int]$Images
     }
     [void]$list.Add($entry)
@@ -1966,10 +2071,17 @@ namespace SgBlend {
                         float alpha=a[p];
                         if(alpha>=0.999f) continue;
                         int bi=row+x*4;
-                        if(alpha<=0.001f){ o[bi]=(byte)Math.Round(ib[bi]*kb); o[bi+1]=(byte)Math.Round(ib[bi+1]*kb); o[bi+2]=(byte)Math.Round(ib[bi+2]*kb); touched++; continue; }
-                        o[bi]=(byte)Math.Round(o[bi]*alpha+ib[bi]*(1f-alpha)*kb);
-                        o[bi+1]=(byte)Math.Round(o[bi+1]*alpha+ib[bi+1]*(1f-alpha)*kb);
-                        o[bi+2]=(byte)Math.Round(o[bi+2]*alpha+ib[bi+2]*(1f-alpha)*kb);
+                        if(alpha<=0.001f){ float ks=kb; o[bi]=(byte)Math.Round(ib[bi]*ks+o[bi]*(1f-ks)); o[bi+1]=(byte)Math.Round(ib[bi+1]*ks+o[bi+1]*(1f-ks)); o[bi+2]=(byte)Math.Round(ib[bi+2]*ks+o[bi+2]*(1f-ks)); touched++; continue; }
+                        // v0.3.52 (audit HIGH): keepBias used to simply MULTIPLY the
+                        // kept pixels by kb (0.85) - Soft mode DARKENED the kept face
+                        // by 15% instead of mixing 15% engine grain in ('85% original
+                        // + 15% engine'). The weights now sum to 1: init share =
+                        // (1-alpha)*kb, engine share = the rest. Full (kb=1) is
+                        // bit-for-bit identical to the old behavior.
+                        float initShare=(1f-alpha)*kb;
+                        o[bi]=(byte)Math.Round(o[bi]*(1f-initShare)+ib[bi]*initShare);
+                        o[bi+1]=(byte)Math.Round(o[bi+1]*(1f-initShare)+ib[bi+1]*initShare);
+                        o[bi+2]=(byte)Math.Round(o[bi+2]*(1f-initShare)+ib[bi+2]*initShare);
                         touched++;
                     }
                 }
@@ -2384,7 +2496,14 @@ function Get-SgLoraCatalog {
         foreach($f in $tree){
             $p=[string]$f.path
             if($p -match '^loras/(.+\.safetensors)$'){
-                $name=$Matches[1]
+                # v0.3.52 (audit HIGH): the name comes from the REMOTE tree and
+                # is later joined onto the local loras folder by the downloader
+                # (Join-Path honours '..' and drive-root names) - a hostile or
+                # malformed repo path could write OUTSIDE the loras folder.
+                # Keep the leaf FILE name only and skip anything that reduces
+                # to nothing.
+                $name=[string][System.IO.Path]::GetFileName($Matches[1])
+                if([string]::IsNullOrWhiteSpace($name) -or $name -eq '.' -or $name -eq '..'){ continue }
                 $size=0
                 if($f.lfs -and $f.lfs.size){ $size=[int64]$f.lfs.size } elseif($f.size){ $size=[int64]$f.size }
                 $items += [pscustomobject]@{ Name=$name; Size=$size; Url=('https://huggingface.co/'+$repo+'/resolve/main/'+$p) }
@@ -2783,10 +2902,8 @@ function ConvertFrom-SgDouble([double]$value) {
     return $value.ToString([System.Globalization.CultureInfo]::InvariantCulture)
 }
 
-function Quote-ProcessArgument([string]$value) {
-    if ($null -eq $value) { return '""' }
-    return '"' + ($value -replace '(\\*)"','$1$1\"' -replace '(\\+)$','$1$1') + '"'
-}
+# (the Quote-ProcessArgument definition moved to the very top of the file -
+# the first-screen self-relaunch runs before this point and needs it defined)
 function Test-SgImageDimension([int]$Dimension) {
     return ($Dimension -ge 64 -and $Dimension -le 8192 -and ($Dimension % 16 -eq 0))
 }
@@ -2834,7 +2951,16 @@ function Get-SgEngineVersionOutput([string]$enginePath) {
         $pV=[System.Diagnostics.Process]::Start($psiV)
         $outV=$pV.StandardOutput.ReadToEndAsync(); $errV=$pV.StandardError.ReadToEndAsync()
         if(-not $pV.WaitForExit(15000)){ try { $pV.Kill() } catch {}; try { $pV.WaitForExit(3000) } catch {} }
-        $outV2=([string]$outV.Result+' '+[string]$errV.Result).Trim()
+        # v0.3.52 (audit HIGH): a Kill() (or a grandchild that inherited the
+        # pipe handles) can leave the ReadToEndAsync tasks UNFINISHED forever -
+        # reading .Result on them blocked the UI thread indefinitely. The
+        # reads are now bounded with Task.Wait(3s); a task that is not done
+        # simply contributes nothing (the result is 'no output -> verify
+        # failed', which already has a well-defined recovery path).
+        $outT=''; $errT=''
+        try { if($outV.Wait(3000)){ $outT=[string]$outV.Result } } catch {}
+        try { if($errV.Wait(3000)){ $errT=[string]$errV.Result } } catch {}
+        $outV2=($outT+' '+$errT).Trim()
         try { $pV.Dispose() } catch {}
         if ([string]::IsNullOrWhiteSpace($outV2)) { return '' }
         return $outV2
@@ -4761,7 +4887,8 @@ function Get-SgPrecisionInfo {
         $current=($script:Settings.Contains('LlmPath') -and ((Split-Path -Leaf (Get-AbsoluteAppPath ([string]$script:Settings['LlmPath']))) -eq $d.Llm))
         $out+=[pscustomobject]@{ Key=$d.Key; Label=$d.Label; Diffusion=$d.Diffusion; Llm=$d.Llm; Ready=($missing.Count -eq 0); Missing=$missing; Current=$current; DiffPath=$diffPath; LlmPath=$llmPath }
     }
-    return ,$out
+    # plain return (no comma): the comma trick re-nests the array at every @() call site
+    return $out
 }
 function Install-SgModelFiles([object[]]$ModelPlan,[string]$TempRoot,[string]$Stamp,[scriptblock]$OnProgress=$null,[object[]]$SettingsPlan=$null) {
     $installed=@()
@@ -6125,7 +6252,13 @@ $status.Text='Pick a release above to read its changelog. The engine is backed u
         foreach($k in $availKeys){
             $cb=$null
             if($null -ne $script:SgDlgExtras){ $cb=$script:SgDlgExtras[$k] }
-            if($null -ne $cb -and $cb.Enabled -and $cb.Checked -and $k -ne $primaryKey){ $extras+=$k }
+            # v0.3.52 (audit HIGH): the check used to require $cb.Enabled, which
+            # silently DROPPED the locked 'REQUIRED' CUDA extra (the dialog
+            # force-checks it and disables it - Checked=true, Enabled=false).
+            # The only other disabled box is the primary itself, which the
+            # $k -ne $primaryKey test already excludes, so the collector now
+            # reads Checked alone and the required cudart ships again.
+            if($null -ne $cb -and $cb.Checked -and $k -ne $primaryKey){ $extras+=$k }
         }
         if($isLocalEntry){ $extras=@() }
         $enginesRoot=Join-Path ([System.IO.Path]::GetDirectoryName($engineBin)) 'engines'
@@ -7361,7 +7494,7 @@ function Show-GeneratorWindow {
     Set-SgMenuTipDelay $sgOptionsMenu
     $miHistoryCode=$sgOptionsMenu.Items.Add('Prompt history code...')
     $miHistoryCode.AccessibleName='Manage encrypted prompt history code'
-    $miHistoryCode.ToolTipText='Unlock saved prompts, set a new history code, or turn prompt history off.'
+    $miHistoryCode.ToolTipText='Opens the prompt history menu (same as the History button on the left panel):'+"`r`n"+'unlock, change or reset the code, or turn history on or off - whatever fits the current state.'
     $miHistoryCode.Add_Click({ Show-SgHistoryCodeMenu $f })
     $miOut=$sgOptionsMenu.Items.Add('Output folder...')
     $miOut.ToolTipText='Where finished images are saved. Set once - this menu is all you need.'
@@ -7735,28 +7868,103 @@ try {
     Add-Label $left 'Prompt' 18 10 180 | Out-Null
     $historyLabel=Add-Label $left 'Recent' 255 10 48
     $historyPick=New-Object System.Windows.Forms.ComboBox; $historyPick.DropDownStyle='DropDownList'; $historyPick.Location=New-Object System.Drawing.Point(300,7); $historyPick.Size=New-Object System.Drawing.Size(150,25); $historyPick.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $historyPick.ForeColor=$cText; $left.Controls.Add($historyPick); Set-SgComboTheme $historyPick $left
-    $resetHistoryCode=Add-Button $left 'History code...' 411 7 100 27
+    # v0.3.52 (user: 'there is no menu' - PrintWindow capture): this button
+    # used to sit at x=411 on the TOP row, where the Recent combo (x=300,
+    # 150 wide, added EARLIER = drawn ON TOP) completely covered it - the
+    # history menu was unreachable since the v0.3.46 layout rework. It now
+    # lives in the static second row beside 'Active options...' (the row
+    # shifts up uniformly with the prompt via Get-SgElasticLeftControls,
+    # which this button automatically joins).
+    $resetHistoryCode=Add-Button $left 'History code...' 232 134 130 27
+    # v0.3.52 (user: 'no button to set password when its unlocked'): the
+    # button now shows the CURRENT state at a glance and refreshes whenever
+    # the state changes (unlock, change code, reset, turn off).
+    function Update-SgHistoryButtonText {
+        # v0.3.52 (user: 'the prompt history options are not clear'): the
+        # button says the CURRENT state in plain words. LOCKED = saved prompts
+        # exist but are encrypted until you type the code; unlocked = saving
+        # automatically; on (no code) = saving as plain text (NOT 'off' - the
+        # old wording called this mode 'off' although prompts were saved!);
+        # OFF = nothing is saved at all.
+        $t='History code...'
+        if(-not $script:HistoryEnabled){ $t='History: OFF' }
+        elseif($script:LockedHistoryEnvelope){ $t='History: LOCKED' }
+        elseif($script:HistoryPassphrase){ $t='History: unlocked' }
+        elseif($script:HistoryPlaintextEnabled){ $t='History: on (no code)' }
+        try { Set-SgButtonText $resetHistoryCode $t } catch {}
+    }
+    Update-SgHistoryButtonText
     # The button used to RESET the code directly - which DELETES the saved
     # history and gives no way to enter the existing code after skipping the
     # startup prompt (user: 'i dont get an option to enter the prompt
     # history code'). It is now a small menu: unlock, set new, turn off.
     function Show-SgHistoryCodeMenu([System.Windows.Forms.Form]$Owner) {
+        # v0.3.52 (user: 'the prompt history options are not clear'): the menu
+        # now opens with a PLAIN-WORDS status line (locked / unlocked / plain
+        # text / off), then lists only the actions that make sense in that
+        # state. Every action says in brackets what happens to the saved
+        # prompts. The OFF state finally offers ways to turn history ON again
+        # (with or without a code) instead of only 'set a new code'.
         $menu=New-Object System.Windows.Forms.ContextMenuStrip
+        $isPlain = $script:HistoryEnabled -and $script:HistoryPlaintextEnabled -and (-not $script:HistoryPassphrase) -and (-not $script:LockedHistoryEnvelope)
         if ($script:LockedHistoryEnvelope) {
-            $enterItem=$menu.Items.Add('Enter code to unlock the prompt history...')
-            $enterItem.Add_Click({ Unlock-SgHistoryAfterShow })
-        }
-        if ($script:HistoryPassphrase) {
-            $infoItem=$menu.Items.Add('Code entered - the prompt history is unlocked')
+            $infoItem=$menu.Items.Add('History is LOCKED - your saved prompts are encrypted until you type the code.')
             $infoItem.Enabled=$false
+            $enterItem=$menu.Items.Add('Type the code (unlock the saved prompts)...')
+            $enterItem.Add_Click({ Unlock-SgHistoryAfterShow })
+        } elseif ($isPlain) {
+            $infoItem=$menu.Items.Add('History is ON without a code - prompts are saved as PLAIN TEXT in settings.json.')
+            $infoItem.Enabled=$false
+        } elseif ($script:HistoryPassphrase) {
+            $infoItem=$menu.Items.Add('History is UNLOCKED - every prompt is saved automatically.')
+            $infoItem.Enabled=$false
+            # v0.3.52: with the code entered, the code can be CHANGED without
+            # losing anything - the in-memory history is re-encrypted with the
+            # new code on the next save. Old image-info panels keep needing
+            # the OLD code (their sidecars stay encrypted with it).
+            $changeItem=$menu.Items.Add('Change the code (keeps all saved prompts)...')
+            $changeItem.Add_Click({
+                $newCode=Get-SgHistoryPassphrase $true 'new history' $Owner
+                if(-not $newCode){ return }
+                $script:HistoryPassphrase=$newCode
+                $script:HistoryPasswordVerifier=Protect-SgPayload 'Sootglass-HISTORY-PASSWORD-CHECK-V1' $newCode
+                $script:Settings.HistoryPromptAsked=$true
+                try { [void](Save-Settings) } catch { [System.Windows.Forms.MessageBox]::Show(('The new code could not be saved: '+$_.Exception.Message),'History code',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning)|Out-Null; return }
+                Update-SgHistoryButtonText
+                [System.Windows.Forms.MessageBox]::Show('Done. All saved prompts are now protected by the new code.'+"`r`n`r`n"+'Images generated BEFORE this change still need the OLD code when you open their info panel.','Code changed',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null
+            })
+        } else {
+            $infoItem=$menu.Items.Add('History is OFF - your prompts are NOT saved.')
+            $infoItem.Enabled=$false
+            $onItem=$menu.Items.Add('Turn history ON with a code (prompts saved encrypted)...')
+            $onItem.Add_Click({ if(Reset-SgHistoryPassword $Owner -TurnOn){ try { Update-SgHistoryButtonText } catch {};[System.Windows.Forms.MessageBox]::Show('History is ON with a code. Your prompts are saved encrypted from now on.','History enabled',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null } })
+            $onPlainItem=$menu.Items.Add('Turn history ON without a code (prompts saved as plain text)...')
+            $onPlainItem.Add_Click({
+                $answer=[System.Windows.Forms.MessageBox]::Show('History turns ON. Prompts are saved in plain text in settings.json - anyone who can read that file can read your prompts. Continue?','History without a code',[System.Windows.Forms.MessageBoxButtons]::YesNo,[System.Windows.Forms.MessageBoxIcon]::Warning)
+                if($answer -ne [System.Windows.Forms.DialogResult]::Yes){return}
+                $script:HistoryEnabled=$true
+                $script:HistoryPlaintextEnabled=$true
+                $script:HistoryLocked=$false
+                $script:LockedHistoryEnvelope=$null
+                $script:Settings.HistoryPromptAsked=$true
+                try { [void](Save-Settings) } catch {}
+                try { $historyPick.Items.Clear() } catch {}
+                try { Update-SgHistoryButtonText } catch {}
+                [System.Windows.Forms.MessageBox]::Show('History is ON without a code. Your prompts are saved as plain text.','History enabled',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null
+            })
         }
-        $newItem=$menu.Items.Add('Set a NEW code (clears the saved history!)...')
-        $newItem.Add_Click({ if(Reset-SgHistoryPassword $Owner){$script:Settings.PromptHistory=@();$historyPick.Items.Clear();[System.Windows.Forms.MessageBox]::Show('New history code saved. The old history was cleared.','History code',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null} })
+        if ($script:HistoryPassphrase -or $script:LockedHistoryEnvelope -or $isPlain) {
+            $newText='Set a new code (saved prompts are DELETED)...'
+            if($isPlain){ $newText='Add a code (future prompts encrypted; the current list is DELETED)...' }
+            $newItem=$menu.Items.Add($newText)
+            $newItem.Add_Click({ if(Reset-SgHistoryPassword $Owner){$script:Settings.PromptHistory=@();$historyPick.Items.Clear();try { Update-SgHistoryButtonText } catch {};[System.Windows.Forms.MessageBox]::Show('Done. The new code is set and the prompt list starts empty.','History code',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null} })
+        }
         if ($script:HistoryEnabled) {
-            $offItem=$menu.Items.Add('Turn off prompt history (deletes the saved history)...')
-            $offItem.Add_Click({ if(Disable-SgHistory){$historyPick.Items.Clear();[System.Windows.Forms.MessageBox]::Show('Prompt history is off. Nothing is stored anymore.','History code',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null} })
+            $offItem=$menu.Items.Add('Turn history OFF (stops saving and DELETES saved prompts)...')
+            $offItem.Add_Click({ if(Disable-SgHistory){$historyPick.Items.Clear();try { Update-SgHistoryButtonText } catch {};[System.Windows.Forms.MessageBox]::Show('History is OFF. From now on nothing is saved. Turn it back on any time from this button.','History off',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null} })
         }
         $menu.Show($resetHistoryCode, 0, $resetHistoryCode.Height)
+        Update-SgHistoryButtonText
     }
     $resetHistoryCode.Add_Click({ Show-SgHistoryCodeMenu $f })
     $resetHistoryCode.Enabled=$true
@@ -7774,30 +7982,54 @@ try {
     function Unlock-SgHistoryAfterShow {
         # The history code prompt appears after the main window is visible, so
         # it opens in context over Sootglass instead of floating alone at startup.
-        if (-not $script:LockedHistoryEnvelope) { return }
+                if (-not $script:LockedHistoryEnvelope) { return }
         while ($true) {
             $candidate = Get-SgHistoryPassphrase $false 'history' $f
             if ($candidate) {
-                try {
-                    $plain = Unprotect-SgPayload ([string]$script:LockedHistoryEnvelope) $candidate
+                # v0.3.52 (user: 'no code prompt after restart - and it has
+                # happened before, not every time'): the old ONE try/catch
+                # wrapped the whole unlock, and its catch nulled the code the
+                # user had JUST typed correctly whenever anything after the
+                # password check failed (a UI hiccup on the Recent list).
+                # The app then sat in a corrupted state (enabled, unlocked,
+                # no code) whose save branch dropped the verifier AND the
+                # encrypted envelope from settings.json - the next start had
+                # nothing to prompt for and the history was gone. The
+                # password check is now its own try: the session state is
+                # only mutated after the code is proven right, and UI
+                # failures are logged instead of undoing a correct unlock.
+                $sgPlain = $null
+                try { $sgPlain = Unprotect-SgPayload ([string]$script:LockedHistoryEnvelope) $candidate } catch { $sgPlain = $null }
+                if ($null -ne $sgPlain) {
+                    $sgItems=@()
+                    # v0.3.52: flatten - ConvertFrom-Json in PS 5.1 hands back
+                    # the JSON array as ONE nested Object[] (see
+                    # Get-SgFlatHistoryItems); the old @() wrap kept the blob
+                    # and corrupted the history.
+                    try { $sgItems=@(Get-SgFlatHistoryItems ($sgPlain | ConvertFrom-Json)) } catch { $sgItems=@() }
                     $script:HistoryPassphrase = $candidate
-                    $script:Settings.PromptHistory = @($plain | ConvertFrom-Json)
+                    $script:Settings.PromptHistory = $sgItems
                     $script:HistoryLocked = $false
                     $script:LockedHistoryEnvelope = $null
-                    $historyPick.Items.Clear()
-                    foreach($oldPrompt in @($script:Settings.PromptHistory | Select-Object -First 10)){ [void]$historyPick.Items.Add([string]$oldPrompt) }
-                    # Legacy CPU fallback migration (same as in Load-Settings,
-                    # which returns early while the history is locked).
-                    if ($script:Settings.Backend -eq 'CPU' -and -not [bool]$script:Settings.BackendSelectionSaved) { $script:Settings.Backend = 'Auto' }
+                    try {
+                        $historyPick.Items.Clear()
+                        foreach($oldPrompt in @($sgItems | Select-Object -First 10)){ [void]$historyPick.Items.Add([string]$oldPrompt) }
+                        # Legacy CPU fallback migration (same as in
+                        # Load-Settings, which returns early while the history
+                        # is locked).
+                        if ($script:Settings.Backend -eq 'CPU' -and -not [bool]$script:Settings.BackendSelectionSaved) { $script:Settings.Backend = 'Auto' }
+                        try { Update-SgHistoryButtonText } catch {}
+                    } catch { try { [void](Write-SgErrorLog 'History unlock UI update failed' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+"
+"+$_.Exception.GetType().FullName+': '+$_.Exception.Message)) } catch {} }
                     return
-                } catch { $script:HistoryPassphrase = $null }
+                }
             }
             $choice = Show-SgHistoryRecoveryChoice
             if($choice -eq 'retry'){continue}
-            if($choice -eq 'skip'){$script:HistoryLocked=$true;$script:Settings.PromptHistory=@();[System.Windows.Forms.MessageBox]::Show('Sootglass will continue without prompt history. The encrypted history is preserved. You can enter the code later via the History code... button (top left, next to Paste).','History locked')|Out-Null;return}
-            if($choice -eq 'reset'){if(Reset-SgHistoryPassword $f){$historyPick.Items.Clear();return};continue}
-            if($choice -eq 'disable'){if(Disable-SgHistory){$historyPick.Items.Clear();return};continue}
-            if($choice -eq 'plaintext'){if(Disable-SgHistoryPassword){$historyPick.Items.Clear();[System.Windows.Forms.MessageBox]::Show('The locked history was deleted. New recent prompts will be saved without encryption.','History code off',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null;return};continue}
+            if($choice -eq 'skip'){$script:HistoryLocked=$true;$script:Settings.PromptHistory=@();[System.Windows.Forms.MessageBox]::Show('Sootglass will not save prompts this session - the Recent list and the image-info panel stay empty for them. Your saved prompts stay locked and are preserved. You can enter the code later via the History button (second row of the left panel, next to ''Active options...'').','History locked')|Out-Null;return}
+            if($choice -eq 'reset'){if(Reset-SgHistoryPassword $f){$historyPick.Items.Clear();try { Update-SgHistoryButtonText } catch {};return};continue}
+            if($choice -eq 'disable'){if(Disable-SgHistory){$historyPick.Items.Clear();try { Update-SgHistoryButtonText } catch {};return};continue}
+            if($choice -eq 'plaintext'){if(Disable-SgHistoryPassword){$historyPick.Items.Clear();try { Update-SgHistoryButtonText } catch {};[System.Windows.Forms.MessageBox]::Show('The locked history was deleted. New recent prompts will be saved without encryption.','History code off',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null;return};continue}
         }
     }
 
@@ -8722,6 +8954,16 @@ try {
     # The base row starts at y=356; status and progress flow below it.
     function Update-SgLeftActionLayout([int]$PromptExtra=0) {
         $rowY = 356 + $PromptExtra
+        # v0.3.52 (user: 'when smallest window and you generate, half of the
+        # progress bar is eaten'): the row sits at 356+shift, but a short
+        # panel can END above it - the status line and the progress bar then
+        # hang past the panel edge and are clipped. Pin the row to the panel
+        # bottom (status 34 + 4 + progress 14 = 86 from the bottom) whenever
+        # the window is too short for the fixed row.
+        try {
+            $bottomRowY = [int]$left.ClientSize.Height - 86
+            if($bottomRowY -ge 0 -and $rowY -gt $bottomRowY){ $rowY = $bottomRowY }
+        } catch {}
         # v0.3.46: the row FLOWS left-to-right with measured gaps instead of
         # the old fixed Left positions - 'Layout: inpaint' (longer caption)
         # made the fixed positions overlap the neighbouring buttons at
@@ -8773,7 +9015,7 @@ try {
     $tip.SetToolTip($negBtn,'Generation settings: negative prompt, sampler and scheduler.')
     $tip.SetToolTip($prompt,'Describe the image you want.'+"`r`n"+'Pasted multi-line text is flattened to one line automatically.')
     $tip.SetToolTip($historyPick,'Recent prompts (needs the history code to have been entered).')
-    $tip.SetToolTip($resetHistoryCode,'Enter the history code to unlock the saved prompt history, set a new code'+"`r`n"+'(clears the history), or turn history off.')
+    $tip.SetToolTip($resetHistoryCode,'Saved prompts (the Recent list). The button text shows the current state;'+"`r`n"+'the menu offers the actions that make sense for it - typing the code,'+"`r`n"+'changing or resetting it, or turning history on or off.')
     $tip.SetToolTip($paste,'Fills the prompt box from the clipboard.')
     $tip.SetToolTip($style,'Visual style added to your prompt: photorealistic, anime, fantasy art,'+"`r`n"+'cyberpunk, ... None (no style) sends your prompt exactly as typed.')
     $tip.SetToolTip($res,'Common aspect ratios and sizes - picking one fills the Width and Height boxes.')
@@ -9000,7 +9242,12 @@ $fileList.HorizontalScrollbar=$true
     # startup; Update-SgLeftActionLayout owns positions now.)
     $generate.FlatAppearance.BorderSize=0
     $tip.SetToolTip($btnPause,'Pause the current render without losing progress; resume when ready.')
-    $resetHistoryCode.Visible=$false
+    # v0.3.52 (ROOT CAUSE of 'no History button', found via BUTTON DIAG log):
+    # this used to force the History code button INVISIBLE right before the
+    # window showed - a leftover from v0.3.46 when the button sat at x=411
+    # UNDER the Recent combo and was hidden instead of moved. The button was
+    # built correctly every time and then switched off here. It now lives on
+    # the second row and stays visible (fastcheck fixH3b guards this).
     $tabOrder=@($prompt,$historyPick,$paste,$negBtn,$style,$res,$wBox,$hBox,$steps,$cfg,$cfgHelp,$count,$seed,$speedCombo,$layoutBtn,$generate,$cancel,$btnPause,$btnSkip,$openOut,$alphaCutBtn)
     for($i=0;$i -lt $tabOrder.Count;$i++){ $tabOrder[$i].TabIndex=$i }
     foreach($entry in @(@($prompt,'Image prompt'),@($historyPick,'Recent prompts'),@($style,'Visual style'),@($res,'Resolution preset'),@($wBox,'Width in pixels'),@($hBox,'Height in pixels'),@($steps,'Steps'),@($cfg,'CFG scale'),@($count,'Number of images'),@($seed,'Seed'),@($speedCombo,'Render quality'))) {
@@ -9048,7 +9295,15 @@ $fileList.HorizontalScrollbar=$true
         return $out
     }
     function Get-SgPromptExtra([int]$PanelHeight) {
-        return [Math]::Max(-16, ($PanelHeight - 442))
+        # v0.3.52 (user: 'when smallest window, half of the progress bar is
+        # eaten'): the floor was -16, which stopped the compression at panel
+        # height 426 - but the MinimumSize window can go down to panel 395,
+        # so the status line and progress bar hung past the panel edge and
+        # were clipped. -47 tracks the design row (86 above the panel bottom)
+        # all the way down to the minimum window; the prompt box compresses
+        # to about two lines there, and Update-SgLeftActionLayout clamps the
+        # row as a backstop for even shorter panels.
+        return [Math]::Max(-47, ($PanelHeight - 442))
     }
     # v0.3.49 (audit): ONE layout at a time. A resize event can arrive
     # while the layout is still running; the nested pass only fought itself
@@ -11107,7 +11362,38 @@ $speedScale = 0.0
         # v0.3.45 (fix): the write must go through $script:Settings - a local
         # $history write inside this handler dies with the handler's scope,
         # which resurrected a stale prompt snapshot on the next save.
-        if (-not $script:HistoryLocked) { $newHist=@($p)+@($script:Settings.PromptHistory|Where-Object{$_ -ne $p});$script:Settings.PromptHistory=@($newHist|Select-Object -First 20) } else { $script:Settings.PromptHistory=@() };if(-not (Save-Settings)){[System.Windows.Forms.MessageBox]::Show('Set a password to save private prompt history. Generation was not started.','Password required')|Out-Null;return};if (-not $script:HistoryLocked) { if($historyPick.Items.Count -eq 0 -or [string]$historyPick.Items[0] -ne $p){$historyPick.Items.Insert(0,$p)};while($historyPick.Items.Count -gt 10){$historyPick.Items.RemoveAt($historyPick.Items.Count-1)} }
+        # v0.3.52 (user: 'i wrote Line 1, enter, Line 2 ... and the prompt comes
+        # back as one line'): the ENGINE needs one line, but the history must
+        # keep the prompt AS TYPED (with its line breaks) - the flattened $p is
+        # only for the process arguments and the image info panel. The Recent
+        # list now restores the original multi-line prompt.
+        if (-not $script:HistoryLocked) { $histEntry=[string]$prompt.Text.Trim(); $newHist=@($histEntry)+@($script:Settings.PromptHistory|Where-Object{$_ -ne $histEntry});$script:Settings.PromptHistory=@($newHist|Select-Object -First 20) } else {
+            # v0.3.52 (user report 'sometimes the prompt is not saved correctly'):
+            # the code was set but NOT entered this session (locked) - the
+            # privacy rule refuses plaintext, so the prompt goes NOWHERE (no
+            # history, no sidecar). That used to be completely silent; the
+            # image-info panel then said '(not saved...)'. Say it out loud:
+            # status + log every time, and a one-time popup per session so the
+            # user learns WHY the info panel is empty on those images.
+            $status.Text='History code not entered - the prompt is NOT saved this session (the History button unlocks it)'
+            try { $log.AppendText(("`r`nNote: the history code was not entered, so this prompt is not stored (not in the history, not in the image info). Enter the code via the History button (second row, next to ''Active options...'') > 'Type the code (unlock the saved prompts)...' to save prompts again.")) } catch {}
+            if (-not $script:SgLockedPromptHintShown) {
+                $script:SgLockedPromptHintShown=$true
+                try { [System.Windows.Forms.MessageBox]::Show("Your history code was not entered, so prompts are not saved this session.`r`n`r`nImages render normally, but the prompt history and the image-info panel stay empty for them.`r`n`r`nTo save prompts again: the History button (second row, next to 'Active options...') > 'Type the code (unlock the saved prompts)...'",'Prompt history is locked - prompts are not saved',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null } catch {}
+            }
+            $script:Settings.PromptHistory=@()
+        }
+        # v0.3.52 (audit fix B): Save-Settings never returns $false - it THROWS
+        # on a write failure, so the old 'if(-not (Save-Settings))' guard was
+        # dead code and a real failure (disk full, read-only folder) crashed
+        # out of the click handler as an unhandled exception. Catch it here
+        # and say what actually happened.
+        try { [void](Save-Settings) } catch {
+            [System.Windows.Forms.MessageBox]::Show(("Settings could not be saved - generation was not started.`r`n`r`n"+$_.Exception.Message+"`r`n`r`nCheck free disk space and that the Sootglass folder is writable."),'Settings save failed',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning)|Out-Null
+            try { [void](Write-SgErrorLog 'Settings save failed in Generate' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+$($_.Exception.Message))) } catch {}
+            return
+        }
+        if (-not $script:HistoryLocked) { if($historyPick.Items.Count -eq 0 -or [string]$historyPick.Items[0] -ne $p){$historyPick.Items.Insert(0,$p)};while($historyPick.Items.Count -gt 10){$historyPick.Items.RemoveAt($historyPick.Items.Count-1)} }
         # 'None (no style)' falls through to default{''}: the prompt is sent
         # exactly as typed, with nothing prepended.
         $stylePrefix=switch([string]$style.SelectedItem){'Photorealistic'{'photorealistic, lifelike, realistic textures, natural lighting'}'Anime'{'anime style, expressive line art, cel shading'}'Digital illustration'{'polished digital illustration'}'Oil painting'{'oil painting, rich brush strokes'}'Watercolor'{'watercolor painting, soft pigment texture'}'3D render'{'high quality 3D render, detailed materials'}'Comic book'{'comic book art, inked outlines, bold colors'}'Cinematic'{'cinematic composition, dramatic lighting'}'Fantasy art'{'epic fantasy art, dramatic lighting, highly detailed'}'Dark fantasy / gothic'{'dark fantasy, gothic atmosphere, moody dramatic shadows'}'Cyberpunk / sci-fi'{'cyberpunk, neon lights, futuristic, rain-slick streets'}'Studio portrait'{'professional studio portrait, softbox lighting, clean background'}'Sketch / pencil drawing'{'detailed pencil sketch, graphite shading, white background'}'Pixel art'{'pixel art, 16-bit retro game style, crisp pixels'}'Synthwave / retro 80s'{'retro 80s synthwave, neon grid, sunset glow'}'Low poly 3D'{'low poly 3d render, flat shaded, minimalist'}default{''}}
@@ -11333,7 +11619,7 @@ $speedScale = 0.0
         $script:StartupDialogTimer.Add_Tick({
             try {
                 $script:StartupDialogTimer.Stop()
-                try { $f.Activate() } catch {}
+                                try { $f.Activate() } catch {}
                 Unlock-SgHistoryAfterShow
                 Test-SgOfferStartupDownload $f
                 try { & $script:RefreshGpuSubtitle } catch {
@@ -11410,6 +11696,11 @@ $speedScale = 0.0
         # relaunch - the fresh process takes the mutex while this one is still
         # exiting, which used to race (the new instance could see the old one
         # as 'already running' and exit).
+        # v0.3.52 (audit HIGH): the comment above claimed the release, but this
+        # branch never actually released it (only the rescan branch did) - the
+        # relaunched copy could die with 'already running'. Now really released.
+        try { [void]$script:InstanceMutex.ReleaseMutex() } catch {}
+        try { $script:InstanceMutex.Dispose() } catch {}
         $psExe=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
         # v0.3.50: same treatment as the rescan relaunch - the fresh copy runs
         # DIRECTLY (-SgHiddenConsole skips the second self-relaunch) with a

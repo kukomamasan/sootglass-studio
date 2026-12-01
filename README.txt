@@ -1,4 +1,4 @@
-﻿SOOTGLASS STUDIO (v0.3.51)
+﻿SOOTGLASS STUDIO (v0.3.52)
 ===========================
 Generate images with the open MOSS-Image model on your own computer - with
 one download, one window, and zero command line.
@@ -114,7 +114,9 @@ installing an app - and as private as keeping a diary.
    release, and lets you go back to a build you already have without
    downloading anything. Every engine download also installs the small CPU
    and Vulkan fallback builds automatically, so a broken GPU driver still
-   has a way to render. The install dialog locks itself in place while the
+   has a way to render (v0.3.52: the locked REQUIRED CUDA extra is picked
+   up again, after an audit found the installer silently skipping it). The
+   install dialog locks itself in place while the
    install runs. App updates verify the ZIP's SHA-256 digest
    before installing and keep your config, models and images.
 
@@ -160,6 +162,13 @@ ____________________________________________________________________________
  - Quality defaults follow the model guidance: 50 steps, CFG 3, sizes in
    multiples of 16. JSON layout prompts use centered yxyx boxes and skip the
    style prefix.
+ - v0.3.52 fixes from a full code audit: the launcher relaunch actually runs
+   again (a call-before-definition bug had silently disabled it), the
+   hardware-setup relaunch releases the single-instance lock so the new copy
+   cannot die with 'already running', Soft keep-face restore truly mixes 15%
+   engine grain instead of darkening the kept face, LoRA downloads stay
+   locked inside the loras folder, and the engine-version probe can no
+   longer freeze the window.
  - Very short prompts (under about 15 characters) automatically get a small
    quality block appended (detail, focus, composition) - a lazy prompt still
    inherits the treatment. Longer prompts are sent exactly as typed.
