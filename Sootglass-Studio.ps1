@@ -115,7 +115,7 @@ try {
 # any UI appears), so the password prompt and every window run without a
 # visible console. Startup problems still surface: a top-level try/catch
 # shows a message box and writes a log file.
-$script:AppVersion = '0.3.54'
+$script:AppVersion = '0.3.55'
 $script:ConfigDir = Join-Path $script:AppRoot 'config'
 $script:ConfigFile = Join-Path $script:ConfigDir 'settings.json'
 $script:Settings = [ordered]@{ Backend = 'Auto'; BackendSelectionSaved = $false; EnginePath = (Join-Path $script:AppRoot 'bin\sd-cli.exe'); HardwareSetupComplete = $false; ImageStyle = 'Photorealistic'; PreferredGpuIndex = -1; PreferredGpuName = ''; ShowEngineCommandLine = '1'; SafeMode = $false; PowerSaver = 'Off'; KeepRestore = 'Full'; SetupDialogSeen = $false }
@@ -1703,6 +1703,19 @@ function Get-SgPowerEstimateWatts([double]$Tdp) {
     return 250.0
 }
 
+function Test-SgVulkanBf16RenderLimit([string]$Backend,[string]$LlmPath,[int]$W,[int]$H,[string]$SpeedMode) {
+    # Live Vulkan proof (RTX 3080 Ti 12 GB, full BF16 MOSS + Auto-fit):
+    # 512x512 and 1024x1024 completed; 2048x2048 crashed with a Windows
+    # access violation while preparing the VAE. The diffusion weights alone
+    # occupy about 9.7 GiB, leaving too little room for the larger graph.
+    # Keep the limit conservative and apply it to the ACTUAL engine render
+    # size, so fast modes that render smaller remain usable.
+    if ([string]$Backend -ne 'Vulkan') { return $false }
+    $llmLeaf = try { [System.IO.Path]::GetFileName([string]$LlmPath) } catch { '' }
+    if ($llmLeaf -notmatch '(?i)BF16') { return $false }
+    $actualMP = Get-SgRenderMP $W $H $SpeedMode
+    return ([double]$actualMP -gt 1.25)
+}
 function Get-SgRenderMP([int]$W,[int]$H,[string]$SpeedMode) {
     # The size the ENGINE actually renders for the given speed mode.
     $scale = switch ([string]$SpeedMode) {
@@ -9558,7 +9571,16 @@ try {
         $runBtn = Add-Button $g 'Run quick benchmark...' 14 406 200 32; $runBtn.AccessibleName = 'Run quick benchmark'; $runBtn.TabIndex = 1
         $runBtn.Add_Click({
             if ($script:GenState.IsRunning) { [System.Windows.Forms.MessageBox]::Show($g, 'A generation is running. Wait for it to finish first.', 'Benchmarks') | Out-Null; return }
-            $quickAnswer = [System.Windows.Forms.MessageBox]::Show($g, "The quick benchmark renders 3 small test images (512 x 512, 1024 x 1024, 2048 x 2048) at 8 steps each with your current sampler settings.`r`n`r`nThey run one after another in a 'benchmarks' folder (not in your output list) and their measured times fill the table above.`r`n`r`nStart now? (Roughly a few minutes on most GPUs.)", 'Quick benchmark', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Information)
+            # Keep the quick benchmark inside the range that the CURRENT
+            # model/backend can execute. Full-BF16 Vulkan is verified safe at
+            # 512 and 1024 square, but the engine crashes at 2048 square on a
+            # 12 GB card. A benchmark must never be the thing that crashes it.
+            $benchSizes = @(@(512,512),@(1024,1024),@(2048,2048))
+            $benchSizes = @($benchSizes | Where-Object { -not (Test-SgVulkanBf16RenderLimit ([string]$script:Settings.Backend) ([string]$script:Settings.LlmPath) ([int]$_[0]) ([int]$_[1]) 'Exact') })
+            $benchSizeText = (@($benchSizes | ForEach-Object { "$([int]$_[0]) x $([int]$_[1])" }) -join ', ')
+            $benchLimitNote = ''
+            if ($benchSizes.Count -lt 3) { $benchLimitNote = "`r`n`r`nThe 2048 x 2048 case is omitted for this full-BF16 Vulkan configuration because it exceeds the verified-safe VRAM range on a 12 GB card." }
+            $quickAnswer = [System.Windows.Forms.MessageBox]::Show($g, "The quick benchmark renders $($benchSizes.Count) test image(s) ($benchSizeText) at 8 steps each with your current sampler settings.$benchLimitNote`r`n`r`nThey run one after another in a 'benchmarks' folder (not in your output list) and their measured times fill the table above.`r`n`r`nStart now? (Roughly a few minutes on most GPUs.)", 'Quick benchmark', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Information)
             if ($quickAnswer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
             $script:BenchQueue.Clear()
             # 'Default (model)' is the DISPLAY label in the options dialog, not an
@@ -9568,7 +9590,7 @@ try {
             # command ('unknown argument: (model)').
             $benchSampler = [string]$script:Settings.SamplingMethod; if ($benchSampler -eq 'Default (model)') { $benchSampler = '' }
             $benchSched = [string]$script:Settings.Scheduler; if ($benchSched -eq 'Default (model)') { $benchSched = '' }
-            foreach ($sz in @(@(512, 512), @(1024, 1024), @(2048, 2048))) {
+            foreach ($sz in $benchSizes) {
                 [void]$script:BenchQueue.Add([pscustomobject]@{ File = ''; W = [int]$sz[0]; H = [int]$sz[1]; Seed = 42; Prompt = 'benchmark speed test'; NegativePrompt = ''; SamplingMethod = $benchSampler; Scheduler = $benchSched; Strength = 0.6; Steps = 8; Cfg = [double]$script:Settings.CfgScale; Tag = 'bench'; FreshRender = $true })
             }
             $script:BenchTotal = $script:BenchQueue.Count
@@ -11667,9 +11689,16 @@ $speedScale = 0.0
         $rejectedSched = Get-SgSchedulerReject ($stdout + "`n" + $stderr)
         $finalMsg = $null
         if ($exitCode -ne 0) {
-            $outputText = "ERROR: Engine process returned exit code $exitCode.`r`n" + $outputText
-            [void](Write-SgErrorLog ("Sootglass generation error - batch of {0} image(s) (exit {1})" -f $job.Count, $exitCode) $outputText)
-            $finalMsg = if ($ok -gt 0) { "Partially completed - $ok of $($job.Count) image(s) generated (engine exit $exitCode)" } else { "Generation failed - engine returned exit code $exitCode" }
+            $sgAccessViolation = ($exitCode -eq -1073741819 -or $exitCode -eq 3221225477)
+            if ($sgAccessViolation) {
+                $outputText = "ERROR: The graphics engine crashed with a Windows access violation (0xC0000005). This usually means the render exceeded the available VRAM/workspace and the graphics driver terminated the engine.`r`n" + $outputText
+                [void](Write-SgErrorLog ("Sootglass graphics-engine crash - batch of {0} image(s) (0xC0000005)" -f $job.Count) $outputText)
+                $finalMsg = if ($ok -gt 0) { "Partially completed - $ok of $($job.Count) image(s) generated; the graphics engine then crashed" } else { "Generation failed - the graphics engine ran out of usable VRAM/workspace" }
+            } else {
+                $outputText = "ERROR: Engine process returned exit code $exitCode.`r`n" + $outputText
+                [void](Write-SgErrorLog ("Sootglass generation error - batch of {0} image(s) (exit {1})" -f $job.Count, $exitCode) $outputText)
+                $finalMsg = if ($ok -gt 0) { "Partially completed - $ok of $($job.Count) image(s) generated (engine exit $exitCode)" } else { "Generation failed - engine returned exit code $exitCode" }
+            }
         } elseif ($corrupt.Count -gt 0) {
             $outputText = ("ERROR: {0} expected image file(s) exist but are CORRUPT or incomplete (the write was interrupted - often a full disk, power loss or antivirus interference). They are NOT in the list; the broken files stay on disk so you can look at them:`r`n" -f $corrupt.Count) + (($corrupt | ForEach-Object { '  ' + $_ }) -join "`r`n") + "`r`n" + $outputText
             [void](Write-SgErrorLog ("Sootglass generation error - {0} of {1} image(s) corrupt/incomplete" -f $corrupt.Count, $job.Count) $outputText)
@@ -11824,6 +11853,17 @@ $speedScale = 0.0
             $status.Text = 'Blocked by optional content filter'
             $generate.Enabled = $true
             $cancel.Enabled = $false
+            return
+        }
+        # A raw Vulkan access violation is a much worse user experience than
+        # an honest pre-flight refusal. This boundary is based on the LIVE
+        # full-BF16 Vulkan result: 1024 square completed, 2048 square crashed.
+        if (Test-SgVulkanBf16RenderLimit ([string]$Job.Backend) ([string]$Job.Llm) ([int]$Job.Width) ([int]$Job.Height) ([string]$Job.SpeedMode)) {
+            $sgLimitMP = [Math]::Round((Get-SgRenderMP ([int]$Job.Width) ([int]$Job.Height) ([string]$Job.SpeedMode)),2)
+            $sgLimitMsg = "This full-BF16 Vulkan render needs about $sgLimitMP megapixels of engine workspace. On a 12 GB card the diffusion model already uses about 9.7 GiB, and this size can crash the Vulkan driver instead of returning a clean memory error.`r`n`r`nUse 1024 x 1024 or smaller, or choose a faster render mode so the engine renders a smaller draft and enlarges it afterward."
+            $log.AppendText("`r`nGeneration blocked before launch: $sgLimitMsg")
+            $status.Text = 'Render blocked: full-BF16 Vulkan needs a smaller engine workspace'
+            [System.Windows.Forms.MessageBox]::Show($log.FindForm(),$sgLimitMsg,'Render too large for this Vulkan configuration',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning)|Out-Null
             return
         }
         # v0.3.43 PRE-FLIGHT VRAM CHECK: before the engine launches, compare

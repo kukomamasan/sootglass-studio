@@ -1,4 +1,4 @@
-﻿SOOTGLASS STUDIO (v0.3.54)
+﻿SOOTGLASS STUDIO (v0.3.55)
 ===========================
 Generate images with the open MOSS-Image model on your own computer - with
 one download, one window, and zero command line.
@@ -155,6 +155,11 @@ ____________________________________________________________________________
  GOOD TO KNOW
 ____________________________________________________________________________
 
+ - v0.3.55 Vulkan crash guard: the full-BF16 Vulkan path now blocks unsafe
+   large exact renders before the engine starts. This prevents a Windows
+   access-violation crash (0xC0000005) on a 12 GB card. The quick benchmark
+   automatically omits the 2048 x 2048 case for this configuration because
+   512 x 512 and 1024 x 1024 are the live-verified safe range.
  - v0.3.54 download reliability: large model and engine downloads use automatic
    parallel range transfers when the server supports them, resume cleanly after
    cancellation or a failed round, validate exact byte ranges and published
