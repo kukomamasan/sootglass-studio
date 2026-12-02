@@ -1,4 +1,4 @@
-﻿SOOTGLASS STUDIO (v0.3.53)
+﻿SOOTGLASS STUDIO (v0.3.54)
 ===========================
 Generate images with the open MOSS-Image model on your own computer - with
 one download, one window, and zero command line.
@@ -35,17 +35,15 @@ installing an app - and as private as keeping a diary.
    looks frozen while it is working.
 
  * A VRAM SAFETY NET THAT ACTS BEFORE IT HURTS
-   Before every generation, Sootglass compares the selected models AND LoRAs
-   against the GPU memory that is actually free right now - measured from what
-   a past run really put into VRAM, not just file sizes. A past run only counts
-   as proof when it actually loaded the same LoRAs. With CPU offload off, LoRAs
-   are applied at runtime layer by layer, so a 300 MB LoRA no longer needs the
-   old ~2 GB weight-prep copy; the estimate only charges that copy when the
-   engine is explicitly told to merge immediately. If the selection still cannot
-   fit and CPU offload is off, Sootglass offers to enable it and re-runs the
-   generation immediately - the doomed run never starts. If a run still hits a
-   memory error, the same one-click offer appears afterward, and accepting it
-   re-runs your failed batch automatically.
+   Sootglass now uses the engine's component-level Auto-fit placement. The
+   selected backend is preserved, while only the model components that do not
+   fit are moved into available memory. For the full BF16 MOSS configuration on
+   Vulkan, diffusion and the VAE stay on the GPU and only the oversized Qwen
+   text encoder runs on the CPU. This is targeted component placement, not the
+   old blanket CPU-offload mode. LoRAs are applied at runtime layer by layer,
+   avoiding the large weight-preparation copy that used to stop a 12 GB card.
+   If the engine still reports a memory error, Sootglass explains what to try
+   next without silently changing the backend.
 
  * REAL-TIME CONTROL OF EVERY RENDER
    One engine process per image: every picture is saved to disk the moment
@@ -71,10 +69,8 @@ installing an app - and as private as keeping a diary.
  * LoRAs WITHOUT THE RITUAL
    Drop .safetensors files into models\loras (or fetch the official
    MOSS-Image LoRAs with the built-in GET LoRAs... dialog), tick them, set
-   a strength.
-   With CPU offload off, LoRAs are applied at runtime layer by layer - a little
-   slower, but it avoids the big weight-prep copy that used to stop a 12 GB
-   card. With CPU offload on they are applied immediately.
+   a strength. LoRAs are applied at runtime layer by layer - a little slower,
+   but it avoids the big weight-prep copy that used to stop a 12 GB card.
    Downloads run in a background with live progress and a working Cancel -
    the interface never freezes while a file arrives.
 
@@ -159,6 +155,17 @@ ____________________________________________________________________________
  GOOD TO KNOW
 ____________________________________________________________________________
 
+ - v0.3.54 download reliability: large model and engine downloads use automatic
+   parallel range transfers when the server supports them, resume cleanly after
+   cancellation or a failed round, validate exact byte ranges and published
+   SHA-256 digests, and retry once from scratch if an integrity check fails.
+   The download window remains compact, shows a rolling speed/ETA, and its
+   Cancel button keeps partial data for the next attempt.
+ - v0.3.54 Auto-fit memory management: the old CPU-offload checkbox is replaced
+   by Auto-fit. The engine keeps the selected backend and moves only components
+   that do not fit. The full BF16 Vulkan configuration was live-verified on an
+   RTX 3080 Ti: the Qwen text encoder moves to CPU, diffusion and VAE remain
+   on Vulkan, and a 512x512 / 8-step image completed successfully in 34.1 s.
  - v0.3.53 backend honesty: switching the backend in Setup now really
    switches the engine binary (Vulkan/CPU variants were silently ignored and
    every 'backend' kept running the CUDA engine - a live test drew GPU-level

@@ -115,7 +115,7 @@ try {
 # any UI appears), so the password prompt and every window run without a
 # visible console. Startup problems still surface: a top-level try/catch
 # shows a message box and writes a log file.
-$script:AppVersion = '0.3.53'
+$script:AppVersion = '0.3.54'
 $script:ConfigDir = Join-Path $script:AppRoot 'config'
 $script:ConfigFile = Join-Path $script:ConfigDir 'settings.json'
 $script:Settings = [ordered]@{ Backend = 'Auto'; BackendSelectionSaved = $false; EnginePath = (Join-Path $script:AppRoot 'bin\sd-cli.exe'); HardwareSetupComplete = $false; ImageStyle = 'Photorealistic'; PreferredGpuIndex = -1; PreferredGpuName = ''; ShowEngineCommandLine = '1'; SafeMode = $false; PowerSaver = 'Off'; KeepRestore = 'Full'; SetupDialogSeen = $false }
@@ -623,7 +623,7 @@ function Load-Settings {
             # Old settings files can still carry keys of removed features (e.g. the
             # improve subsystem). Unknown keys are simply ignored - they are not
             # copied into the live settings and not written back on save.
-            $ignoredKeys = @('PromptHistory','PromptHistoryProtected','HistoryPasswordVerifier','PromptHistoryEnabled','PromptHistoryPlaintextEnabled','AdultAccessVerifier','AdultCodeSetup','ChildProfiles','SharpenFinish','EnhanceVarySeed','HideRenderCopies','ImproveStrength')
+            $ignoredKeys = @('PromptHistory','PromptHistoryProtected','HistoryPasswordVerifier','PromptHistoryEnabled','PromptHistoryPlaintextEnabled','AdultAccessVerifier','AdultCodeSetup','ChildProfiles','SharpenFinish','EnhanceVarySeed','HideRenderCopies','ImproveStrength','OffloadToCpu')
             foreach ($p in $saved.PSObject.Properties) {
                 if ($p.Name -notin $ignoredKeys) { $script:Settings[$p.Name] = $p.Value }
             }
@@ -984,6 +984,18 @@ function Get-BackendRecommendation([object[]]$inventory) {
 }
 
 Load-Settings
+
+# v0.3.54 (audit B-9): the abandoned download-resume sweep used to live inside the
+# live-preview generation block - with preview off, orphan *.download.part* files
+# (potentially many GB) were never removed. Run it at true startup: anything older
+# than 3 days goes (young parts survive so a crash right before can resume).
+try {
+$sgModelsDir=[System.IO.Path]::Combine($script:AppRoot,'models')
+if([string]::IsNullOrEmpty($script:AppRoot)){ $sgModelsDir=[System.IO.Path]::Combine((Split-Path -Parent $PSCommandPath),'models') }
+foreach($orphan in @(Get-ChildItem $sgModelsDir -Filter '*.download.part*' -File -ErrorAction SilentlyContinue)){
+    try { if(((Get-Date)-$orphan.LastWriteTime).TotalDays -gt 3){ Remove-Item -LiteralPath $orphan.FullName -Force -ErrorAction SilentlyContinue } } catch {}
+}
+} catch {}
 $script:Inventory = @()
 $script:RecommendedBackend = ''
 
@@ -2140,13 +2152,11 @@ function Get-SgActiveLoraInfo {
 # weight-prep memory when the engine merged it into the weights immediately;
 # that is what killed the 12 GB batch. The same LoRA applies layer-by-layer
 # with --lora-apply-mode at_runtime and fits, at a modest speed cost. Pick the
-# mode here so the run path and the pre-flight agree. 'immediately' is the
-# fast path when CPU offload has already freed device memory; 'at_runtime' is
-# the safe path when weights stay on the GPU. An explicit setting wins.
+# mode here so the run path and the pre-flight agree. 'at_runtime' is the
+# safe path when weights stay on the GPU; an explicit setting wins.
 function Get-SgLoraApplyMode {
     $requested = [string]$script:Settings.LoraApplyMode
     if ($requested -eq 'immediately' -or $requested -eq 'at_runtime') { return $requested }
-    if ([string]$script:Settings.OffloadToCpu -eq '1') { return 'immediately' }
     return 'at_runtime'
 }
 
@@ -2674,7 +2684,12 @@ function Get-SgLoraCatalog {
                 if([string]::IsNullOrWhiteSpace($name) -or $name -eq '.' -or $name -eq '..'){ continue }
                 $size=0
                 if($f.lfs -and $f.lfs.size){ $size=[int64]$f.lfs.size } elseif($f.size){ $size=[int64]$f.size }
-                $items += [pscustomobject]@{ Name=$name; Size=$size; Url=('https://huggingface.co/'+$repo+'/resolve/main/'+$p) }
+                # Hugging Face LFS oid is the file's SHA-256. Keep it in the
+                # catalog so the LoRA downloader can reject same-sized
+                # corruption before the file is moved into models\loras.
+                $sha=''
+                if($f.lfs -and [string]$f.lfs.oid -match '^[0-9a-fA-F]{64}$'){ $sha=([string]$f.lfs.oid).ToLowerInvariant() }
+                $items += [pscustomobject]@{ Name=$name; Size=$size; Sha256=$sha; Url=('https://huggingface.co/'+$repo+'/resolve/main/'+$p) }
             }
         }
     } catch { return 'CATALOG-UNREACHABLE' }
@@ -2683,8 +2698,8 @@ function Get-SgLoraCatalog {
         # v0.3.53: remember WHY so the dialog can say it - a network failure
         # used to look identical to 'the catalog has no LoRAs'.
         $items=@(
-            [pscustomobject]@{ Name='moss_image_color_depth_control.safetensors'; Size=313063368; Url='https://huggingface.co/Comfy-Org/MOSS-Image/resolve/main/loras/moss_image_color_depth_control.safetensors' },
-            [pscustomobject]@{ Name='moss_image_edit_lora_rank_64_bf16.safetensors'; Size=297382216; Url='https://huggingface.co/Comfy-Org/MOSS-Image/resolve/main/loras/moss_image_edit_lora_rank_64_bf16.safetensors' }
+            [pscustomobject]@{ Name='moss_image_color_depth_control.safetensors'; Size=313063368; Sha256='e5c0c3efd05e4269207a39de6005798f14c90c6687c89c54eaffe4b76c43a763'; Url='https://huggingface.co/Comfy-Org/MOSS-Image/resolve/main/loras/moss_image_color_depth_control.safetensors' },
+            [pscustomobject]@{ Name='moss_image_edit_lora_rank_64_bf16.safetensors'; Size=297382216; Sha256='17a48b8c605dcffdedb92a2b887d18cf316505be90802717669fb6556098dcdf'; Url='https://huggingface.co/Comfy-Org/MOSS-Image/resolve/main/loras/moss_image_edit_lora_rank_64_bf16.safetensors' }
         )
     }
     return $items
@@ -2977,6 +2992,9 @@ $State['Done']=$true
                     if([int64]$item.Item.Size -gt 0 -and $got -ne [int64]$item.Item.Size){
                         throw ('size mismatch (got '+[math]::Round($got/1MB,0)+' MB, expected '+[math]::Round(([int64]$item.Item.Size)/1MB,0)+' MB)')
                     }
+                    $expectedSha=[string]$item.Item.Sha256
+                    if($expectedSha -notmatch '^[0-9a-fA-F]{64}$'){ throw 'The LoRA catalog did not provide a valid SHA-256 digest; the file was not installed.' }
+                    if(-not (Test-SgFileSha256 ([string]$dl['Part']) $expectedSha)){ throw ('sha256 mismatch (expected '+$expectedSha+'); the file was not installed.') }
                     Move-Item -LiteralPath $dl['Part'] -Destination $dl['Dest'] -Force
                     $dl['Status'].Text=([string]$item.Stem+': downloaded ('+[math]::Round($got/1MB,0)+' MB). It is now usable in the LoRA list.')
                     $dl['Log']=@($dl['Log']) + ('OK '+$dl['Name']+' ('+[math]::Round($got/1MB,0)+' MB) -> '+$dl['Dest'])
@@ -4784,7 +4802,7 @@ function Get-SgModelUpdateInfo {
             # above lets the startup offer and the update dialog show how
             # much a fresh download needs.
             if(-not $localPath){ $info.Status='not installed' }
-            elseif($rs -eq $info.LocalSize){ $info.Status='up to date' } else { $info.Status='update available' }
+            elseif($rs -gt 0 -and $rs -eq $info.LocalSize){ $info.Status='up to date' } else { $info.Status='update available' }
         } catch { $info.Status='check failed' }
         $out+=$info
     }
@@ -5063,8 +5081,8 @@ function Get-SgPrecisionInfo {
     foreach($d in $defs){
         $modelsDir=Join-Path $script:AppRoot 'models'
         $diffPath=Join-Path $modelsDir $d.Diffusion; $llmPath=Join-Path $modelsDir $d.Llm
-        $diffOk=Test-Path -LiteralPath $diffPath -PathType Leaf
-        $llmOk=Test-Path -LiteralPath $llmPath -PathType Leaf
+        $diffOk=(Test-Path -LiteralPath $diffPath -PathType Leaf) -and ((Get-Item -LiteralPath $diffPath -ErrorAction SilentlyContinue).Length -gt 0)
+        $llmOk=(Test-Path -LiteralPath $llmPath -PathType Leaf) -and ((Get-Item -LiteralPath $llmPath -ErrorAction SilentlyContinue).Length -gt 0)
         if(-not $diffOk -and $script:Settings.Contains('DiffusionModelPath')){ $p=Get-AbsoluteAppPath ([string]$script:Settings['DiffusionModelPath']); if($p -and (Test-SgModelTargetName $p $d.Diffusion)){ $diffOk=$true; $diffPath=$p } }
         if(-not $llmOk -and $script:Settings.Contains('LlmPath')){ $p=Get-AbsoluteAppPath ([string]$script:Settings['LlmPath']); if($p -and (Test-SgModelTargetName $p $d.Llm)){ $llmOk=$true; $llmPath=$p } }
         $missing=@(); if(-not $diffOk){ $missing+=$d.Diffusion }; if(-not $llmOk){ $missing+=$d.Llm }
@@ -5159,6 +5177,13 @@ function Install-SgModelFiles([object[]]$ModelPlan,[string]$TempRoot,[string]$St
             if($settingsBefore[$key].Exists){ $script:Settings[$key]=$settingsBefore[$key].Value }
             else { [void]$script:Settings.Remove($key) }
         }
+        # v0.3.54 audit C-10: the rolled-back settings MUST be re-persisted -
+        # the first Save-Settings may have landed the NEW paths on disk, and a
+        # rollback that only fixes memory would leave settings.json pointing
+        # at files this rollback just removed.
+        try {
+            if(-not (Save-Settings)){ $installError=$installError+' (WARNING: settings.json still holds the new model paths after rollback - check it on the next start.)' }
+        } catch { $installError=$installError+' (WARNING: settings.json could not be rolled back: '+$_.Exception.Message+')' }
         if($rollbackErrors.Count -gt 0){ throw ($installError+'; rollback incomplete for '+($rollbackErrors -join '; ')) }
         throw $installError
     }
@@ -5195,7 +5220,10 @@ function Show-SgModelVariantDownload([System.Windows.Forms.Form]$Owner,[string]$
     }
     if($modelPlan.Count -eq 0){
         $failed=@($infos | Where-Object { $_.Status -eq 'check failed' -or $_.Status -eq 'no matching file at the source' })
-        $message=$(if($failed.Count -gt 0){'Sootglass could not verify the model files with their sources. Check your connection and try again.'}else{'All model files for this precision are already installed. No download is needed.'})
+        # v0.3.54 (user: 'all models are downloaded' felt like a lie): the radio
+# list pre-selects the CURRENT precision, so 'this precision' must be
+# NAMED here - plus a reminder about the other radios.
+$message=$(if($failed.Count -gt 0){'Sootglass could not verify the model files with their sources. Check your connection and try again.'}else{('All model files for the precision "'+$Variant+'" are already installed. No download is needed.'+[char]13+[char]10+[char]13+[char]10+'If you meant another precision (e.g. full BF16), select that radio in the list above first.')})
         [System.Windows.Forms.MessageBox]::Show($Owner,$message,'Model download',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null
         return
     }
@@ -5254,7 +5282,11 @@ function Show-SgModelVariantDownload([System.Windows.Forms.Form]$Owner,[string]$
             if(-not $destModel){ $destModel=Join-Path $script:AppRoot ('models\'+$mi.Name); $mi.LocalPath=$destModel }
             $destDir=[System.IO.Path]::GetDirectoryName($destModel)
             if(-not (Test-Path -LiteralPath $destDir -PathType Container)){ New-Item -ItemType Directory -Path $destDir -Force | Out-Null }
-            $mi | Add-Member -NotePropertyName DownloadPath -NotePropertyValue ($destModel+'.download-'+[guid]::NewGuid().ToString('N')+'.part') -Force
+            # v0.3.54: STABLE temp name (was a fresh guid per attempt): the
+            # parallel downloader keeps its .partN resume files beside the
+            # temp, so a cancelled or crashed attempt can be RESUMED by the
+            # next 'Download missing...' instead of re-downloading 28 GB.
+            $mi | Add-Member -NotePropertyName DownloadPath -NotePropertyValue ($destModel+'.download.part') -Force
         }
     } catch {
         foreach($mi in $modelPlan){ if([string]$mi.DownloadPath){ Remove-Item -LiteralPath ([string]$mi.DownloadPath) -Force -ErrorAction SilentlyContinue } }
@@ -5262,103 +5294,74 @@ function Show-SgModelVariantDownload([System.Windows.Forms.Form]$Owner,[string]$
         return
     }
     $downloadCode=@'
-param($ModelPlan,$State)
+param($ModelPlan,$UiState)
 $ErrorActionPreference='Stop'
 try {
     [System.Net.ServicePointManager]::SecurityProtocol=[System.Net.SecurityProtocolType]::Tls12
     for($index=0;$index -lt $ModelPlan.Count;$index++){
-        if($State['CancelRequested']){ throw 'Download cancelled by user.' }
+        if($UiState['CancelRequested']){ throw 'Download cancelled by user.' }
         $mi=$ModelPlan[$index]
         $outFile=[string]$mi.DownloadPath
-        $State['Index']=$index+1; $State['Count']=$ModelPlan.Count
-        $State['Name']=[string]$mi.Name; $State['Bytes']=[long]0
-        $State['Total']=[long]$mi.RemoteSize; $State['Phase']='Connecting'
-        Remove-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue
-        $downloaded=$false; $lastError=''
-        for($attempt=1;$attempt -le 2 -and -not $downloaded;$attempt++){
-            $State['Bytes']=[long]0
-            $request=$null; $response=$null; $inputStream=$null; $outputStream=$null
-            try {
-                if($State['CancelRequested']){ throw 'Download cancelled by user.' }
-                $request=[System.Net.HttpWebRequest]::Create([string]$mi.RemoteUrl)
-                $request.Method='GET'; $request.Timeout=60000; $request.ReadWriteTimeout=120000; $request.UserAgent='Sootglass-Studio'
-                $State['CurrentRequest']=$request
-                if($State['CancelRequested']){ $request.Abort(); throw 'Download cancelled by user.' }
-                $State['Phase']='Downloading'
-                $State['StartUtc']=[datetime]::UtcNow
-                $response=$request.GetResponse()
-                if($response.ContentLength -gt 0){ $State['Total']=[long]$response.ContentLength }
-                $inputStream=$response.GetResponseStream()
-                $outputStream=[System.IO.File]::Create($outFile)
-                $buffer=New-Object byte[] 1048576
-                while(($read=$inputStream.Read($buffer,0,$buffer.Length)) -gt 0){
-                    if($State['CancelRequested']){ throw 'Download cancelled by user.' }
-                    $outputStream.Write($buffer,0,$read)
-                    $State['Bytes']=[long]$State['Bytes']+$read
+        $UiState['Index']=$index+1; $UiState['Count']=$ModelPlan.Count
+        $UiState['Name']=[string]$mi.Name; $UiState['Bytes']=[long]0
+        $UiState['Total']=[long]$mi.RemoteSize; $UiState['Phase']='Connecting'
+        $UiState['StartUtc']=$null; $UiState['Mbps']=0.0; $UiState['PartSizes']=@{}
+        # NO wipe here: the existing temp is the resume point. A completed
+        # temp is verified against the publisher SHA-256 and reused.
+        $downloaded=$false
+        try {
+            $existingComplete=$false
+            if((Test-Path -LiteralPath $outFile -PathType Leaf) -and [int64]$mi.RemoteSize -gt 0){
+                $existingLen=[long](Get-Item -LiteralPath $outFile).Length
+                if($existingLen -eq [int64]$mi.RemoteSize){
+                    $UiState['Bytes']=$existingLen
+                    $UiState['Total']=[int64]$mi.RemoteSize
+                    $UiState['Phase']='Verifying completed file'
+                    $existingSha=Get-SgRemoteSha256 ([string]$mi.RemoteUrl) 60
+                    if($existingSha -and (Test-SgFileSha256 $outFile $existingSha)){
+                        $existingComplete=$true
+                        $UiState['Phase']='File ready'
+                    }
                 }
-                $outputStream.Flush()
+            }
+            if(-not $existingComplete){
+                $progressCallback={
+                    param($cbBytes,$cbTotal,$cbMbps)
+                    if($UiState['CancelRequested']){ return $true }
+                    $UiState['Bytes']=[long]$cbBytes
+                    if($cbTotal -gt 0){ $UiState['Total']=[long]$cbTotal }
+                    $UiState['Mbps']=[double]$cbMbps
+                    if(-not $UiState['StartUtc']){ $UiState['StartUtc']=[datetime]::UtcNow }
+                    $UiState['Phase']='Downloading'
+                    return $false
+                }.GetNewClosure()
+                [void](Save-SgWebFile ([string]$mi.RemoteUrl) $outFile 7200 $progressCallback -SgNoUiPump -ExternalState $UiState)
                 $downloaded=$true
-            } catch {
-                if($State['CancelRequested']){ throw }
-                $lastError=$_.Exception.Message
-                if($attempt -lt 2){ Start-Sleep -Milliseconds 800 }
-            } finally {
-                if($outputStream){ $outputStream.Dispose() }
-                if($inputStream){ $inputStream.Dispose() }
-                if($response){ $response.Dispose() }
-                $State['CurrentRequest']=$null
             }
-            if(-not $downloaded){ Remove-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue }
-        }
-        if(-not $downloaded){
-            $State['Phase']='Retrying with curl'
-            $curlExe=(Get-Command curl.exe -ErrorAction SilentlyContinue).Source
-            if(-not $curlExe){ throw ('Download failed: '+$lastError) }
-            $psi=New-Object System.Diagnostics.ProcessStartInfo
-            $psi.FileName=$curlExe; $psi.UseShellExecute=$false; $psi.CreateNoWindow=$true
-            $psi.RedirectStandardError=$true
-            $quotedOut='"'+$outFile.Replace('"','\"')+'"'
-            $quotedUrl='"'+([string]$mi.RemoteUrl).Replace('"','\"')+'"'
-            $psi.Arguments='-sL --fail --show-error --max-time 7200 -o '+$quotedOut+' '+$quotedUrl
-            $curl=New-Object System.Diagnostics.Process
-            $curl.StartInfo=$psi
-            if(-not $curl.Start()){ throw ('Download failed: '+$lastError) }
-            $State['CurrentProcess']=$curl
-            while(-not $curl.WaitForExit(250)){
-                if($State['CancelRequested']){
-                    try { $curl.Kill() } catch {}
-                    try { $curl.WaitForExit() } catch {}
-                    throw 'Download cancelled by user.'
-                }
-            }
-            $curlError=$curl.StandardError.ReadToEnd()
-            $curlExit=$curl.ExitCode
-            $State['CurrentProcess']=$null
-            $curl.Dispose()
-            if($State['CancelRequested']){ throw 'Download cancelled by user.' }
-            if($curlExit -ne 0){ throw ('Download failed: '+$curlError.Trim()) }
-            if(Test-Path -LiteralPath $outFile -PathType Leaf){ $State['Bytes']=[long](Get-Item -LiteralPath $outFile).Length }
-            $downloaded=$true
+        } catch {
+            if($UiState['CancelRequested']){ throw }
+            throw
         }
         if(-not (Test-Path -LiteralPath $outFile -PathType Leaf)){ throw ('The '+$mi.Name+' download did not produce a file.') }
         $got=[long](Get-Item -LiteralPath $outFile).Length
         if($got -le 0){ throw ('The '+$mi.Name+' download was empty.') }
-        if([long]$mi.RemoteSize -gt 0 -and $got -ne [long]$mi.RemoteSize){ throw ('download size mismatch for '+$mi.Name) }
-        $State['Bytes']=$got; $State['Phase']='File ready'
+        if([int64]$mi.RemoteSize -gt 0 -and $got -ne [int64]$mi.RemoteSize){ throw ('download size mismatch for '+$mi.Name) }
+        $UiState['Bytes']=$got; $UiState['Phase']='File ready'
     }
-    if($State['CancelRequested']){ throw 'Download cancelled by user.' }
-    $State['Ok']=$true
+    if($UiState['CancelRequested']){ throw 'Download cancelled by user.' }
+    $UiState['Ok']=$true
 } catch {
-    $State['Ok']=$false
-    $State['Cancelled']=[bool]$State['CancelRequested']
-    if($State['Cancelled']){ $State['Error']='Download cancelled by user.' }
-    else { $State['Error']=$_.Exception.Message }
+    $UiState['Ok']=$false
+    $UiState['Cancelled']=[bool]$UiState['CancelRequested']
+    if($UiState['Cancelled']){ $UiState['Error']='Download cancelled by user.' }
+    else { $UiState['Error']=$_.Exception.Message }
 } finally {
-    $State['CurrentRequest']=$null
-    $State['CurrentProcess']=$null
-    $State['Done']=$true
+    $UiState['CurrentRequest']=$null
+    $UiState['CurrentProcess']=$null
+    $UiState['Done']=$true
 }
 '@
+
     $progress=New-Object System.Windows.Forms.Form
     $progress.Text='Downloading model files'; $progress.ClientSize=New-Object System.Drawing.Size(420,116); $progress.StartPosition='CenterParent'; $progress.FormBorderStyle='FixedDialog'; $progress.ControlBox=$false; $progress.ShowInTaskbar=$false
     $progressLabel=New-Object System.Windows.Forms.Label; $progressLabel.Location=New-Object System.Drawing.Point(12,10); $progressLabel.Size=New-Object System.Drawing.Size(396,30); $progressLabel.AutoEllipsis=$true; $progress.Controls.Add($progressLabel)
@@ -5368,6 +5371,7 @@ try {
     $state['Done']=$false; $state['Ok']=$false; $state['Cancelled']=$false; $state['CancelRequested']=$false
     $state['Error']=''; $state['Bytes']=[long]0; $state['Total']=[long]0; $state['Index']=0; $state['Count']=$modelPlan.Count
     $state['Name']=''; $state['Phase']='Starting'; $state['CurrentRequest']=$null; $state['CurrentProcess']=$null
+    $state['StartUtc']=$null; $state['Mbps']=0.0; $state['PartSizes']=@{}
     $runner=$null; $job=$null; $timer=$null
     $script:SgModelDownload=@{
         Active=$true; State=$state; ModelPlan=$modelPlan; SettingsPlan=$requiredModels
@@ -5375,7 +5379,23 @@ try {
         Progress=$progressBar; CancelButton=$cancelBtn; Owner=$Owner
     }
     try {
-        $runner=[powershell]::Create()
+        # v0.3.54: the worker runspace must SEE the parallel downloader.
+        # [powershell]::Create() gets a fresh default session - the app's
+        # functions are invisible there - so the two downloader functions are
+        # copied in by name (their definition text, same trick the worker's
+        # own code uses as an embedded script; no files on disk needed).
+        $iss=[System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault2()
+        # (Get-Command).Definition = the BODY: ${function:...}[string]-cast returns just the
+        # name, which made the injected 'function' silently re-define nothing.
+        $iss.Commands.Add([System.Management.Automation.Runspaces.SessionStateFunctionEntry]::new('Save-SgWebFileParallel',(Get-Command -Name Save-SgWebFileParallel).Definition))
+        $iss.Commands.Add([System.Management.Automation.Runspaces.SessionStateFunctionEntry]::new('Save-SgWebFile',(Get-Command -Name Save-SgWebFile).Definition))
+# v0.3.54 (audit D-1, MiMo CRITICAL): the worker fallback path calls Get-SgRemoteSha256/
+# Test-SgFileSha256 - inject their BODIES too (same ISS rule: (Get-Command).Definition,
+# never [string]${function:...}), or every <32 MB / non-range model download in the
+# background worker dies with 'command not found' before transferring a byte.
+$iss.Commands.Add([System.Management.Automation.Runspaces.SessionStateFunctionEntry]::new('Get-SgRemoteSha256',(Get-Command -Name Get-SgRemoteSha256).Definition))
+$iss.Commands.Add([System.Management.Automation.Runspaces.SessionStateFunctionEntry]::new('Test-SgFileSha256',(Get-Command -Name Test-SgFileSha256).Definition))
+        $runner=[powershell]::Create($iss)
         [void]$runner.AddScript($downloadCode).AddArgument($modelPlan).AddArgument($state)
         $job=$runner.BeginInvoke()
         $script:SgModelDownload['Runner']=$runner; $script:SgModelDownload['Job']=$job
@@ -5388,15 +5408,23 @@ try {
             if(-not $st['Done']){
                 $etaTxt=''
                 try {
-                    if($st['StartUtc'] -and [string]$st['Phase'] -eq 'Downloading'){
-                        $elS=([datetime]::UtcNow - [datetime]$st['StartUtc']).TotalSeconds
-                        if($elS -gt 2 -and [long]$st['Bytes'] -gt 1MB){
-                            $mbpsE=(($st['Bytes']/1MB)/$elS)
-                            if($mbpsE -gt 0.01 -and [long]$st['Total'] -gt 0){ $etaTxt=' - about '+(Format-SgEta ((($st['Total']-$st['Bytes'])/1MB)/$mbpsE))+' left' }
-                        }
+                    if([string]$st['Phase'] -eq 'Downloading' -and [double]$st['Mbps'] -gt 0.01 -and [long]$st['Total'] -gt 0){
+                        $remaining=[long]$st['Total']-[long]$st['Bytes']
+                        $etaSeconds=$remaining/1MB/[double]$st['Mbps']
+                        # The three-second speed window already suppresses the
+                        # initial zero-rate sample. Keep the final countdown
+                        # visible once a valid ETA reaches ten seconds.
+                        if($etaSeconds -ge 10){ $etaTxt=' - about '+(Format-SgEta $etaSeconds)+' left' }
                     }
                 } catch {}
-                $dl['Label'].Text=('Downloading '+$st['Index']+' of '+$st['Count']+': '+$st['Name']+' - '+(Format-SgModelSize $st['Bytes'])+' of '+(Format-SgModelSize $st['Total'])+$etaTxt)
+                $phase=[string]$st['Phase']
+                if($phase -eq 'Assembling model file'){
+                    $dl['Label'].Text=('Downloading '+$st['Index']+' of '+$st['Count']+': '+$st['Name']+' - assembling model file, please wait...')
+                } elseif($phase -eq 'Verifying SHA-256, please wait...'){
+                    $dl['Label'].Text=('Downloading '+$st['Index']+' of '+$st['Count']+': '+$st['Name']+' - verifying SHA-256, please wait...')
+                } else {
+                    $dl['Label'].Text=('Downloading '+$st['Index']+' of '+$st['Count']+': '+$st['Name']+' - '+(Format-SgModelSize $st['Bytes'])+' of '+(Format-SgModelSize $st['Total'])+$etaTxt)
+                }
                 if([string]$st['Phase'] -eq 'Retrying with curl'){
                     $dl['Progress'].Style='Marquee'; $dl['Progress'].MarqueeAnimationSpeed=25
                 } else {
@@ -5412,15 +5440,37 @@ try {
             try { $dl['Runner'].Dispose() } catch {}
             $dl['Runner']=$null; $dl['Job']=$null
             if($st['Cancelled']){
-                foreach($mi in $dl['ModelPlan']){ try { Remove-Item -LiteralPath ([string]$mi.DownloadPath) -Force -ErrorAction SilentlyContinue } catch {} }
+                # v0.3.54 (user: 'I can't make it resume download'): cancel now
+                # KEEPS the temp + its .partN resume files - the next click on
+                # 'Download missing...' continues from the bytes on disk
+                # (the worker ranges from the current temp size).
                 $dl['Active']=$false; $dl['Progress'].Visible=$false
-                $dl['Label'].Text='Download cancelled. No model files were installed.'
+                $dl['Label'].Text='Download cancelled - kept for resume. Click Download missing... to continue.'
+                $resumeNote=''
+                try {
+                    $kept=0L
+                    foreach($mi in $dl['ModelPlan']){
+                        $base=[string]$mi.DownloadPath
+                        try { if(Test-Path -LiteralPath $base -PathType Leaf){ $kept+=(Get-Item -LiteralPath $base).Length } } catch {}
+                        # A cancelled parallel transfer keeps its range
+                        # files. Include them in the retained-byte report.
+                        try {
+                            $rangeDir=[System.IO.Path]::GetDirectoryName($base)
+                            $rangePrefix=[System.IO.Path]::GetFileName($base)+'.part'
+                            foreach($rf in @(Get-ChildItem -LiteralPath $rangeDir -Filter ($rangePrefix+'*') -File -ErrorAction SilentlyContinue)){ $kept+=[long]$rf.Length }
+                        } catch {}
+                    }
+                    if($kept -gt 0){ $resumeNote=' ('+[math]::Round($kept/1MB,0)+' MB kept)' }
+                } catch {}
+                if($resumeNote){ $dl['Label'].Text=('Download cancelled - '+$resumeNote.Trim(' ()')+' kept. Click Download missing... to continue.') }
                 $dl['CancelButton'].Text='Close'; $dl['CancelButton'].Enabled=$true
                 $dl['Form'].AcceptButton=$dl['CancelButton']
                 return
             }
             if(-not $st['Ok']){
-                foreach($mi in $dl['ModelPlan']){ try { Remove-Item -LiteralPath ([string]$mi.DownloadPath) -Force -ErrorAction SilentlyContinue } catch {} }
+                # v0.3.54: a FAILED download also keeps the temp for resume -
+                # only a completed-but-corrupt file (sha mismatch) is deleted,
+                # and the downloader itself already handles that.
                 $dl['Active']=$false
                 [System.Windows.Forms.MessageBox]::Show($dl['Owner'],("The model download failed:`r`n`r`n"+[string]$st['Error']+"`r`n`r`nNo model files were installed. The engine and graphics runtime were not changed."),'Model download failed',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Error)|Out-Null
                 $dl['Form'].Close()
@@ -5442,7 +5492,8 @@ try {
                 [System.Windows.Forms.MessageBox]::Show($dl['Owner'],("Model files installed successfully:`r`n`r`n  {0}`r`n`r`nThe engine and graphics runtime were not downloaded or changed. The new precision takes effect on the next generation." -f $done),'Models installed',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null
                 $dl['Form'].Close()
             } catch {
-                foreach($mi in $dl['ModelPlan']){ try { Remove-Item -LiteralPath ([string]$mi.DownloadPath) -Force -ErrorAction SilentlyContinue } catch {} }
+                # v0.3.54: the INSTALL failed after download - keep the temps,
+                # the download itself was fine (a re-install does not re-download).
                 $dl['Active']=$false
                 [System.Windows.Forms.MessageBox]::Show($dl['Owner'],("The model install failed:`r`n`r`n"+$_.Exception.Message+"`r`n`r`nThe engine and graphics runtime were not changed."),'Model download failed',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Error)|Out-Null
                 $dl['Form'].Close()
@@ -5557,7 +5608,379 @@ function Format-SgEta([double]$Seconds) {
     if($s -ge 3600){ return ('{0}:{1:d2}:{2:d2}' -f [int]([math]::Floor($s/3600)),[int]([math]::Floor(($s%3600)/60)),[int]($s%60)) }
     return ('{0}:{1:d2}' -f [int]([math]::Floor($s/60)),[int]($s%60))
 }
-function Save-SgWebFile([string]$Url,[string]$OutFile,[int]$TimeoutSec,[scriptblock]$OnProgress=$null) {
+# v0.3.54: IDM-style parallel download. One HTTP stream is often throttled
+# per-connection by the server or router; several range requests in parallel
+# each carry their own share, so large model downloads can be several times
+# faster. Everything here is automatic:
+#   - a HEAD probe decides whether the server supports ranges (Accept-Ranges)
+#     and whether the file is big enough to be worth it (< 32 MB: not worth it)
+#   - the connection count comes from the size (4 / 8 / 10, capped)
+#   - no range support or any probe problem: returns $null and the caller
+#     falls back to the single-stream path unchanged.
+# Every part updates one shared counter; the UI callback is invoked here in
+# the main thread on a 200 ms schedule (same UX as before), and Cancel works
+# by setting a shared flag the workers check between chunks.
+# v0.3.54 (audit C-4/C-5): shared digest fetch/verify for every transport.
+# HF LFS publishes the sha256 as X-Linked-ETag on the pre-redirect answer;
+# capture it with a 1-byte range probe (same trick the parallel path uses).
+function Get-SgRemoteSha256([string]$Url,[int]$TimeoutSec){
+    try {
+        $rq=[System.Net.HttpWebRequest]::Create($Url)
+        $rq.Method='GET'; $rq.AllowAutoRedirect=$false; $rq.Timeout=$TimeoutSec*1000; $rq.ReadWriteTimeout=$TimeoutSec*1000
+        $rq.UserAgent='Sootglass-Studio'; $rq.AddRange([int64]0,[int64]0)
+        $rp=$rq.GetResponse()
+        try {
+            $et=[string]$rp.Headers['X-Linked-ETag']
+            if($et -match '^"?([0-9a-fA-F]{64})"?$'){ return $Matches[1].ToLowerInvariant() }
+        } finally { $rp.Close() }
+    } catch {}
+    return $null
+}
+function Test-SgFileSha256([string]$Path,[string]$Sha256){
+    if(-not (Test-Path -LiteralPath $Path -PathType Leaf)){ return $false }
+    $h=[System.Security.Cryptography.SHA256]::Create()
+    try {
+        $f=[System.IO.File]::OpenRead($Path)
+        try { return ([BitConverter]::ToString($h.ComputeHash($f)).Replace('-','').ToLowerInvariant() -eq $Sha256.ToLowerInvariant()) }
+        finally { $f.Dispose() }
+    } finally { $h.Dispose() }
+}
+function Save-SgWebFileParallel([string]$Url,[string]$OutFile,[int]$TimeoutSec,[scriptblock]$OnProgress=$null,[int]$SgRetryDepth=0,[hashtable]$ExternalState=$null){
+    # Set this BEFORE the probes and transfer requests. HttpWebRequest
+    # creates a separate ServicePoint for redirected CDN hosts, and .NET
+    # Framework defaults every ServicePoint to only two connections.
+    try { [System.Net.ServicePointManager]::DefaultConnectionLimit=16 } catch {}
+    try { [System.Net.ServicePointManager]::Expect100Continue=$false } catch {}
+    # Probe with a GET of ONE byte (Range: bytes=0-0) instead of HEAD:
+    # HEAD is what some hosts (some HuggingFace CDN edges) reject with 401/403
+    # while accepting range GETs fine, so a HEAD probe would wrongly push
+    # every big HuggingFace model onto the slow single-stream path. A 206
+    # answer with Content-Range 'bytes 0-0/TOTAL' proves both things at once:
+    # ranges work AND the exact total size. The single byte costs nothing.
+    # The FIRST hop is made with redirects DISABLED so those headers remain
+    # visible (HttpWebRequest exposes the FINAL response's headers): for a
+    # HuggingFace LFS file the redirect answer carries X-Linked-ETag = the
+    # file's SHA-256 - a free, server-side integrity check for every model
+    # download. GitHub zips keep their own Test-SgZipDigest sha256 check.
+    $probe=$null; $total=0L; $ranges=$false; $shaExpected=''
+    try {
+        [System.Net.ServicePointManager]::SecurityProtocol=[System.Net.SecurityProtocolType]::Tls12
+        $probe=[System.Net.HttpWebRequest]::Create($Url)
+        $probe.Method='GET'; $probe.Timeout=30000; $probe.ReadWriteTimeout=30000
+        $probe.UserAgent='Sootglass-Studio'; $probe.AllowAutoRedirect=$false
+        $probe.AddRange([int64]0,[int64]0)
+        $pres=$probe.GetResponse()
+        try {
+            $etag=[string]$pres.Headers['X-Linked-ETag']
+            if($etag -match '^"([0-9a-fA-F]{64})"$'){ $shaExpected=$Matches[1].ToLowerInvariant() }
+        } finally { $pres.Close() }
+    } catch {
+        # a host that rejects even a 1-byte range GET gets the single-stream
+        # path, unchanged.
+        return $null
+    } finally { try { $probe.Abort() } catch {} }
+    # second probe hop (or first, for hosts without a redirect chain): with
+    # redirects allowed to read the real Content-Range
+    try {
+        $probe2=[System.Net.HttpWebRequest]::Create($Url)
+        $probe2.Method='GET'; $probe2.Timeout=30000; $probe2.ReadWriteTimeout=30000
+        $probe2.UserAgent='Sootglass-Studio'; $probe2.AllowAutoRedirect=$true
+        $probe2.AddRange([int64]0,[int64]0)
+        $pres2=$probe2.GetResponse()
+        try {
+            $cr=[string]$pres2.Headers['Content-Range']
+            if($pres2.StatusCode -eq [System.Net.HttpStatusCode]::PartialContent -and $cr -match '/(\d+)$'){
+                $ranges=$true; $total=[long]$Matches[1]
+                # non-HF hosts that answer ranges directly (GitHub): the ETag
+                # of some LFS mirrors is the sha256 too - accept a bare 64-hex
+                # ETag as well, otherwise stay on the size check only.
+                if(-not $shaExpected){
+                    $etag2=[string]$pres2.Headers['ETag']
+                    if($etag2 -match '^"([0-9a-fA-F]{64})"$'){ $shaExpected=$Matches[1].ToLowerInvariant() }
+                }
+            }
+        } finally { $pres2.Close() }
+    } catch {
+        return $null
+    } finally { try { $probe2.Abort() } catch {} }
+    if(-not $ranges -or $total -lt 32MB){ return $null }
+    $parts=4
+    if($total -ge 512MB){ $parts=10 } elseif($total -ge 128MB){ $parts=8 }
+    $span=[long]([math]::Floor($total / $parts)); if(($total % $parts) -ne 0){ $span++ }
+    if($span -lt 1MB){ return $null }
+    $state=[hashtable]::Synchronized(@{ Bytes=[long]0; Cancel=$false; Error=''; PartSizes=@{} })
+    # v0.3.54 (user: 'can we auto-resume if a download goes bad?'): each part
+    # keeps its own .partN file; a worker that finds an existing part file
+    # resumes from that byte offset (append + a range starting there), so a
+    # retry after a dropped connection only re-fetches the missing tail of
+    # the broken parts. A finished part (exact expected size) is skipped
+    # entirely. The part files live beside the output file and are deleted
+    # once the concat succeeds.
+    $worker={
+        param($Url,$Start,$End,$PartPath,$TimeoutSec,$State,$Total0,$Gen,$ConnectionLimit,$PartIndex,$ExternalState)
+        if($State['Gen'] -ne $Gen){ return }  # audit C-7: a stale worker from a superseded round must not write into the new round's part files
+        $retries=0
+        while($retries -le 2){
+            try {
+                # Cancellation must be checked BEFORE opening a request.
+                # Without this gate, workers queued behind the host's
+                # connection limit start only after the two active workers
+                # are cancelled, then create/fill their part files before
+                # noticing cancellation at the first read.
+                if($State['Cancel']){ return }
+                [System.Net.ServicePointManager]::SecurityProtocol=[System.Net.SecurityProtocolType]::Tls12
+                $offset=[int64]0
+                if(Test-Path -LiteralPath $PartPath -PathType Leaf){ $offset=(Get-Item -LiteralPath $PartPath).Length }
+                # INCLUSIVE range: a complete part is exactly (End-Start+1) bytes
+                if($offset -ge ($End-$Start+1)){ return } # part already complete
+                if($offset -gt ($End-$Start+1)){ throw ('part file is longer than its range: '+$PartPath) }
+                if($State['Cancel']){ return }
+                $req=[System.Net.HttpWebRequest]::Create($Url)
+                try { $req.ServicePoint.ConnectionLimit=[int]$ConnectionLimit } catch {}
+                $req.Method='GET'; $req.Timeout=$TimeoutSec*1000; $req.ReadWriteTimeout=60000
+                $req.UserAgent='Sootglass-Studio'; $req.AllowAutoRedirect=$true
+                $req.AddRange([int64]($Start+$offset),[int64]$End)
+                $resp=$req.GetResponse()
+                try {
+                    if($State['Cancel']){ return }
+                    # v0.3.54 audit C-6: a server that answers 200 (ignoring the
+                    # range) would write the WHOLE file, or append it after the
+                    # resume bytes - corrupting the part. Require the exact
+                    # 206 + starting offset; anything else is a hard error.
+                    if($resp.StatusCode -ne [System.Net.HttpStatusCode]::PartialContent){
+                        throw ('Server answered HTTP '+[int]$resp.StatusCode+' for a range request - range download not possible for this server. ')
+                    }
+                    $crW=[string]$resp.Headers['Content-Range']
+                    if($crW -notmatch '^bytes ([0-9]+)-([0-9]+)/([0-9]+)$'){
+                        throw ('Unexpected Content-Range answer for range '+($Start+$offset)+': '+$crW)
+                    }
+                    $crStart=[long]$Matches[1]; $crEnd=[long]$Matches[2]; $crTotal=[long]$Matches[3]
+                    $expectedStart=[int64]$Start+[int64]$offset
+                    if($crStart -ne $expectedStart){ throw ('Content-Range starts at '+$crStart+' but the part resumes at '+$expectedStart) }
+                    if($crEnd -ne [int64]$End){ throw ('Content-Range ends at '+$crEnd+' but the requested end was '+[int64]$End) }
+                    if($crTotal -ne [int64]$total0){ throw ('Content-Range total is '+$crTotal+' but the probed total was '+[int64]$total0) }
+                    $mode=[System.IO.FileMode]::Create
+                    if($offset -gt 0){ $mode=[System.IO.FileMode]::Append }
+                    $fs=New-Object System.IO.FileStream($PartPath,$mode,[System.IO.FileAccess]::Write,[System.IO.FileShare]::None,4MB)
+                    try {
+                        $currentOffset=[int64]$offset
+                        $s=$resp.GetResponseStream(); $buf=New-Object byte[] (1MB)
+                        while(($n=$s.Read($buf,0,$buf.Length)) -gt 0){
+                            if($State['Cancel']){ return }
+                            $fs.Write($buf,0,$n)
+                            $currentOffset+=[int64]$n
+                            [System.Threading.Monitor]::Enter($State)
+                            try {
+                                $State['Bytes']=[long]$State['Bytes']+$n
+                                $State['PartSizes'][[int]$PartIndex]=[long]$currentOffset
+                                if($ExternalState){ $ExternalState['PartSizes'][[int]$PartIndex]=[long]$currentOffset }
+                            } finally { [System.Threading.Monitor]::Exit($State) }
+                        }
+                    } finally { $fs.Dispose() }
+                } finally { $resp.Close() }
+                return
+            } catch {
+                if($State['Cancel']){ return }
+                $retries++
+                if($retries -gt 2){ $State['Error']=[string]$_.Exception.Message; return }
+                Start-Sleep -Milliseconds 600
+            }
+        }
+    }
+    $pool=[System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspacePool(1,$parts)
+    try { $pool.Open() } catch { return $null }
+    $jobs=@()
+    try {
+        $partFiles=@(); $partRanges=@()
+        for($i=0;$i -lt $parts;$i++){
+            $start=[int64]($i*$span)
+            $end=[int64]([Math]::Min($total-1,($i+1)*$span-1))
+            if($start -gt $end){ break }
+            $partFiles+=$OutFile+'.part'+$i
+            $partRanges+=[pscustomobject]@{ S=$start; E=$end }
+        }
+        $sw=[System.Diagnostics.Stopwatch]::StartNew()
+        $lastCb=[DateTime]::MinValue
+        # Rolling throughput window. The ETA must reflect current network
+        # speed, not the average since a resumed attempt began (which made
+        # the displayed rate slowly climb from 15 to 38 MB/s).
+        $speedWindowBytes=[long]0
+        $speedWindowStart=[datetime]::UtcNow
+        $rollingMbps=0.0
+        # up to 5 rounds: a failed round keeps the part files on disk and the
+        # next round's workers resume each part from its byte offset - only
+        # the broken parts re-download, a partially fetched model never
+        # restarts from zero (IDM behaviour, requested by the user).
+        # seed the progress counter with bytes already on disk (a resume must
+        # NOT look like it starts from zero - user complaint behind this file)
+        $onDiskStart=[long]0
+        for($i=0;$i -lt $parts;$i++){ try { $pf=$OutFile+'.part'+$i; if(Test-Path -LiteralPath $pf -PathType Leaf){ $plen=[long](Get-Item -LiteralPath $pf).Length; $onDiskStart+=$plen; $state['PartSizes'][$i]=$plen } } catch {} }
+        $state['Bytes']=$onDiskStart
+        $sessionStartBytes=$onDiskStart
+        # Seed the throughput window with resumed bytes. Starting it at zero
+        # counted the entire resumed file as newly downloaded and produced a
+        # nonsensical near-zero ETA on the first sample.
+        $speedWindowBytes=$onDiskStart
+        $speedWindowStart=[datetime]::UtcNow
+        if($ExternalState){
+            foreach($pk in $state['PartSizes'].Keys){ $ExternalState['PartSizes'][[int]$pk]=[long]$state['PartSizes'][$pk] }
+        }
+        $state['Gen']=1  # audit C-7: generation token; round 1 passes Gen=1 so it must be initialized here (null vs 1 would make EVERY first-round worker bail)
+        for($round=1;$round -le 5;$round++){
+            if($round -gt 1){
+                # exact on-disk bytes into the shared counter again
+                $onDisk=[long]0
+                foreach($f in $partFiles){ try { if(Test-Path -LiteralPath $f -PathType Leaf){ $onDisk+=(Get-Item -LiteralPath $f).Length } } catch {} }
+                $state['Bytes']=$onDisk; $state['Error']=''; $state['Cancel']=$false; $state['Gen']=[int]$state['Gen']+1
+                Start-Sleep -Milliseconds 400
+            }
+            $jobs=@()
+            for($i=0;$i -lt $partFiles.Count;$i++){
+                $ps=[System.Management.Automation.PowerShell]::Create()
+                $ps.RunspacePool=$pool
+                [void]$ps.AddScript($worker.ToString()).AddParameter('Url',$Url).AddParameter('Start',$partRanges[$i].S).AddParameter('End',$partRanges[$i].E).AddParameter('PartPath',$partFiles[$i]).AddParameter('TimeoutSec',$TimeoutSec).AddParameter('State',$state).AddParameter('Total0',$total).AddParameter('Gen',$round).AddParameter('ConnectionLimit',$parts).AddParameter('PartIndex',$i).AddParameter('ExternalState',$ExternalState)
+                $jobs+=[pscustomobject]@{ PS=$ps; Handle=$ps.BeginInvoke() }
+            }
+            # stalled-connection watchdog: if some part's connection hangs
+            # (bytes global counter stops moving for 45 s while jobs are
+            # alive), break out to the retry round - the still-running jobs
+            # are stopped, and the next round resumes every part from its
+            # byte offset. This is the IDM part-recovery behaviour: a dead
+            # connection never blocks the other parts or wastes the bytes
+            # already on disk.
+            $stallLast=[long]$state['Bytes']; $stallAt=[DateTime]::UtcNow
+            while($true){
+                $running=$false
+                # a pooled PowerShell that finished shows 'Completed' - NOT in
+                # 'Stopped','Failed' - so the check must be Handle.IsCompleted,
+                # otherwise an all-parts-fast download spins in this loop forever.
+                foreach($j in $jobs){ if(-not $j.Handle.IsCompleted){ $running=$true } }
+                # honour the caller's cancel: flip the shared flag so workers stop
+                if($OnProgress){
+                    if((( ([DateTime]::UtcNow - $lastCb).TotalMilliseconds) -ge 200) -or (-not $running)){
+                        $lastCb=[DateTime]::UtcNow
+                        $bytes=[long]$state['Bytes']
+                        $nowCb=[datetime]::UtcNow
+                        $windowSeconds=($nowCb-$speedWindowStart).TotalSeconds
+                        if($windowSeconds -ge 3.0){
+                            $windowDelta=[long]$bytes-[long]$speedWindowBytes
+                            $instantMbps=($windowDelta/1MB)/$windowSeconds
+                            # Heavy smoothing keeps CDN bursts and slow ranges
+                            # from making the ETA jump between 9, 6, 3 and 4
+                            # minutes every few seconds.
+                            if($rollingMbps -le 0){ $rollingMbps=$instantMbps } else { $rollingMbps=(0.80*$rollingMbps)+(0.20*$instantMbps) }
+                            $speedWindowBytes=[long]$bytes
+                            $speedWindowStart=$nowCb
+                        }
+                        $mbps=[double]$rollingMbps
+                        $wantCancel=$false
+                        try { $cbOut=@(& $OnProgress $bytes $total $mbps); $wantCancel=[bool]($cbOut[-1]) } catch { $state['Error']='progress callback: '+$_.Exception.Message }
+                        if($wantCancel){ $state['Cancel']=$true }
+                    }
+                }
+                           if($state['Cancel']){
+                    $state['Cancel']=$true
+                    # v0.3.54: no PS.Stop() here - blocked native reads made it
+                    # hang the monitor (user: 'it can't cancel'). Workers see
+                    # the flag and unwind between chunks; give them up to 10 s.
+                    $cutoff=[DateTime]::UtcNow.AddSeconds(10)
+                    while(@($jobs | Where-Object { -not $_.Handle.IsCompleted }).Count -gt 0 -and [DateTime]::UtcNow -lt $cutoff){
+                        Start-Sleep -Milliseconds 100
+                    }
+                    throw 'Download cancelled by user.'
+                }
+                if($state['Error']){
+                    # v0.3.54: no PS.Stop() - see the watchdog note above.
+                    $state['Cancel']=$true
+                    # not the last round and NOT a hard content error (bad
+                    # range / callback): keep the parts and retry them
+                    if($round -lt 5 -and $state['Error'] -notlike '*progress callback:*' -and $state['Error'] -notlike '*longer than its range*'){ break }
+                    if($state['Error'] -like '*progress callback:*'){ foreach($f in $partFiles){ try { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } catch {} }; throw ('Parallel download failed: '+$state['Error']) }
+                    break
+                }
+                if([long]$state['Bytes'] -ne $stallLast){ $stallLast=[long]$state['Bytes']; $stallAt=[DateTime]::UtcNow }
+                if([DateTime]::UtcNow - $stallAt -gt [TimeSpan]::FromSeconds(45)){
+                    # v0.3.54 fix: PS.Stop() used to fire here and could BLOCK
+                    # the monitor thread for the worker's ReadWriteTimeout
+                    # (a pipeline stuck in a native socket read cannot unwind
+                    # for up to 60 s) - that froze the whole download dialog:
+                    # progress stuck at 0 MB, Cancel dead. Now the shared
+                    # flag does it: every worker self-exits between chunks.
+                    $state['Cancel']=$true
+                    $state['Error']='stalled (no progress for 45 s) - retrying the broken parts'
+                }
+                if(-not $running){ break }
+                Start-Sleep -Milliseconds 100
+            }
+            foreach($j in $jobs){ try { [void]$j.PS.EndInvoke($j.Handle) } catch {}; try { $j.PS.Dispose() } catch {} }
+            if(-not $state['Error']){ break }
+        }
+        if($state['Error']){
+            foreach($f in $partFiles){ try { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } catch {} }
+            throw ('Parallel download failed: '+$state['Error'])
+        }
+        # Show the post-transfer work in the UI. Hashing and concatenating
+        # a multi-GB file can take several seconds; without these phases the
+        # dialog looks frozen at 100%.
+        if($ExternalState){ try { $ExternalState['Phase']='Assembling model file'; $ExternalState['Bytes']=$total } catch {} }
+        # Verify every part's exact byte count BEFORE the big concat. A short
+        # or overlapping part must never be hidden by a correct aggregate
+        # length (and, without a server digest, could otherwise pass).
+        for($i=0;$i -lt $partFiles.Count;$i++){
+            $f=$partFiles[$i]
+            if(-not (Test-Path -LiteralPath $f -PathType Leaf)){ throw ('Parallel download failed: missing part '+$f) }
+            $partLen=[long](Get-Item -LiteralPath $f).Length
+            $expectedLen=[long]$partRanges[$i].E-[long]$partRanges[$i].S+1
+            if($partLen -ne $expectedLen){ throw ('Parallel download failed: part '+$i+' has '+$partLen+' bytes; expected '+$expectedLen) }
+        }
+        $fsOut=[System.IO.File]::Create($OutFile)
+        try {
+            foreach($f in $partFiles){
+                $fsIn=[System.IO.File]::OpenRead($f)
+                try { $fsIn.CopyTo($fsOut,4MB) } finally { $fsIn.Dispose() }
+            }
+        } finally { $fsOut.Dispose() }
+        $outLen=(Get-Item -LiteralPath $OutFile).Length
+        foreach($f in $partFiles){ try { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } catch {} }
+        if($outLen -ne $total){ try { Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue } catch {}; throw ('Parallel download incomplete: got '+$outLen+' of '+$total+' bytes.') }
+        # server-side integrity check when the host published a sha256 for
+        # this file (HuggingFace X-Linked-ETag): the wrong hash means a
+        # corrupt or race-modified download - never hand it to the engine.
+        # (user: '24 GB is a lot of waste if just one comma is missing'): a
+        # whole-file sha256 cannot say WHICH part is bad, so the honest fix
+        # is a fresh download - done AUTOMATICALLY here once, without asking,
+        # using this same parallel path with the round counter reset. The
+        # first attempt's parts are deleted (their bytes are suspect), so the
+        # retry cannot 'resume' the very bytes that failed the check. A
+        # second integrity failure is reported honestly instead of looping.
+        if($shaExpected){
+            if($ExternalState){ try { $ExternalState['Phase']='Verifying SHA-256, please wait...' } catch {} }
+            $hash=(Get-FileHash -LiteralPath $OutFile -Algorithm SHA256).Hash.ToLowerInvariant()
+            if($hash -ne $shaExpected){
+                if($SgRetryDepth -ge 1){ throw ('Download integrity check failed for '+[System.IO.Path]::GetFileName($OutFile)+' (sha256 mismatch, retried once) - the file was deleted. Check the drive/disk for errors (e.g. chkdsk), then try again.') }
+                foreach($f in $partFiles){ try { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } catch {} }
+                try { Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue } catch {}
+                if($OnProgress){ try { [void](@(& $OnProgress 0 $total 0)[-1]) } catch {} }
+                return Save-SgWebFileParallel $Url $OutFile $TimeoutSec $OnProgress ($SgRetryDepth+1) $ExternalState
+            }
+        }
+        return 'parallel'
+    } finally {
+        foreach($j in $jobs){ try { $j.PS.Dispose() } catch {} }
+        try { $pool.Close() } catch {}
+    }
+}
+function Save-SgWebFile([string]$Url,[string]$OutFile,[int]$TimeoutSec,[scriptblock]$OnProgress=$null,[switch]$SgNoUiPump,[hashtable]$ExternalState=$null) {
+    # v0.3.54: try the parallel path first (automatic; only for range-capable
+    # servers and files >= 32 MB, see Save-SgWebFileParallel). Anything else
+    # - the probe failing, the server refusing ranges, small files - returns
+    # $null here and the single-stream path below runs exactly as before.
+    try { $parR=Save-SgWebFileParallel $Url $OutFile $TimeoutSec $OnProgress 0 $ExternalState } catch { throw }
+    if($parR){ return $parR }
+    # v0.3.54 audit C-4/5: the fallback transports below had NO integrity
+    # check. Fetch the HF digest once (1-byte probe) so every completed
+    # fallback download gets the same sha256 verification as the parallel path.
+    $ssSha=Get-SgRemoteSha256 $Url $TimeoutSec
     # v0.3.45: chunked streaming download (4 MB chunks since v0.3.50, with a
     # ~200 ms throttle on the UI callback so DoEvents no longer pumps the
     # whole message queue after every chunk - that made downloads look
@@ -5571,11 +5994,27 @@ function Save-SgWebFile([string]$Url,[string]$OutFile,[int]$TimeoutSec,[scriptbl
             [System.Net.ServicePointManager]::SecurityProtocol=[System.Net.SecurityProtocolType]::Tls12
             $req=[System.Net.HttpWebRequest]::Create($Url)
             $req.Method='GET'; $req.Timeout=$TimeoutSec*1000; $req.ReadWriteTimeout=$TimeoutSec*1000; $req.UserAgent='Sootglass-Studio'; $req.AllowAutoRedirect=$true
+            # v0.3.54 audit C-8/9: RESUME - if the stable temp already holds bytes,
+            # range from there and APPEND instead of truncating. A server that
+            # ignores the range answers 200 with the WHOLE body; detect that and
+            # restart the temp cleanly rather than appending a second full copy.
+            $ssResume=0L
+            try { if(Test-Path -LiteralPath $OutFile -PathType Leaf){ $ssResume=[long](Get-Item -LiteralPath $OutFile).Length } } catch {}
+            if($ssResume -gt 0){ $req.AddRange([int64]$ssResume,[int64]-1) }
             $resp=$req.GetResponse()
             try {
                 $total=[long]$resp.ContentLength; if($total -lt 0){ $total=0 }
+                $wasResumed=$false
+                if($ssResume -gt 0 -and $resp.StatusCode -eq [System.Net.HttpStatusCode]::PartialContent){
+                    $wasResumed=$true
+                    $total=$total+$ssResume
+                } elseif($ssResume -gt 0){
+                    # server ignored the range (200 = whole body): restart the temp cleanly instead of appending a second full copy
+                    $ssResume=0L
+                }
                 $sw=[System.Diagnostics.Stopwatch]::StartNew()
-                $fs=[System.IO.File]::Create($OutFile)
+                $fsMode=[System.IO.FileMode]::Create; if($wasResumed){ $fsMode=[System.IO.FileMode]::Append }
+                $fs=New-Object System.IO.FileStream($OutFile,$fsMode,[System.IO.FileAccess]::Write,[System.IO.FileShare]::None,4MB)
                 try {
                     $s=$resp.GetResponseStream()
                     # v0.3.50 (user: 'downloading is not very fluid - chunk,
@@ -5587,7 +6026,7 @@ function Save-SgWebFile([string]$Url,[string]$OutFile,[int]$TimeoutSec,[scriptbl
                     # status updates per second, Cancel is still checked on
                     # the same schedule, and the network read never waits.
                     $buf=New-Object byte[] (4MB)
-                    $read=[long]0
+                    $read=[long]$ssResume
                     $lastCb=[DateTime]::MinValue
                     while(($n=$s.Read($buf,0,$buf.Length)) -gt 0){
                         $fs.Write($buf,0,$n); $read+=$n
@@ -5596,7 +6035,7 @@ function Save-SgWebFile([string]$Url,[string]$OutFile,[int]$TimeoutSec,[scriptbl
                                 $lastCb=[DateTime]::UtcNow
                                 $mbps=0.0
                                 if($sw.Elapsed.TotalSeconds -gt 0.5){ $mbps=($read/1MB)/$sw.Elapsed.TotalSeconds }
-                                try { if(& $OnProgress $read $total $mbps){ $aborted=$true; break } }
+                                try { $cbOut=@(& $OnProgress $read $total $mbps); if([bool]($cbOut[-1])){ $aborted=$true; break } }
                                 catch { $cbErr=$true; throw }
                             }
                         }
@@ -5608,17 +6047,24 @@ function Save-SgWebFile([string]$Url,[string]$OutFile,[int]$TimeoutSec,[scriptbl
             # truncated download - never report it as complete.
             $outLen=0L
             try { if(Test-Path -LiteralPath $OutFile -PathType Leaf){ $outLen=(Get-Item -LiteralPath $OutFile).Length } } catch {}
-            if($total -gt 0 -and $outLen -gt 0 -and $outLen -lt $total){ Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue; throw ('Download incomplete: got '+$outLen+' of '+$total+' bytes.') }
-            if((Test-Path -LiteralPath $OutFile -PathType Leaf) -and (Get-Item -LiteralPath $OutFile).Length -gt 0){ return 'iwr' }
+            if($total -gt 0 -and $outLen -gt 0 -and $outLen -lt $total){ throw ('Download incomplete: got '+$outLen+' of '+$total+' bytes. The partial file is kept and the next attempt resumes from it.') }
+            if((Test-Path -LiteralPath $OutFile -PathType Leaf) -and (Get-Item -LiteralPath $OutFile).Length -gt 0){
+                if($ssSha -and -not (Test-SgFileSha256 $OutFile $ssSha)){ Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue; throw ('sha256 mismatch in the single-stream download - the file was deleted so the retry starts fresh. Expected '+$ssSha) }
+                return 'iwr'
+            }
         } catch {
             # A callback exception is NOT a network failure - retrying the
             # download would hide the real cause. Only genuine transport
             # errors get the retry; 'cancelled by user' rethrows either way.
-            if($cbErr -and $_.Exception.Message -notlike '*cancelled by user*'){ try { Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue } catch {}; throw }
-            if($_.Exception.Message -like '*cancelled by user*'){ try { Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue } catch {}; throw }
+            if($cbErr -and $_.Exception.Message -notlike '*cancelled by user*'){ throw }  # audit C-8: keep the partial temp for resume
+            if($_.Exception.Message -like '*cancelled by user*'){ throw }  # audit C-8: keep the partial temp for resume
             Start-Sleep -Milliseconds 800
         }
-        Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
+        # v0.3.54 (audit D-2, MiMo HIGH): NO unconditional wipe here - it deleted the
+        # partial temp after every transport error, so attempt 2 and curl -C - always
+        # started from zero. Transport errors keep the temp; the next attempt ranges
+        # from its size. (Explicit deletes remain: sha mismatch, progress-callback error,
+        # and the truncation throw above.)
     }
     $curlExe=(Get-Command curl.exe -ErrorAction SilentlyContinue).Source
     if($curlExe){
@@ -5629,26 +6075,31 @@ function Save-SgWebFile([string]$Url,[string]$OutFile,[int]$TimeoutSec,[scriptbl
         $psi.FileName=$curlExe; $psi.UseShellExecute=$false; $psi.CreateNoWindow=$true
         $quotedOut='"'+$OutFile.Replace('"','\"')+'"'
         $quotedUrl='"'+$Url.Replace('"','\"')+'"'
-        $psi.Arguments='-sL --fail --show-error --max-time '+$TimeoutSec+' -o '+$quotedOut+' '+$quotedUrl
+        # v0.3.54 audit C-8/9: curl resumes from an existing temp with -C -.
+        $curlResume=''
+        try { if(Test-Path -LiteralPath $OutFile -PathType Leaf){ $curlResume=' -C -' } } catch {}
+        $psi.Arguments='-sL'+$curlResume+' --fail --show-error --max-time '+$TimeoutSec+' -o '+$quotedOut+' '+$quotedUrl
         $curlP=New-Object System.Diagnostics.Process
         $curlP.StartInfo=$psi
         if($curlP.Start()){
             while(-not $curlP.WaitForExit(200)){
-                if($OnProgress -and (& $OnProgress 0 0 0)){
+                if($OnProgress -and (@(& $OnProgress 0 0 0))[-1]){
                     try { $curlP.Kill() } catch {}
                     try { $curlP.WaitForExit(3000) } catch {}
                     try { $curlP.Dispose() } catch {}
-                    try { Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue } catch {}
-                    throw 'Download cancelled by user.'
+                    throw 'Download cancelled by user.'  # audit C-8: keep the partial temp for resume
                 }
-                [System.Windows.Forms.Application]::DoEvents()
+                if(-not $SgNoUiPump){ [System.Windows.Forms.Application]::DoEvents() }
             }
             # v0.3.45 (fix): a non-zero curl exit (timeout, partial transfer,
             # killed stream) means the file may be truncated - never report it
             # as success. (Matches the LoRA and model downloader workers.)
             $curlExitS=$curlP.ExitCode
             try { $curlP.Dispose() } catch {}
-            if($curlExitS -eq 0 -and (Test-Path -LiteralPath $OutFile -PathType Leaf) -and (Get-Item -LiteralPath $OutFile).Length -gt 0){ return 'curl' }
+            if($curlExitS -eq 0 -and (Test-Path -LiteralPath $OutFile -PathType Leaf) -and (Get-Item -LiteralPath $OutFile).Length -gt 0){
+                if($ssSha -and -not (Test-SgFileSha256 $OutFile $ssSha)){ Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue; throw ('sha256 mismatch in the curl download - the file was deleted so the retry starts fresh. Expected '+$ssSha) }
+                return 'curl'
+            }
         }
     }
     throw ('Download failed after retries: '+$Url)
@@ -6245,7 +6696,7 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
         $g.Hide()
         try { Show-SgModelVariantDownload $Owner $selectedVariant $selectedModels } finally { $g.Close() }
     })
-    $tip.SetToolTip($precCombo,'How models are stored: quantized (small, fast) or full BF16'+"`r`n"+'(best quality, ~28 GB, may need CPU offload).')
+    $tip.SetToolTip($precCombo,'How models are stored: quantized (small, fast) or full BF16'+"`r`n"+'(best quality, ~28 GB; Auto-fit manages limited VRAM).')
     $precHelp.Add_Click({
         [System.Windows.Forms.MessageBox]::Show($g,(@"
 MODEL PRECISION - what the options mean
@@ -6822,7 +7273,9 @@ $status.Text='Pick a release above to read its changelog. The engine is backed u
                     return [bool]$script:SgEngineUpdateCancel
                 })
                 if(-not (Test-Path -LiteralPath $zipPath -PathType Leaf) -or (Get-Item -LiteralPath $zipPath).Length -le 0){ throw ('The '+$k+' download did not produce a file. Nothing has been changed.') }
-                Test-SgZipDigest $zipPath $a
+                # v0.3.54 (audit D-4, MiMo HIGH): engine zips fail closed - a missing
+                # GitHub digest aborts the install instead of silently accepting an unverified archive.
+                Test-SgZipDigest $zipPath $a -RequireDigest
                 [void]$log.Add(($k+' download ok ('+[math]::Round((Get-Item -LiteralPath $zipPath).Length/1MB)+' MB)'))
                 $status.Text=('Verifying and unpacking '+(& $variantLabelOf $k)+'...')
                 [System.Windows.Forms.Application]::DoEvents(); & $cancelCheck
@@ -6862,7 +7315,8 @@ $status.Text='Pick a release above to read its changelog. The engine is backed u
                     return [bool]$script:SgEngineUpdateCancel
                 })
                 if(-not (Test-Path -LiteralPath $cudartZip -PathType Leaf) -or (Get-Item -LiteralPath $cudartZip).Length -le 0){ throw 'The CUDA runtime download did not produce a file. Nothing has been changed.' }
-                Test-SgZipDigest $cudartZip $ca
+                # v0.3.54 (audit D-4, MiMo HIGH): same fail-closed rule for the CUDA runtime zips.
+                Test-SgZipDigest $cudartZip $ca -RequireDigest
                 [void]$log.Add(('CUDA '+$mj+' runtime download ok ('+[math]::Round((Get-Item -LiteralPath $cudartZip).Length/1MB)+' MB)'))
                 $stageC=Join-Path $tempRoot ('stage-cudart-'+$mj)
                 [System.IO.Compression.ZipFile]::ExtractToDirectory($cudartZip,$stageC)
@@ -7450,10 +7904,11 @@ function Show-GeneratorWindow {
         # v0.3.6 engine features (all optional, engine 3b12781+):
         # LivePreview - engine writes step preview PNGs to a temp folder and
         # the Output preview pane shows the newest one while rendering.
-        # SageAttention - native CUDA attention speedup. OffloadToCpu - keep
-        # weights in RAM, load to VRAM on demand (VRAM relief, slower).
-        # CacheMode - 'EasyCache' skips redundant DiT compute between steps.
-        LivePreview = '1'; SageAttention = '0'; OffloadToCpu = '0'; CacheMode = 'Off'
+        # SageAttention - native CUDA attention speedup. AutoFit lets the
+        # engine keep components on the GPU when they fit and move only the
+        # components that do not. CacheMode - 'EasyCache' skips redundant
+        # DiT compute between steps.
+        LivePreview = '1'; SageAttention = '0'; AutoFit = '1'; CacheMode = 'Off'
         # v0.3.46: window texture - a created image as a dimmed background
         # for the main window (header + the two cards). '' = no texture.
         WindowTexturePath = ''; WindowTextureDim = 'Medium'
@@ -7805,7 +8260,7 @@ function Show-GeneratorWindow {
     $effKeep=[string]$script:Settings.KeepRestore
     if($effKeep -ne 'Soft' -and $effKeep -ne 'Off'){ $effKeep='Full' }
     foreach($km2 in $sgKeepModes){ $sgKeepItems[$km2].Checked=($km2 -eq $effKeep) }
-    $miTex.ToolTipText='Use one of your created images as a dimmed background texture'+"`r`n"+'for the main window. The image stays on disk; only its path is saved.'
+    $miTex.ToolTipText='Use one of your created images as a dimmed background texture'+"`r`n"+'for the main window. A private copy of the image is kept'+"`r`n"+'inside the app (config'+[char]92+'window-texture.png), so deleting'+"`r`n"+'or moving the original does not remove the texture.'
     $miTex.Add_Click({
         $d=New-Object System.Windows.Forms.Form
         $d.Text='Window texture'; $d.ClientSize=New-Object System.Drawing.Size(470,168)
@@ -7837,7 +8292,24 @@ function Show-GeneratorWindow {
         })
         $texApply.Add_Click({
             if([string]::IsNullOrWhiteSpace($texPathBox.Text)){ $texClear.PerformClick(); return }
-            $script:Settings.WindowTexturePath=Get-RelativeAppPath $texPathBox.Text.Trim()
+            # v0.3.54 (user: 'when I delete the file I picked as the texture the image is
+            # cached, but after closing SG the texture is gone'): the chosen image is
+            # copied INTO the app once (config\window-texture.png) and the setting
+            # stores the copy's path - deleting or moving the original no longer wipes
+            # the texture between sessions.
+            $texCache=[System.IO.Path]::Combine($script:AppRoot,'config')
+            try { New-Item -ItemType Directory -Path $texCache -Force | Out-Null } catch {}
+            $texCached=[System.IO.Path]::Combine($texCache,'window-texture.png')
+            try {
+                $srcTex=$texPathBox.Text.Trim()
+                if([System.IO.Path]::GetExtension($srcTex).ToLowerInvariant() -eq '.png'){ Copy-Item -LiteralPath $srcTex -Destination $texCached -Force }
+                else { $tImg=[System.Drawing.Image]::FromFile($srcTex); try { $tImg.Save($texCached,[System.Drawing.Imaging.ImageFormat]::Png) } finally { $tImg.Dispose() } }
+                $script:Settings.WindowTexturePath=Get-RelativeAppPath $texCached
+            } catch {
+                # copy failed (locked/read-only): fall back to referencing the original
+                $script:Settings.WindowTexturePath=Get-RelativeAppPath $srcTex
+            }
+
             $script:Settings.WindowTextureDim=[string]$texDim.SelectedItem
             try { [void](Save-Settings) } catch { try { [void](Write-SgErrorLog 'Settings could not be saved' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+"
 "+$_.Exception.Message)) } catch {} }
@@ -7846,6 +8318,7 @@ function Show-GeneratorWindow {
         })
         $texClear.Add_Click({
             $script:Settings.WindowTexturePath=''; $script:Settings.WindowTextureDim='Medium'
+            try { Remove-Item -LiteralPath $texCached -Force -ErrorAction SilentlyContinue } catch {}
             try { [void](Save-Settings) } catch { try { [void](Write-SgErrorLog 'Settings could not be saved' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+"
 "+$_.Exception.Message)) } catch {} }
             Set-SgWindowTexture
@@ -7957,9 +8430,51 @@ try {
     $allowed=@('Sootglass-Studio.ps1','Sootglass-Studio.bat','Sootglass-Studio.vbs','README.txt')
     $backup=Join-Path $TempRoot 'backup'
     New-Item -ItemType Directory -Path $backup -Force | Out-Null
-    foreach($name in $allowed){$current=Join-Path $AppRoot $name;if(Test-Path -LiteralPath $current -PathType Leaf){Copy-Item -LiteralPath $current -Destination (Join-Path $backup $name) -Force}}
-    try {foreach($name in $allowed){$source=Join-Path $stage $name;if(Test-Path -LiteralPath $source -PathType Leaf){Copy-Item -LiteralPath $source -Destination (Join-Path $AppRoot $name) -Force}}}
-    catch {foreach($name in $allowed){$saved=Join-Path $backup $name;if(Test-Path -LiteralPath $saved -PathType Leaf){Copy-Item -LiteralPath $saved -Destination (Join-Path $AppRoot $name) -Force}};throw}
+    # Record which files existed before the transaction. A rollback must
+    # restore old files AND remove files that the new release introduced;
+    # otherwise the app folder is left in a mixed old/new state.
+    $existed=@{}
+    foreach($name in $allowed){
+        $current=Join-Path $AppRoot $name
+        if(Test-Path -LiteralPath $current -PathType Leaf){
+            $existed[$name]=$true
+            Copy-Item -LiteralPath $current -Destination (Join-Path $backup $name) -Force
+        } else { $existed[$name]=$false }
+    }
+    try {
+        # Stage beside the destination first. A copy failure therefore
+        # cannot leave a partially written live application file.
+        foreach($name in $allowed){
+            $source=Join-Path $stage $name
+            if(-not (Test-Path -LiteralPath $source -PathType Leaf)){ continue }
+            $dest=Join-Path $AppRoot $name
+            $new=$dest+'.sgupdate-new'
+            Copy-Item -LiteralPath $source -Destination $new -Force
+            if((Get-Item -LiteralPath $new).Length -ne (Get-Item -LiteralPath $source).Length){ throw ('Staged update file is truncated: '+$name) }
+        }
+        foreach($name in $allowed){
+            $new=(Join-Path $AppRoot $name)+'.sgupdate-new'
+            if(-not (Test-Path -LiteralPath $new -PathType Leaf)){ continue }
+            $dest=Join-Path $AppRoot $name
+            if(Test-Path -LiteralPath $dest -PathType Leaf){ Remove-Item -LiteralPath $dest -Force }
+            Move-Item -LiteralPath $new -Destination $dest -Force
+        }
+    }
+    catch {
+        foreach($name in $allowed){
+            $dest=Join-Path $AppRoot $name
+            $saved=Join-Path $backup $name
+            if($existed[$name] -and (Test-Path -LiteralPath $saved -PathType Leaf)){
+                Copy-Item -LiteralPath $saved -Destination $dest -Force
+            } elseif(-not $existed[$name]){
+                # The release introduced this file; it must not survive a
+                # failed transaction when it did not exist before.
+                Remove-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
+            }
+        }
+        foreach($name in $allowed){ Remove-Item -LiteralPath ((Join-Path $AppRoot $name)+'.sgupdate-new') -Force -ErrorAction SilentlyContinue }
+        throw
+    }
     $launcher=Join-Path $AppRoot 'Sootglass-Studio.vbs'
     if(Test-Path -LiteralPath $launcher){Start-Process -FilePath (Join-Path $env:WINDIR 'System32\wscript.exe') -ArgumentList ('"'+$launcher+'"')}
 } catch {
@@ -8292,7 +8807,7 @@ try {
             'Max saving' {$enabledOptions.Add('Power saver: Max saving (engine runs lowest priority)')}
         }
         if([string]$script:Settings.SageAttention -eq '1'){$enabledOptions.Add('SageAttention')}
-        if([string]$script:Settings.OffloadToCpu -eq '1'){$enabledOptions.Add('CPU offload (may be slower)')}
+        if([string]$script:Settings.AutoFit -eq '1'){$enabledOptions.Add('Auto-fit components to available memory')}
         if([string]$script:Settings.CacheMode -eq 'easycache'){$enabledOptions.Add('EasyCache step cache')}
         if([string]$script:Settings.LivePreview -eq '1' -and [string]$script:Settings.PreviewMethod -ne 'none'){
             $previewMethod=[string]$script:Settings.PreviewMethod
@@ -8569,9 +9084,9 @@ try {
         Add-AutoLabel $tabSpeed 'Speed & memory (engine options)' 12 8 | Out-Null
         $sageCheck=Add-Check $tabSpeed 'SageAttention - faster attention on NVIDIA GPUs' 12 32 576
         $sageCheck.Checked = ([string]$script:Settings.SageAttention -eq '1')
-        $offCheck=Add-Check $tabSpeed 'CPU offload - keep model weights in RAM' 12 62 576
-        $offCheck.Checked = ([string]$script:Settings.OffloadToCpu -eq '1')
-        Add-WrapLabel $tabSpeed 'CPU offload saves VRAM but can slow generation. Turn it off again here when you no longer need the extra VRAM.' 12 88 576 38 | Out-Null
+        $autoFitCheck=Add-Check $tabSpeed 'Auto-fit components to available memory' 12 62 576
+        $autoFitCheck.Checked = ([string]$script:Settings.AutoFit -eq '1')
+        Add-WrapLabel $tabSpeed 'Auto-fit keeps components on the GPU when they fit and moves only what does not. Recommended; CPU offload is no longer used.' 12 88 576 38 | Out-Null
         Add-AutoLabel $tabSpeed 'Step cache' 12 134 | Out-Null
         $cacheCombo=New-Object System.Windows.Forms.ComboBox; $cacheCombo.DropDownStyle='DropDownList'; $cacheCombo.Location=New-Object System.Drawing.Point(12,154); $cacheCombo.Size=New-Object System.Drawing.Size(240,26); $cacheCombo.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $cacheCombo.ForeColor=$cText; foreach($ci in @('Off (full quality)','EasyCache (~1.3-1.6x faster, tiny quality loss)')){[void]$cacheCombo.Items.Add($ci)}; $cacheCombo.SelectedIndex= if([string]$script:Settings.CacheMode -eq 'easycache'){1}else{0}; $tabSpeed.Controls.Add($cacheCombo); Set-SgComboTheme $cacheCombo $tabSpeed
         $prevCheck=Add-Check $tabSpeed 'Live preview - show the image while it renders' 12 192 576
@@ -8583,7 +9098,7 @@ try {
         Add-AutoLabel $tabSpeed 'steps (1-20)' 88 300 | Out-Null
         Add-WrapLabel $tabSpeed 'These only change HOW the engine runs, never what the prompt asks for. Step cache and SageAttention can slightly change fine detail - benchmark before/after in Benchmarks.' 12 336 576 44 | Out-Null
         $dlgTip.SetToolTip($sageCheck,'Engine flag --sage-attn (NVIDIA CUDA only).')
-        $dlgTip.SetToolTip($offCheck,'Model weights stay in RAM and stream into VRAM on demand -'+"`r`n"+'fits bigger models in low VRAM, but slower.')
+        $dlgTip.SetToolTip($autoFitCheck,'Keeps the selected backend and moves only model components that do not fit into available memory.')
         # ---------------- TAB 4: advanced tuning -----------------------------
         # v0.3.7 Advanced tuning - experiments for the user who likes tuning.
         # Everything here is optional: blank text or 'Default' means the flag
@@ -8624,7 +9139,7 @@ try {
             $script:Settings.ShowEngineCommandLine= if($cmdCheck.Checked){'1'}else{'0'}
             $script:Settings.SafeMode=[bool]$safeCheck.Checked
             $script:Settings.SageAttention= if($sageCheck.Checked){'1'}else{'0'}
-            $script:Settings.OffloadToCpu= if($offCheck.Checked){'1'}else{'0'}
+            $script:Settings.AutoFit= if($autoFitCheck.Checked){'1'}else{'0'}
             $script:Settings.CacheMode= if($cacheCombo.SelectedIndex -eq 1){'easycache'}else{'Off'}
             $script:Settings.LivePreview= if($prevCheck.Checked){'1'}else{'0'}
             $script:Settings.PreviewMethod= switch($pvCombo.SelectedIndex){1{'vae'}2{'tae'}3{'none'}default{'proj'}}
@@ -10493,8 +11008,29 @@ $speedScale = 0.0
         # v0.3.6 optional engine features (Generation... dialog -> 'Speed &
         # memory'). Each is a single flag; disabled means the flag is omitted
         # and the engine runs exactly as before.
-        if ([string]$script:Settings.SageAttention -eq '1') { $argsList.Add('--sage-attn') }
-        if ([string]$script:Settings.OffloadToCpu -eq '1') { $argsList.Add('--offload-to-cpu') }
+        # SageAttention requires patched CUDA/SM80+ kernels. Passing it to
+        # CPU or Vulkan aborts before the model can load, so allow the flag
+        # only when CUDA is the explicitly selected backend.
+        if ([string]$script:Settings.Backend -eq 'CUDA' -and [string]$script:Settings.SageAttention -eq '1') { $argsList.Add('--sage-attn') }
+        # Modern engine memory management: keep the selected backend and
+        # move only components that do not fit. The legacy blanket
+        # --offload-to-cpu flag is intentionally not used: it disables this
+        # automatic component-level placement.
+        if ($script:Settings.Contains('AutoFit')) {
+            if ([string]$script:Settings.AutoFit -eq '1') {
+                $argsList.Add('--auto-fit'); $argsList.Add('on')
+                # The engine's generic auto-fit cannot yet relocate the large
+                # MOSS Qwen conditioner on a single-Vulkan-device setup. Keep
+                # diffusion and VAE on Vulkan, but run the oversized BF16 text
+                # encoder on CPU. This is component-level placement, not the
+                # legacy blanket --offload-to-cpu mode.
+                $llmNameForFit = try { [System.IO.Path]::GetFileName([string]$script:Settings.LlmPath) } catch { '' }
+                if ([string]$script:Settings.Backend -eq 'Vulkan' -and $llmNameForFit -match '(?i)BF16') {
+                    $argsList.Add('--backend'); $argsList.Add('diffusion=vulkan0,te=cpu,vae=vulkan0')
+                }
+            }
+            else { $argsList.Add('--auto-fit'); $argsList.Add('off') }
+        }
         if ([string]$script:Settings.CacheMode -eq 'easycache') { $argsList.Add('--cache-mode'); $argsList.Add('easycache') }
         # v0.3.7 advanced tuning flags (Generation... dialog -> 'Advanced
         # tuning'). Blank/off values mean the flag is omitted entirely.
@@ -10530,6 +11066,14 @@ $speedScale = 0.0
                 # v0.3.45: also sweep pre-rename leftovers (moss-preview-*, old
                 # MOSS-Model-Download folders) that the renamed sweep no longer matched.
                 foreach($sweepPat in @('moss-preview-*','Sootglass-Model-Download-*','MOSS-Model-Download-*','Sootglass-Engine-Update-*','Sootglass-Update-*','Sootglass-Backup-Restore-*')){
+                    # v0.3.54: abandoned model download resume parts (*.download.part.partN) - keep
+                    # them for 3 days (so a resume after an app crash still works), then clean up.
+                    # v0.3.54 audit B-9 (Qwen): this sweep previously sat ONLY inside the live-preview
+                    # generation block - with preview off it never ran. It now runs at true startup
+                    # right after Load-Settings (see top of script), AND here as a cheap per-generation sweep:
+                    foreach($orphan in @(Get-ChildItem ([System.IO.Path]::Combine($script:AppRoot,'models')) -Filter '*.download.part*' -File -ErrorAction SilentlyContinue)){
+                        try { if(((Get-Date)-$orphan.LastWriteTime).TotalDays -gt 3){ Remove-Item -LiteralPath $orphan.FullName -Force -ErrorAction SilentlyContinue } } catch {}
+                    }
                     # v0.3.45: never sweep while a self-update download is in
                     # progress - its staging folder is one of these patterns.
                     if($script:SgSelfUpdateBusy){ break }
@@ -11181,7 +11725,7 @@ $speedScale = 0.0
                 if ($engineErrorText) { $oomHint += (" - its last error: {0}" -f $engineErrorText) } else { $oomHint += ' without any error message' }
                 $budgetFailure=$allOutputText -match $budgetFailurePattern
                 if($budgetFailure){
-                    $oomHint += '. The engine reports insufficient GPU memory; the shape error above may be a follow-on failure. With LoRAs active, try Generation... > Speed & memory > CPU offload (it saves VRAM but can be slower).'
+                    $oomHint += '. The engine reports insufficient GPU memory; the shape error above may be a follow-on failure. Auto-fit should move components that do not fit; if it still fails, reduce image dimensions or test one LoRA at a time.'
                     if([string]$script:Settings.EagerLoad -eq '1'){ $oomHint += ' Eager load is on; turning it off under Advanced tuning may also reduce memory pressure.' }
                     $selectedLoras=@([string]$script:Settings.LoraSelection -split '\|' | Where-Object { $_ -match '^[^:]+:' })
                     if($selectedLoras.Count -gt 1){ $oomHint += ' If it still fails, test one LoRA at a time or reduce image dimensions.' }
@@ -11193,44 +11737,15 @@ $speedScale = 0.0
                 if($budgetFailure -and -not $st.VramHintShown){
                     $st.VramHintShown=$true
                     $oomDialog='The engine ran out of GPU memory while preparing this image.'
-                    $offloadEnabled=[string]$script:Settings.OffloadToCpu -eq '1'
-                    if($offloadEnabled){ $oomDialog+="`r`n`r`nCPU offload is already enabled. It saves VRAM but may slow generation; turn it off in Generation options > Speed & memory when you no longer need it." }
-                    else { $oomDialog+="`r`n`r`nWould you like to enable CPU offload for future generations? It saves VRAM but may slow generation. Turn it off in Generation options > Speed & memory when you no longer need it." }
+                    $autoFitEnabled=[string]$script:Settings.AutoFit -eq '1'
+                    if($autoFitEnabled){ $oomDialog+="`r`n`r`nAuto-fit is enabled. The engine keeps what fits on the GPU and moves only components that do not. If it still fails, reduce image dimensions or test one LoRA at a time." }
+                    else { $oomDialog+="`r`n`r`nEnable Auto-fit in Generation options > Speed & memory. It keeps the selected backend and moves only components that do not fit into available memory." }
                     if([string]$script:Settings.EagerLoad -eq '1'){ $oomDialog+="`r`n`r`nEager load is on; turning it off under Advanced tuning may also help." }
                     $selectedLoras=@([string]$script:Settings.LoraSelection -split '\|' | Where-Object { $_ -match '^[^:]+:' })
                     if($selectedLoras.Count -gt 1){ $oomDialog+="`r`n`r`nIf it still fails, try one LoRA at a time or reduce image dimensions." }
                     else { $oomDialog+="`r`n`r`nIf it still fails, reduce image dimensions or use a faster render size." }
                     $dlgOwner=$log.FindForm()
-                    if($offloadEnabled){
-                        [System.Windows.Forms.MessageBox]::Show($dlgOwner,$oomDialog,'Not enough GPU memory',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning)|Out-Null
-                    } else {
-                        $offloadChoice=[System.Windows.Forms.MessageBox]::Show($dlgOwner,$oomDialog,'Not enough GPU memory',[System.Windows.Forms.MessageBoxButtons]::YesNo,[System.Windows.Forms.MessageBoxIcon]::Warning)
-                        if($offloadChoice -eq [System.Windows.Forms.DialogResult]::Yes){
-                            $previousOffload=$script:Settings.OffloadToCpu
-                            $script:Settings.OffloadToCpu='1'
-                            try {
-                                if(-not (Save-Settings)){throw 'Settings could not be saved.'}
-                                $log.AppendText("`r`nCPU offload enabled and saved. Re-running the failed generation with CPU offload...")
-                                # Auto-retry (v0.3.43): the user accepted CPU offload, so the same
-                                # batch that just failed is relaunched right away. The rerun is
-                                # deferred with BeginInvoke so it starts only after this completion
-                                # handler has fully finished (avoids nesting a new engine run inside
-                                # the handler for the old one). A repeat failure cannot loop:
-                                # OffloadToCpu is saved above, so the next failure takes the
-                                # OK-only branch instead of asking again.
-                                # v0.3.45: the job is stashed in script scope first - a scriptblock
-                                # invoked later via a delegate no longer sees this handler's locals,
-                                # so a bare $job reference could resolve to $null at rerun time.
-                                $script:SgAutoRetryJob=$job
-                                $log.BeginInvoke([Action]{ $script:SgOomRetryPending=$true; Start-SgGeneration $script:SgAutoRetryJob }) | Out-Null
-                            } catch {
-                                $script:Settings.OffloadToCpu=$previousOffload
-                                $saveMessage="CPU offload could not be enabled or saved. The setting was not changed.`r`n`r`n$($_.Exception.Message)"
-                                $log.AppendText("`r`n"+$saveMessage)
-                                [System.Windows.Forms.MessageBox]::Show($dlgOwner,$saveMessage,'Could not save setting',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Error)|Out-Null
-                            }
-                        }
-                    }
+                    [System.Windows.Forms.MessageBox]::Show($dlgOwner,$oomDialog,'Not enough GPU memory',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning)|Out-Null
                 }
             }
         }
@@ -11314,12 +11829,9 @@ $speedScale = 0.0
         # v0.3.43 PRE-FLIGHT VRAM CHECK: before the engine launches, compare
         # the real on-disk sizes of the selected diffusion model + LLM against
         # the VRAM that is actually free right now (nvidia-smi, one-shot
-        # query, ~0.3 s). If the pair cannot fit plus a 512 MB margin and CPU
-        # offload is OFF, offer to enable it and restart this same generation
-        # right away - the failure never happens and the user loses no run.
-        # BF16 is skipped: the engine automatically offloads parts of that
-        # pair to system RAM on its own (documented behavior), so the raw
-        # sizes would produce a false warning there.
+        # query, ~0.3 s). Auto-fit owns component placement, so a paper
+        # estimate of the complete model pair is not a reliable failure
+        # prediction. Only warn when Auto-fit is explicitly disabled.
         try {
             $smiExe = Get-SgNvidiaSmiPath
             $plannedMB = 0L; $sizesKnown = $true
@@ -11349,11 +11861,10 @@ $speedScale = 0.0
             # immediately, and a 297 MB edit LoRA needed ~1.9 GB of extra
             # weight-prep memory. That is why the same model pair passed
             # without a LoRA and died with one. The run path now applies LoRAs
-            # at runtime when CPU offload is off; that path adds only a small
-            # fixed overhead, so charging 8x the file size would warn about a
-            # failure that no longer happens. Only LoRAs the run path will
-            # really send count, and the 8x estimate is kept for the explicit
-            # 'immediately' mode.
+            # at runtime; that path adds only a small fixed overhead, so
+            # charging 8x the file size would warn about a failure that no
+            # longer happens. Only LoRAs the run path will really send count,
+            # and the 8x estimate is kept for the explicit 'immediately' mode.
             $pfLoraInfo = Get-SgActiveLoraInfo
             $pfLoraFiles = @($pfLoraInfo.Files)
             $pfLoraMode = Get-SgLoraApplyMode
@@ -11383,7 +11894,7 @@ $speedScale = 0.0
             } elseif ($pfMaxVramCut) {
                 $log.AppendText("`r`nPre-flight: Max VRAM graph cutting is configured - skipping the VRAM warning.") | Out-Null
             }
-            if ($smiExe -and $sizesKnown -and -not $bf16Pair -and [string]$script:Settings.OffloadToCpu -ne '1' -and -not $pfProven -and -not $pfMaxVramCut) {
+            if ($smiExe -and $sizesKnown -and [string]$script:Settings.AutoFit -ne '1' -and -not $pfProven -and -not $pfMaxVramCut) {
                 $smiOut = & $smiExe --query-gpu=memory.free --format=csv,noheader,nounits 2>$null
                 $freeMB = 0
                 $firstLine = @($smiOut | Select-Object -First 1)
@@ -11402,22 +11913,21 @@ $speedScale = 0.0
                         }
                         $log.AppendText(("`r`nPre-flight: the {0} need about {1} GB but only {2} GB of VRAM is free right now." -f $pfWhat, $pfPlanned, $pfFree))
                         $pfOwner = $log.FindForm()
-                        $pfMsg = "The {0} need about {1} GB of VRAM, but only {2} GB is free right now.`r`n`r`nWithout CPU offload the engine will likely run out of GPU memory and stop before producing an image.`r`n`r`nEnable CPU offload and generate now? It keeps the model weights in system RAM (saves VRAM, may be slower). You can turn it off again in Generation options > Speed & memory." -f $pfWhat, $pfPlanned, $pfFree
+                        $pfMsg = "The {0} need about {1} GB of VRAM, but only {2} GB is free right now.`r`n`r`nAuto-fit is disabled, so the engine may run out of GPU memory before producing an image.`r`n`r`nEnable Auto-fit and generate now? It keeps the selected backend and moves only components that do not fit into available memory." -f $pfWhat, $pfPlanned, $pfFree
                         $pfChoice = [System.Windows.Forms.MessageBox]::Show($pfOwner, $pfMsg, 'Generation may not fit in VRAM', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning)
                         if ($pfChoice -eq [System.Windows.Forms.DialogResult]::Yes) {
-                            $script:Settings.OffloadToCpu = '1'
+                            $script:Settings.AutoFit = '1'
                             if (Save-Settings) {
-                                $log.AppendText("`r`nCPU offload enabled and saved for future generations.")
+                                $log.AppendText("`r`nAuto-fit enabled and saved for future generations.")
                             } else {
-                                $log.AppendText("`r`nNote: CPU offload was enabled for this run but could not be saved to settings.")
+                                $log.AppendText("`r`nNote: Auto-fit was enabled for this run but could not be saved to settings.")
                             }
-                            # Restart the SAME job with the new flag: recursive
-                            # call is safe because OffloadToCpu is now '1', so
-                            # the pre-flight passes on the second entry.
+                            # Restart the SAME job with the new flag. Auto-fit is
+                            # now enabled, so the pre-flight passes on re-entry.
                             Start-SgGeneration $Job
                             return
                         }
-                        $log.AppendText("`r`nContinuing without CPU offload as requested.")
+                        $log.AppendText("`r`nContinuing without Auto-fit as requested.")
                     }
                 }
             }
@@ -12126,3 +12636,4 @@ try {
     try { [System.Windows.Forms.MessageBox]::Show(("Sootglass Studio could not start.`r`n`r`n"+$_.Exception.Message+"`r`n`r`nA technical report was saved to the logs folder."),'Sootglass Studio',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null } catch {}
     exit 1
 }
+        if($State['Gen'] -ne $Gen){ return }  # stale attempt: a newer round owns this part file
