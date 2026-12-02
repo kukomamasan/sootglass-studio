@@ -115,7 +115,7 @@ try {
 # any UI appears), so the password prompt and every window run without a
 # visible console. Startup problems still surface: a top-level try/catch
 # shows a message box and writes a log file.
-$script:AppVersion = '0.3.55'
+$script:AppVersion = '0.3.56'
 $script:ConfigDir = Join-Path $script:AppRoot 'config'
 $script:ConfigFile = Join-Path $script:ConfigDir 'settings.json'
 $script:Settings = [ordered]@{ Backend = 'Auto'; BackendSelectionSaved = $false; EnginePath = (Join-Path $script:AppRoot 'bin\sd-cli.exe'); HardwareSetupComplete = $false; ImageStyle = 'Photorealistic'; PreferredGpuIndex = -1; PreferredGpuName = ''; ShowEngineCommandLine = '1'; SafeMode = $false; PowerSaver = 'Off'; KeepRestore = 'Full'; SetupDialogSeen = $false }
@@ -4675,7 +4675,9 @@ function Show-SgEngineBackupRestore([System.Windows.Forms.Form]$Owner,[string]$e
     $info=New-Object System.Windows.Forms.Label; $info.Text='Automatic backups made before each engine update. Restoring copies the backup files back over the current ones; the engine must not be running.'; $info.Location=New-Object System.Drawing.Point(12,12); $info.Size=New-Object System.Drawing.Size(600,34); $info.ForeColor=$cMuted; $d.Controls.Add($info)
     $lb=New-Object System.Windows.Forms.ListBox; $lb.Location=New-Object System.Drawing.Point(12,52); $lb.Size=New-Object System.Drawing.Size(600,180); $lb.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $lb.ForeColor=$cText; $lb.BorderStyle='FixedSingle'; $d.Controls.Add($lb)
     foreach($b in $backups){
-        $bTag=$(if([string]$b.Name -like 'engine-backup-cudart-*'){'   [CUDA runtime]'}else{''})
+        $bTag=''
+        if([string]$b.Name -like 'engine-backup-cudart-*'){ $bTag=' [CUDA runtime]' }
+        elseif([string]$b.Name -match '^engine-backup-(cpu|vulkan)-'){ $bTag=' [side-by-side engine copy]' }
         [void]$lb.Items.Add(($b.Name+'   ('+$b.Count+' files, '+[math]::Round($b.Bytes/1MB)+' MB'+$(if($b.Kind -eq 'zip'){', compressed'}else{''})+')'+$bTag))
     }
     if($lb.Items.Count -gt 0){ $lb.SelectedIndex=0 }
@@ -4690,6 +4692,15 @@ function Show-SgEngineBackupRestore([System.Windows.Forms.Form]$Owner,[string]$e
     $restoreBtn.Add_Click({
         if($lb.SelectedIndex -lt 0){ [System.Windows.Forms.MessageBox]::Show($d,'Select a backup first.','Restore engine backup')|Out-Null; return }
         $b=$backups[$lb.SelectedIndex]
+        # v0.3.56: variant-specific backups belong back into that variant's
+        # own folder. Never copy a CPU backup into the active Vulkan folder.
+        $restoreTarget=$engineBin
+        if([string]$b.Name -match '^engine-backup-(cpu|vulkan)-'){
+            $variantKey2=$Matches[1]
+            $engineParent2=[System.IO.Path]::GetDirectoryName($engineBin)
+            $engineRoot2=if([System.IO.Path]::GetFileName($engineParent2).TrimEnd('') -ieq 'engines'){ $engineParent2 } else { Join-Path $engineParent2 'engines' }
+            $restoreTarget=Join-Path $engineRoot2 $variantKey2
+        }
         $bf=@()
         if($b.Kind -eq 'zip'){
             try { $ar=[System.IO.Compression.ZipFile]::OpenRead($b.Path); try { $bf=@($ar.Entries | ForEach-Object { @{ Name=[System.IO.Path]::GetFileName($_.FullName); Length=$_.Length } }) } finally { $ar.Dispose() } } catch { $bf=@() }
@@ -4700,7 +4711,7 @@ function Show-SgEngineBackupRestore([System.Windows.Forms.Form]$Owner,[string]$e
         $busy=@(Get-Process -Name 'sd-cli','sd-server' -ErrorAction SilentlyContinue)
         if($busy.Count -gt 0){ [System.Windows.Forms.MessageBox]::Show($d,'sd-cli or sd-server is currently running. Wait for it to finish and try again.','Restore engine backup',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning)|Out-Null; return }
         $sz=0; foreach($f in $bf){ $sz+=$f.Length }
-        $answer=[System.Windows.Forms.MessageBox]::Show($d,("Roll back the engine to this backup?`r`n`r`nBackup: {0}`r`nFiles copied into: {1}`r`nContents: {2} files ({3} MB)`r`n`r`nThe current engine files are overwritten by the backup contents. Models, prompts, outputs and settings are never touched.`r`n`r`nRestore now?" -f $b.Name,$engineBin,$bf.Count,[math]::Round($sz/1MB)),'Restore engine backup',[System.Windows.Forms.MessageBoxButtons]::YesNo,[System.Windows.Forms.MessageBoxIcon]::Question)
+        $answer=[System.Windows.Forms.MessageBox]::Show($d,("Roll back the engine to this backup?`r`n`r`nBackup: {0}`r`nFiles copied into: {1}`r`nContents: {2} files ({3} MB)`r`n`r`nThe current engine files are overwritten by the backup contents. Models, prompts, outputs and settings are never touched.`r`n`r`nRestore now?" -f $b.Name,$restoreTarget,$bf.Count,[math]::Round($sz/1MB)),'Restore engine backup',[System.Windows.Forms.MessageBoxButtons]::YesNo,[System.Windows.Forms.MessageBoxIcon]::Question)
         if($answer -ne [System.Windows.Forms.DialogResult]::Yes){ return }
         $restoreStage=''
         try {
@@ -4710,11 +4721,14 @@ function Show-SgEngineBackupRestore([System.Windows.Forms.Form]$Owner,[string]$e
             if($b.Kind -eq 'zip'){
                 $restoreStage=Join-Path ([System.IO.Path]::GetTempPath()) ('Sootglass-Backup-Restore-'+[guid]::NewGuid().ToString('N'))
                 [System.IO.Compression.ZipFile]::ExtractToDirectory($b.Path,$restoreStage)
-                foreach($f in (Get-ChildItem -LiteralPath $restoreStage -File)){ Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $engineBin $f.Name) -Force; [void]$log.Add(('Restored '+$f.Name+' from '+$b.Name+' (compressed backup)')) }
+                New-Item -ItemType Directory -Path $restoreTarget -Force | Out-Null
+                foreach($f in (Get-ChildItem -LiteralPath $restoreStage -File)){ Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $restoreTarget $f.Name) -Force; [void]$log.Add(('Restored '+$f.Name+' from '+$b.Name+' into '+$restoreTarget+' (compressed backup)')) }
             } else {
-                foreach($f in $bf){ Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $engineBin $f.Name) -Force; [void]$log.Add(('Restored '+$f.Name+' from '+$b.Name)) }
+                New-Item -ItemType Directory -Path $restoreTarget -Force | Out-Null
+                foreach($f in $bf){ Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $restoreTarget $f.Name) -Force; [void]$log.Add(('Restored '+$f.Name+' from '+$b.Name+' into '+$restoreTarget)) }
             }
-            $out=Get-SgEngineVersionOutput $enginePath
+            $restoreExe=Join-Path $restoreTarget 'sd-cli.exe'
+            $out=Get-SgEngineVersionOutput $restoreExe
             if([string]::IsNullOrWhiteSpace($out)){
                 [void]$log.Add(('WARNING: rollback from '+$b.Name+' did not produce a working engine version output'))
                 $status.Text='Backup restored, but sd-cli.exe does not report a version.'
@@ -6200,6 +6214,92 @@ function Get-SgEngineChangeSummary([string]$FromCommit,[string]$ToCommit,[string
     return $text
 }
 
+function Install-SgEngineVariantPackage {
+    # v0.3.56: update ONE side-by-side engine copy (CPU or Vulkan) without
+    # replacing the active engine in bin. The old folder is backed up, the
+    # downloaded package is digest-verified, and the new folder is tested
+    # before the old one is discarded. No settings or backend selection are
+    # touched by this path.
+    param(
+        $Asset,
+        [string]$VariantKey,
+        [string]$TargetDir,
+        $StatusLabel,
+        $Log
+    )
+    $ErrorActionPreference='Stop'
+    if($null -eq $Asset -or [string]::IsNullOrWhiteSpace([string]$Asset.browser_download_url)){ throw ('The selected release has no '+$VariantKey+' package.') }
+    if(@(Get-Process -Name 'sd-cli','sd-server' -ErrorAction SilentlyContinue).Count -gt 0){ throw 'sd-cli or sd-server is currently running. Wait for it to finish before updating an engine copy.' }
+    $stamp=Get-Date -Format 'yyyyMMdd_HHmmss_fff'
+    $tempRoot=Join-Path ([System.IO.Path]::GetTempPath()) ('Sootglass-Engine-Variant-'+$stamp)
+    $zipPath=Join-Path $tempRoot ($VariantKey+'.zip')
+    $stageDir=Join-Path $tempRoot 'stage'
+    $oldTarget=''
+    $backupZip=''
+    try {
+        New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
+        if($StatusLabel){ $StatusLabel.Text=('Downloading the '+$VariantKey.ToUpperInvariant()+' engine copy ('+[math]::Round([double]$Asset.size/1MB)+' MB)...'); [System.Windows.Forms.Application]::DoEvents() }
+        $statusBase=('Downloading the '+$VariantKey.ToUpperInvariant()+' engine copy')
+        [void](Save-SgWebFile ([string]$Asset.browser_download_url) $zipPath 3600 {
+            param($bytesR,$totalR,$mbpsR)
+            $etaR=''; if($mbpsR -gt 0.01 -and $totalR -gt 0){ $etaR=' - about '+(Format-SgEta ((($totalR-$bytesR)/1MB)/$mbpsR))+' left' }
+            if($StatusLabel){ $StatusLabel.Text=($statusBase+': '+[math]::Round($bytesR/1MB,1)+' MB'+$(if($totalR -gt 0){' of '+[math]::Round($totalR/1MB,0)+' MB'})+$etaR); [System.Windows.Forms.Application]::DoEvents() }
+            return $false
+        })
+        if(-not (Test-Path -LiteralPath $zipPath -PathType Leaf) -or (Get-Item -LiteralPath $zipPath).Length -le 0){ throw 'The engine download did not produce a file. Nothing has been changed.' }
+        Test-SgZipDigest $zipPath $Asset -RequireDigest
+        if($StatusLabel){ $StatusLabel.Text=('Verifying and unpacking the '+$VariantKey.ToUpperInvariant()+' engine copy...'); [System.Windows.Forms.Application]::DoEvents() }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath,$stageDir)
+        $zipReader=[System.IO.Compression.ZipFile]::OpenRead($zipPath)
+        try {
+            $relEntry=@($zipReader.Entries | Where-Object { [string]$_.FullName -match '(^|/)sd-cli\.exe$' } | Select-Object -First 1)
+        } finally { $zipReader.Dispose() }
+        $sourceDir=$stageDir
+        if($relEntry.Count -gt 0){
+            $entryDir=[System.IO.Path]::GetDirectoryName([string]$relEntry[0].FullName)
+            if(-not [string]::IsNullOrWhiteSpace($entryDir)){ $sourceDir=Join-Path $stageDir ($entryDir -replace '/','\') }
+        }
+        if(-not (Test-Path -LiteralPath (Join-Path $sourceDir 'sd-cli.exe') -PathType Leaf)){ throw ('The '+$VariantKey+' package does not contain sd-cli.exe. Nothing has been changed.') }
+
+        $parent=[System.IO.Path]::GetDirectoryName($TargetDir)
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+        if(Test-Path -LiteralPath $TargetDir -PathType Container){
+            $backupZip=Join-Path $parent ('engine-backup-'+$VariantKey+'-'+$stamp+'.zip')
+            $archive=[System.IO.Compression.ZipFile]::Open($backupZip,[System.IO.Compression.ZipArchiveMode]::Create)
+            try {
+                foreach($oldFile in @(Get-ChildItem -LiteralPath $TargetDir -File -ErrorAction SilentlyContinue)){
+                    $entry=$archive.CreateEntry($oldFile.Name,[System.IO.Compression.CompressionLevel]::Fastest)
+                    $es=$entry.Open()
+                    try { $fs=[System.IO.File]::OpenRead($oldFile.FullName); try { $fs.CopyTo($es) } finally { $fs.Dispose() } } finally { $es.Dispose() }
+                }
+            } finally { $archive.Dispose() }
+            $oldTarget=Join-Path $parent ($VariantKey+'.old-'+$stamp)
+            Move-Item -LiteralPath $TargetDir -Destination $oldTarget -Force
+        }
+        New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
+        foreach($src in @(Get-ChildItem -LiteralPath $sourceDir -File)){
+            Copy-Item -LiteralPath $src.FullName -Destination (Join-Path $TargetDir $src.Name) -Force
+        }
+        if($StatusLabel){ $StatusLabel.Text=('Checking the updated '+$VariantKey.ToUpperInvariant()+' engine copy...'); [System.Windows.Forms.Application]::DoEvents() }
+        $version=Get-SgEngineVersionOutput (Join-Path $TargetDir 'sd-cli.exe')
+        if([string]::IsNullOrWhiteSpace($version)){ throw ('The updated '+$VariantKey+' engine did not start. The previous copy will be restored.') }
+        if($oldTarget -and (Test-Path -LiteralPath $oldTarget -PathType Container)){ Remove-Item -LiteralPath $oldTarget -Recurse -Force -ErrorAction SilentlyContinue }
+        if($Log){ [void]$Log.Add(('Updated the '+$VariantKey+' engine copy in '+$TargetDir+': '+$version)); if($backupZip){ [void]$Log.Add(('Backup of the previous '+$VariantKey+' copy: '+$backupZip)) } }
+        return [pscustomobject]@{ Ok=$true; Version=$version; Backup=$backupZip }
+    } catch {
+        $err=$_.Exception.Message
+        try {
+            if(Test-Path -LiteralPath $TargetDir -PathType Container){ Remove-Item -LiteralPath $TargetDir -Recurse -Force -ErrorAction SilentlyContinue }
+            if($oldTarget -and (Test-Path -LiteralPath $oldTarget -PathType Container)){ Move-Item -LiteralPath $oldTarget -Destination $TargetDir -Force }
+        } catch { $err=$err+' The automatic restore also failed: '+$_.Exception.Message }
+        if($Log){ [void]$Log.Add(('ERROR updating the '+$VariantKey+' engine copy: '+$err)) }
+        throw $err
+    } finally {
+        try { if(Test-Path -LiteralPath $tempRoot -PathType Container){ Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue } } catch {}
+    }
+}
+
 function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[string]$Preselect='') {
     # UPDATING THE ENGINE (sd-cli core files) - deliberately separate from the
     # 'Update Sootglass...' header button: Sootglass is only the GUI, while sd-cli.exe
@@ -6234,7 +6334,11 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
     foreach($att in @(1,2)){
         try {
             [System.Net.ServicePointManager]::SecurityProtocol=[System.Net.SecurityProtocolType]::Tls12
-            $rawReleases=Invoke-RestMethod -Uri 'https://api.github.com/repos/leejet/stable-diffusion.cpp/releases?per_page=10' -Method Get -Headers @{Accept='application/vnd.github+json';'User-Agent'='Sootglass-Studio'} -TimeoutSec 15
+            $releaseHeaders=@{Accept='application/vnd.github+json';'User-Agent'='Sootglass-Studio'}
+            # v0.3.56: an optional token avoids GitHub's anonymous per-IP rate
+            # limit. It is sent only to api.github.com and is never logged.
+            if(-not [string]::IsNullOrWhiteSpace([string]$env:GITHUB_TOKEN)){ $releaseHeaders['Authorization']='Bearer '+[string]$env:GITHUB_TOKEN }
+            $rawReleases=Invoke-RestMethod -Uri 'https://api.github.com/repos/leejet/stable-diffusion.cpp/releases?per_page=10' -Method Get -Headers $releaseHeaders -TimeoutSec 15
             [void]$log.Add(('Release feed read via Invoke-RestMethod (attempt '+$att+')'))
             break
         } catch {
@@ -6247,7 +6351,10 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
         try {
             $curlExe=(Get-Command curl.exe -ErrorAction SilentlyContinue).Source
             if($curlExe){
-                $curlOut=& $curlExe -s --max-time 25 -H 'Accept: application/vnd.github+json' -H 'User-Agent: Sootglass-Studio' 'https://api.github.com/repos/leejet/stable-diffusion.cpp/releases?per_page=10'
+                $curlArgs=@('-s','--max-time','25','-H','Accept: application/vnd.github+json','-H','User-Agent: Sootglass-Studio')
+                if(-not [string]::IsNullOrWhiteSpace([string]$env:GITHUB_TOKEN)){ $curlArgs+=@('-H','Authorization: Bearer '+[string]$env:GITHUB_TOKEN) }
+                $curlArgs+='https://api.github.com/repos/leejet/stable-diffusion.cpp/releases?per_page=10'
+                $curlOut=& $curlExe @curlArgs
                 if($curlOut){
                     $rawReleases=($curlOut -join "`n") | ConvertFrom-Json
                     [void]$log.Add('Release feed read via curl.exe fallback')
@@ -6496,7 +6603,15 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
     # v0.3.50: the variant description used a far-too-dim gray (110,124,148)
     # and was unreadable on the dark background - use the standard muted
     # color ($cMuted) like every other caption, with a little more height.
-    $variantDesc=New-Object System.Windows.Forms.Label; $variantDesc.Location=New-Object System.Drawing.Point(306,364); $variantDesc.Size=New-Object System.Drawing.Size(396,48); $variantDesc.ForeColor=$cMuted; $g.Controls.Add($variantDesc)
+    $variantDesc=New-Object System.Windows.Forms.Label; $variantDesc.Location=New-Object System.Drawing.Point(306,364); $variantDesc.Size=New-Object System.Drawing.Size(200,48); $variantDesc.ForeColor=$cMuted; $g.Controls.Add($variantDesc)
+    # v0.3.56: independent side-by-side engine updater. The primary install
+    # button intentionally leaves an already-installed CPU/Vulkan folder alone;
+    # this control refreshes the chosen copy only and never changes the active
+    # backend or EnginePath setting.
+    $copyLabel=New-Object System.Windows.Forms.Label; $copyLabel.Text='UPDATE INSTALLED COPY (keeps active backend)'; $copyLabel.Location=New-Object System.Drawing.Point(520,344); $copyLabel.Size=New-Object System.Drawing.Size(182,20); $copyLabel.ForeColor=$cMuted; $g.Controls.Add($copyLabel)
+    $copyVariant=[System.Windows.Forms.ComboBox]::new(); $copyVariant.DropDownStyle='DropDownList'; $copyVariant.Location=New-Object System.Drawing.Point(520,364); $copyVariant.Size=New-Object System.Drawing.Size(112,26); $copyVariant.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $copyVariant.ForeColor=$cText; [void]$copyVariant.Items.Add('CPU'); [void]$copyVariant.Items.Add('Vulkan'); $copyVariant.SelectedIndex=0; $g.Controls.Add($copyVariant); Set-SgComboTheme $copyVariant $g
+    $copyUpdateBtn=New-Object System.Windows.Forms.Button; $copyUpdateBtn.Text='Update'; $copyUpdateBtn.Location=New-Object System.Drawing.Point(638,362); $copyUpdateBtn.Size=New-Object System.Drawing.Size(64,28); $copyUpdateBtn.FlatStyle='Flat'; $copyUpdateBtn.BackColor=[System.Drawing.Color]::FromArgb(39,51,69); $copyUpdateBtn.ForeColor=$cText; $g.Controls.Add($copyUpdateBtn)
+    $tip.SetToolTip($copyVariant,'Updates only the selected side-by-side engine copy.'+"`r`n"+'The active backend, models and settings stay unchanged.')
     # v0.3.50: 'ALSO MAKE AVAILABLE' is irrelevant until an engine is already
     # installed (a new user has no variants to make extra copies of). Hidden
     # by default; the variant rebuild below turns it on only for updates.
@@ -6791,6 +6906,36 @@ $status.Text='Pick a release above to read its changelog. The engine is backed u
         }
     }
     $pageBtn.Add_Click({ try { Start-Process 'https://github.com/leejet/stable-diffusion.cpp/releases' } catch { [System.Windows.Forms.MessageBox]::Show($g,'The releases page could not be opened. Visit github.com/leejet/stable-diffusion.cpp and open Releases.','Engine update')|Out-Null } })
+    $copyUpdateBtn.Add_Click({
+        if($script:SgEngineUpdateBusy){ return }
+        if($releaseList.SelectedIndex -lt 0){ [System.Windows.Forms.MessageBox]::Show($g,'Select a release first.','Update installed copy')|Out-Null; return }
+        $rel=$listEntries[$releaseList.SelectedIndex]
+        if($null -ne $rel.PSObject.Properties['LocalOnly']){ [System.Windows.Forms.MessageBox]::Show($g,'A locally cached build cannot refresh a different side-by-side copy. Select a published release first.','Update installed copy')|Out-Null; return }
+        $key=[string]$copyVariant.SelectedItem.ToLowerInvariant()
+        $asset=@($rel.assets | Where-Object { if($key -eq 'vulkan'){ [string]$_.name -like '*bin-win-vulkan-x64.zip' } else { [string]$_.name -like '*bin-win-cpu-x64.zip' } } | Select-Object -First 1)
+        if($asset.Count -eq 0){ [System.Windows.Forms.MessageBox]::Show($g,('The selected release does not include a '+$key.ToUpperInvariant()+' package. Choose another release.'),'Update installed copy')|Out-Null; return }
+        $answer=[System.Windows.Forms.MessageBox]::Show($g,('Update the installed '+$key.ToUpperInvariant()+' engine copy to '+$rel.tag_name+'?`r`n`r`nThe active backend and its engine are not changed. Models, outputs and settings are not touched. A compressed backup of the old copy is kept.' -replace '`r`n',[Environment]::NewLine),'Update installed copy',[System.Windows.Forms.MessageBoxButtons]::YesNo,[System.Windows.Forms.MessageBoxIcon]::Question)
+        if($answer -ne [System.Windows.Forms.DialogResult]::Yes){ return }
+        $script:SgEngineUpdateBusy=$true
+        $copyUpdateBtn.Enabled=$false; $copyVariant.Enabled=$false; $releaseList.Enabled=$false; $installBtn.Enabled=$false; $restoreBtn.Enabled=$false; $repairBtn.Enabled=$false
+        try {
+            # The active engine may live in bin (fresh/default install) or in
+            # engines\<variant> (side-by-side install). Resolve the shared
+            # engines root in both cases - never create engines\engines.
+            $engineParent=[System.IO.Path]::GetDirectoryName($engineBin)
+            $engineRoot=if([System.IO.Path]::GetFileName($engineParent).TrimEnd('\') -ieq 'engines'){ $engineParent } else { Join-Path $engineParent 'engines' }
+            $target=Join-Path $engineRoot $key
+            $result=Install-SgEngineVariantPackage $asset[0] $key $target $status $log
+            $status.Text=('Updated the '+$key.ToUpperInvariant()+' engine copy: '+$result.Version)
+            [System.Windows.Forms.MessageBox]::Show($g,('The '+$key.ToUpperInvariant()+' engine copy was updated and verified working.'+"`r`n`r`n"+'Active backend: unchanged'+"`r`n"+'Settings and models: unchanged'),'Installed copy updated',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null
+        } catch {
+            $status.Text=('The '+$key.ToUpperInvariant()+' engine copy update failed: '+$_.Exception.Message)
+            [System.Windows.Forms.MessageBox]::Show($g,('The engine copy was not changed.`r`n`r`n'+$_.Exception.Message),'Installed copy update failed',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning)|Out-Null
+        } finally {
+            $script:SgEngineUpdateBusy=$false
+            $copyUpdateBtn.Enabled=$true; $copyVariant.Enabled=$true; $releaseList.Enabled=$true; $installBtn.Enabled=$true; $restoreBtn.Enabled=$true; $repairBtn.Enabled=$true
+        }
+    })
     $closeBtn.Add_Click({
         if($script:SgEngineUpdateBusy){
             if([System.Windows.Forms.MessageBox]::Show($g,'Cancel the engine update? If engine files were already replaced, the previous engine will be restored from the backup before the dialog returns.','Cancel engine update',[System.Windows.Forms.MessageBoxButtons]::YesNo,[System.Windows.Forms.MessageBoxIcon]::Question) -ne [System.Windows.Forms.DialogResult]::Yes){ return }
@@ -11741,7 +11886,8 @@ $speedScale = 0.0
             # Say which side is incompatible instead of the OOM dialog.
             $sgModelCompat = ''
             if ($exitCode -ne 0 -and $allOutputText -match 'cannot load component from') {
-                if (([string]$job.Engine) -like '*enginesulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model file: its storage format (int8-convrot) is CUDA-specific. Pick the CUDA backend for this model, or install a Vulkan-compatible model variant.' }
+                if (([string]$job.Engine) -like '*engines
+ulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model file: its storage format (int8-convrot) is CUDA-specific. Pick the CUDA backend for this model, or install a Vulkan-compatible model variant.' }
             }
             if ($sgModelCompat) {
                 $memoryDeath = $false

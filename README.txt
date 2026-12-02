@@ -1,4 +1,4 @@
-﻿SOOTGLASS STUDIO (v0.3.55)
+﻿SOOTGLASS STUDIO (v0.3.56)
 ===========================
 Generate images with the open MOSS-Image model on your own computer - with
 one download, one window, and zero command line.
@@ -155,6 +155,12 @@ ____________________________________________________________________________
  GOOD TO KNOW
 ____________________________________________________________________________
 
+ - v0.3.56 independent engine-copy updates: the Engine update dialog now has
+   an "UPDATE INSTALLED COPY" control. Choose CPU or Vulkan and refresh that
+   side-by-side engine copy without changing the active backend, EnginePath,
+   models or other settings. The downloaded package is SHA-256 verified, the
+   new engine is started to confirm it works, and the previous copy is kept
+   as a compressed backup or restored automatically if the update fails.
  - v0.3.55 Vulkan crash guard: the full-BF16 Vulkan path now blocks unsafe
    large exact renders before the engine starts. This prevents a Windows
    access-violation crash (0xC0000005) on a 12 GB card. The quick benchmark
