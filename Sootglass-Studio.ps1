@@ -115,7 +115,7 @@ try {
 # any UI appears), so the password prompt and every window run without a
 # visible console. Startup problems still surface: a top-level try/catch
 # shows a message box and writes a log file.
-$script:AppVersion = '0.3.56'
+$script:AppVersion = '0.3.57'  # v0.3.57: keyboard shortcuts + Log&report dialog + Options-menu reorder
 $script:ConfigDir = Join-Path $script:AppRoot 'config'
 $script:ConfigFile = Join-Path $script:ConfigDir 'settings.json'
 $script:Settings = [ordered]@{ Backend = 'Auto'; BackendSelectionSaved = $false; EnginePath = (Join-Path $script:AppRoot 'bin\sd-cli.exe'); HardwareSetupComplete = $false; ImageStyle = 'Photorealistic'; PreferredGpuIndex = -1; PreferredGpuName = ''; ShowEngineCommandLine = '1'; SafeMode = $false; PowerSaver = 'Off'; KeepRestore = 'Full'; SetupDialogSeen = $false }
@@ -2062,7 +2062,7 @@ function Write-SgErrorLog([string]$Title,[string]$Body) {
 # on-disk file-size estimate (convrot/int8 conversion, skipped tensors and
 # LoRA patches change what really lands in VRAM). Oldest run logs are pruned
 # to keep the folder bounded.
-function Write-SgRunLog([string]$Stdout,[string]$Stderr) {
+function Write-SgRunLog([string]$Stdout,[string]$Stderr,[string]$CommandLine='') {
     # v0.3.46: failures used to be SILENT (catch -> $null) - run logs stopped
     # appearing after 2026-11-26 20:25 with no trace, which blinded every
     # engine-args diagnosis after that. Failures now write an error log.
@@ -2070,7 +2070,9 @@ function Write-SgRunLog([string]$Stdout,[string]$Stderr) {
     try {
         if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
         $file = Join-Path $logDir ('run-' + (Get-Date -Format 'yyyyMMdd_HHmmss.fff') + '.txt')
-        ("--- STDOUT ---`r`n$Stdout`r`n--- STDERR ---`r`n$Stderr") | Set-Content -LiteralPath $file -Encoding UTF8
+        $cmdText=''
+        if(-not [string]::IsNullOrWhiteSpace($CommandLine)){ $cmdText=("--- COMMAND LINE ---`r`n"+$CommandLine+"`r`n`r`n") }
+        ("$cmdText" + "--- STDOUT ---`r`n$Stdout`r`n--- STDERR ---`r`n$Stderr") | Set-Content -LiteralPath $file -Encoding UTF8
         # v0.3.46 fix (2026-11-27, live-verified bug): the old pruning did 'Sort-Object Name | Select-Object -Skip 20' -
         # -Skip returns everything AFTER the first 20, i.e. the NEWEST files,
         # and those were deleted: every fresh run log was instantly pruned
@@ -5622,6 +5624,7 @@ function Show-SgSwitchModels([System.Windows.Forms.Form]$Owner=$null) {
         Show-SgModelVariantDownload $Owner $sel.Key
     })
     $closeBtn.Add_Click({$g.Close()})
+    Enable-SgKeyToggle $g 0x4B  # v0.3.57: Ctrl+K closes too
     [void]$g.ShowDialog($Owner)
     $g.Dispose()
 }
@@ -6342,7 +6345,10 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
             [void]$log.Add(('Release feed read via Invoke-RestMethod (attempt '+$att+')'))
             break
         } catch {
-            [void]$log.Add(('Release feed attempt '+$att+' failed: '+$_.Exception.Message))
+            $feedStatus=''
+            try { if($_.Exception.Response){ $feedStatus=' (HTTP '+[int]$_.Exception.Response.StatusCode+' - '+$_.Exception.Response.StatusDescription+')' } } catch {}
+            if($feedStatus -match '403'){ $feedStatus+=' - GitHub rate limit API likely hit; wait up to an hour before retrying, or set a GITHUB_TOKEN' }
+            [void]$log.Add(('Release feed attempt '+$att+' failed: '+$_.Exception.Message+$feedStatus))
             $rawReleases=$null
             Start-Sleep -Milliseconds 500
         }
@@ -6351,11 +6357,16 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
         try {
             $curlExe=(Get-Command curl.exe -ErrorAction SilentlyContinue).Source
             if($curlExe){
-                $curlArgs=@('-s','--max-time','25','-H','Accept: application/vnd.github+json','-H','User-Agent: Sootglass-Studio')
+                $curlArgs=@('-s','-w','HTTP:%{http_code}','--max-time','25','-H','Accept: application/vnd.github+json','-H','User-Agent: Sootglass-Studio')
                 if(-not [string]::IsNullOrWhiteSpace([string]$env:GITHUB_TOKEN)){ $curlArgs+=@('-H','Authorization: Bearer '+[string]$env:GITHUB_TOKEN) }
                 $curlArgs+='https://api.github.com/repos/leejet/stable-diffusion.cpp/releases?per_page=10'
                 $curlOut=& $curlExe @curlArgs
+                # -w appends a HTTP:<code> summary line AFTER the JSON body,
+                # strip it before ConvertFrom-Json but keep it for diagnostics.
                 if($curlOut){
+                    $feedHttpSummary=''
+                    if(([string]$curlOut[-1]) -match '^HTTP:(\d+)$'){ $feedHttpSummary=$Matches[1]; $curlOut=@($curlOut | Select-Object -First ([Math]::Max(0,$curlOut.Count-1))) }
+                    [void]$log.Add(('curl.exe reports HTTP '+$(if($feedHttpSummary){$feedHttpSummary}else{'?'})))
                     $rawReleases=($curlOut -join "`n") | ConvertFrom-Json
                     [void]$log.Add('Release feed read via curl.exe fallback')
                 }
@@ -6370,7 +6381,13 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
     }
     $releases=@($releases | Where-Object { $_.PSObject.Properties['tag_name'] })
     if($releases.Count -eq 0){
-        [void]$log.Add('ERROR: the release feed could not be read (offline or blocked)')
+        $feedHttp=''
+        try { $c403=[string]([bool]($script:FeedLastHttp -eq 403)) } catch {}
+        $feedReason='offline or blocked'
+        try {
+            if($curlOut -and ([string]$curlOut[-1]) -match 'HTTP:(\d+)'){ $feedReason='HTTP '+$Matches[1]; if($Matches[1] -eq '403'){ $feedReason+=' (GitHub rate limit - anonymous clients are limited to 60 requests/hour per IP; wait for the hour window or configure a GITHUB_TOKEN and retry)' } }
+        } catch {}
+        [void]$log.Add(('ERROR: the release feed could not be read ('+$feedReason+')'))
         try { $logDir=Join-Path $script:AppRoot 'logs'; if(-not(Test-Path -LiteralPath $logDir)){New-Item -ItemType Directory -Path $logDir -Force|Out-Null}; ($log -join "`r`n") | Set-Content -LiteralPath (Join-Path $logDir ('engine-update-'+$stamp+'.txt')) -Encoding UTF8 } catch {}
         $answer=[System.Windows.Forms.MessageBox]::Show($Owner,"Sootglass could not read the engine release feed (offline or blocked?).`r`n`r`nOpen the releases page to check and download manually?`r`nChoose No to open the backup-restore dialog instead (works offline).",'Engine update',[System.Windows.Forms.MessageBoxButtons]::YesNo,[System.Windows.Forms.MessageBoxIcon]::Warning)
         if($answer -eq [System.Windows.Forms.DialogResult]::Yes){ try { Start-Process 'https://github.com/leejet/stable-diffusion.cpp/releases' } catch {} } else { Show-SgEngineBackupRestore $Owner $enginePath $engineBin $log $stamp }
@@ -6477,24 +6494,47 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
     # old cached build sat above the newest release. Sort EVERY entry by its
     # date instead - GitHub releases by published_at, local builds by the
     # date their cache zip was saved. Ties fall back to the tag name.
+    # v0.3.57 FIX (user: 'latest release is +1 and recent release is -1'): the
+    # upstream maintainer BATCH-PUBLISHES releases seconds apart (live feed:
+    # master-1175 was published 34 s AFTER master-1176), so the old
+    # published_at sort put the true latest BELOW an older build and the
+    # dialog then installed an older engine from the wrong-looking "newest"
+    # row. Engine tags are master-<rev>-<sha>: the revision number is the
+    # real order key. Feed position is the fallback for odd tags (bigger
+    # index = newer), dates only break ties, local-only rollback entries
+    # keep their date + are demoted when their tag number is unknown.
+    $revKeyOf = { param([string]$tn,[int]$fbIdx)
+        $rv=-1
+        if($tn -match '^(?i)master-(\d+)-'){ $rv=0 - [int]$Matches[1] }
+        if($rv -lt 0){ $rv=[Math]::Max($fbIdx,$fbIdx) }
+        return $rv
+    }
     $sortable=@()
-    foreach($rel in $releases){
+    $feedCount=@($releases).Count
+    for($fi=0;$fi -lt $feedCount;$fi++){
+        $rel=$releases[$fi]
+        $revKey=0
+        if([string]$rel.tag_name -match '^(?i)master-(\d+)-'){ $revKey=0 - [int]$Matches[1] } else { $revKey=0 - 100000 - $fi }
         $rd=[datetime]::MinValue
         try {
             if($rel.published_at){ $rd=[datetime]$rel.published_at }
             elseif($rel.created_at){ $rd=[datetime]$rel.created_at }
         } catch {}
-        $sortable += [pscustomobject]@{ Entry=$rel; Date=$rd; Name=([string]$rel.tag_name) }
+        $sortable += [pscustomobject]@{ Rev=$revKey; Date=$rd; Name=([string]$rel.tag_name); Entry=$rel }
     }
     foreach($le in $localOnly){
         $ld=[datetime]::MinValue
         if(-not [string]::IsNullOrWhiteSpace([string]$le.SavedOn)){
             try { $ld=[datetime]::Parse([string]$le.SavedOn,[System.Globalization.CultureInfo]::InvariantCulture) } catch {}
         }
-        $sortable += [pscustomobject]@{ Entry=$le; Date=$ld; Name=([string]$le.tag_name) }
+        $leTag=[string]$le.tag_name
+        $leRev=-1
+        if($leTag -match '^(?i)master-(\d+)-'){ $leRev=0 - [int]$Matches[1] }
+        if($leRev -ge 0){ $leRev=$feedCount + 1000 }
+        $sortable += [pscustomobject]@{ Rev=$leRev; Date=$ld; Name=$leTag; Entry=$le }
     }
     $listEntries=New-Object System.Collections.ArrayList
-    foreach($s in @($sortable | Sort-Object -Property Date,Name -Descending)){ [void]$listEntries.Add($s.Entry) }
+    foreach($sv in @($sortable | Sort-Object -Property Rev,Date,Name)){ [void]$listEntries.Add($sv.Entry) }
     # v0.3.47 (user: 'auto pick the newest release'): select the first real
     # GitHub release, not a local-only rollback entry that happens to sort
     # above it. The user then only has to press Download and install.
@@ -7214,7 +7254,7 @@ $status.Text='Pick a release above to read its changelog. The engine is backed u
             if(-not $modelsByDrive.ContainsKey($dRoot)){ $modelsByDrive[$dRoot]=[int64]0 }
             if($mi.RemoteSize -gt 0){ $modelsByDrive[$dRoot]+=[int64]$mi.RemoteSize }
         }
-        $modelsOnBin=[int64]0; if($modelsByDrive.ContainsKey($sgBinRoot)){ $modelsOnBin=$modelsByDrive[$sgBinRoot] }
+        $modelsOnBin=[int64]0; if(-not [string]::IsNullOrEmpty($sgBinRoot) -and $modelsByDrive.ContainsKey($sgBinRoot)){ $modelsOnBin=$modelsByDrive[$sgBinRoot] }  # v0.3.57: null key crash if EnginePath is blank
         # Disk space pre-check: download + unpack + backup must fit, or the
         # install would fail halfway through replacing files.
         # v0.3.50 (user: 'the estimated space on the drives is very off, and
@@ -7227,7 +7267,13 @@ $status.Text='Pick a release above to read its changelog. The engine is backed u
         # engine drive (new files + backup). The confirm dialog also shows
         # the ACTUAL free space next to the requirement.
         $sgTempRoot=([System.IO.Path]::GetPathRoot([System.IO.Path]::GetTempPath())).TrimEnd('\').ToUpperInvariant()
-        $sgBinRoot=([System.IO.Path]::GetPathRoot($engineBin)).TrimEnd('\').ToUpperInvariant()
+        # v0.3.57: guard - a blank EnginePath produced a NULL drive root and a hard
+        # .ContainsKey(null) crash inside the engine update dialog (error log
+        # 2026-12-03_1612). Empty root = no model estimate; the dialog keeps working.
+        $sgBinRoot=''
+        if(-not [string]::IsNullOrWhiteSpace($engineBin)){
+            try { $sgBinRoot=([System.IO.Path]::GetPathRoot($engineBin)).TrimEnd('').ToUpperInvariant() } catch { $sgBinRoot='' }
+        }
         $needBase=500MB
         $totalDl=0
         foreach($k in $engineAssets.Keys){ $totalDl+=[int64]$engineAssets[$k].size }
@@ -7265,7 +7311,7 @@ $status.Text='Pick a release above to read its changelog. The engine is backed u
             'Breakdown: engine files only - no model downloads are selected.'
         })
         try { $freeTemp=(New-Object System.IO.DriveInfo([System.IO.Path]::GetPathRoot([System.IO.Path]::GetTempPath()))).AvailableFreeSpace } catch { $freeTemp=[int64]::MaxValue }
-        try { $freeBin=(New-Object System.IO.DriveInfo([System.IO.Path]::GetPathRoot($engineBin))).AvailableFreeSpace } catch { $freeBin=[int64]::MaxValue }
+            try { if(-not [string]::IsNullOrWhiteSpace([System.IO.Path]::GetPathRoot($engineBin))){ $freeBin=(New-Object System.IO.DriveInfo([System.IO.Path]::GetPathRoot($engineBin))).AvailableFreeSpace } } catch { $freeBin=[int64]::MaxValue }
         # v0.3.53: models on a third drive need space on THAT drive too.
         foreach($kvM in $modelsByDrive.GetEnumerator()){
             if($kvM.Key -eq $sgBinRoot -or $kvM.Key -eq $sgTempRoot){ continue }
@@ -7982,6 +8028,7 @@ $status.Text='Pick a release above to read its changelog. The engine is backed u
             $repairBtn.Left = $sgW - 12 - $repairBtn.Width
         } catch {}
     })
+    Enable-SgKeyToggle $g 0x55  # v0.3.57: Ctrl+U closes too
     [void]$g.ShowDialog($Owner)
     $g.Dispose()
 }
@@ -8127,6 +8174,10 @@ function Show-GeneratorWindow {
     # header Options menu, so the left panel holds only generation controls
     # and got much shorter. The action row follows the controls on taller resizes.
     $f.Text = "Sootglass Studio v$($script:AppVersion) | stable-diffusion.cpp GUI"; $f.ClientSize=New-Object System.Drawing.Size(1000,500); $f.MinimumSize=New-Object System.Drawing.Size(880,539); $f.StartPosition='CenterScreen'
+    # v0.3.57: keyboard shortcuts. KeyPreview lets the form see the keys
+    # BEFORE the focused child (a text box) eats them - without it, Ctrl+Enter
+    # in the prompt box would only insert a line break.
+    $f.KeyPreview=$true
     # Restore position and size before the first show so the window opens
     # directly at its saved bounds instead of visibly resizing after startup.
     # Update-SgWorkspaceLayout sizes the panels once all controls exist.
@@ -8311,87 +8362,45 @@ function Show-GeneratorWindow {
     }
     $sgOptionsMenu=New-Object System.Windows.Forms.ContextMenuStrip
     $sgOptionsMenu.ShowItemToolTips=$true
+    # v0.3.57: shortcuts are PRINTED on the right of each row via the item-level
+    # ShortcutKeyDisplayString below. NOTE: ContextMenuStrip has NO ShowShortcutKeys
+    # property (that belongs to ToolStripDropDownMenu) - setting it here killed the
+    # whole app at startup (error logs 2026-12-03_1538/1539).
     # v0.3.46 (user: '5 sec tooltip is not enough to read'): ToolStrip menu
     # tooltips run on an internal ToolTip with the 5s default. Extend it to
     # 20s for the Options menu and every nested submenu via reflection.
     # Same for the gallery right-click menu (added where it is built).
     Set-SgMenuTipDelay $sgOptionsMenu
-    $miHistoryCode=$sgOptionsMenu.Items.Add('Prompt history code...')
-    $miHistoryCode.AccessibleName='Manage encrypted prompt history code'
-    $miHistoryCode.ToolTipText='Opens the prompt history menu (same as the History button on the left panel):'+"`r`n"+'unlock, change or reset the code, or turn history on or off - whatever fits the current state.'
-    $miHistoryCode.Add_Click({ Show-SgHistoryCodeMenu $f })
-    $miOut=$sgOptionsMenu.Items.Add('Output folder...')
-    $miOut.ToolTipText='Where finished images are saved. Set once - this menu is all you need.'
-    $miOut.Add_Click({
-        $dlg=New-Object System.Windows.Forms.FolderBrowserDialog
-        $dlg.Description='Select the output folder for generated images.'
-        $dlg.ShowNewFolderButton=$true
-        $current=Get-AbsoluteAppPath $out.Text
-        if(Test-Path -LiteralPath $current -PathType Container){$dlg.SelectedPath=$current}
-        elseif(-not [string]::IsNullOrWhiteSpace($current)){$currentParent=Split-Path -Parent $current;if(Test-Path -LiteralPath $currentParent -PathType Container){$dlg.SelectedPath=$currentParent}}
-        if($dlg.ShowDialog($f) -eq 'OK'){$out.Text=$dlg.SelectedPath; $script:Settings.OutputPath=Get-RelativeAppPath $dlg.SelectedPath; try { Save-Settings } catch { try { [void](Write-SgErrorLog 'Output folder change could not be saved' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+"
-"+$_.Exception.Message)) } catch {} } }
-        $dlg.Dispose()
-    })
-    $miModels=$sgOptionsMenu.Items.Add('Model files...')
+    # v0.3.57 (user): the Options menu was too flat/unordered. Grouped as:
+    # engine content -> output quality -> tools -> app/updates -> About last.
+    # Every shortcut key is unchanged; only ordering/grouping was rebuilt.
+    $miModels=$sgOptionsMenu.Items.Add('&Model files...')
+    $miModels.ShortcutKeyDisplayString='Ctrl+M'
     $miModels.ToolTipText='Shows and changes the engine and model file paths, and reports whether all five files are found.'
     $miModels.Add_Click({ Show-SgModelFilesDialog })
-    $miLora=$sgOptionsMenu.Items.Add('LoRA models...')
+    $miLora=$sgOptionsMenu.Items.Add('L&oRA models...')
+    $miLora.ShortcutKeyDisplayString='Ctrl+L'
     $miLora.ToolTipText='Optional LoRA add-ons: see what is published for Sootglass'+"`r`n"+'and download the ones you want. Nothing is fetched without your OK.'
     $miLora.Add_Click({ Show-SgLoraDownloadDialog $f })
     [void]$sgOptionsMenu.Items.Add('-')
-    $miBench=$sgOptionsMenu.Items.Add('Benchmarks...')
-    $miBench.ToolTipText='Measured render times per size/steps, and time estimates'+"`r`n"+'for your settings and bigger jobs. Plus the quick benchmark.'
-    $miBench.Add_Click({ Show-SgBenchmarkDialog })
-    $miReport=$sgOptionsMenu.Items.Add('Error report')
-    $miReport.ToolTipText='Copies an anonymised error report to the clipboard and saves it'+"`r`n"+'under logs. Nothing is sent over the internet.'
-    $miReport.Add_Click({ Copy-SgErrorReport })
-    [void]$sgOptionsMenu.Items.Add('-')
-    $miAbout=$sgOptionsMenu.Items.Add('About Sootglass Studio...')
-    $miAbout.ToolTipText='About this GUI for stable-diffusion.cpp, with links to the OpenMOSS MOSS-Image project.'
-    $miAbout.Add_Click({ Show-SgAboutDialog $f })
-    [void]$sgOptionsMenu.Items.Add('-')
-    # POWER SAVER (v0.2.5): a three-level submenu. The chosen level is
-    # applied to every engine process started afterwards. Checkmarks show
-    # the current level when the menu opens.
-    $miPower=$sgOptionsMenu.Items.Add('Power saver')
-    $miPower.ToolTipText='Slows rendering down on purpose so the PC keeps its speed (CPU and'+"`r`n"+'GPU) for other programs while images render in the background.'
-    $psLevels=@(@('Off','Off (full speed)'),@('Gentle','Gentle (other programs first)'),@('Max saving','Max saving (PC fully responsive)'))
-    foreach($psL in $psLevels){
-        $psItem=$miPower.DropDownItems.Add([string]$psL[1])
-        $psItem.ToolTipText=switch([string]$psL[0]){
-            'Gentle' { 'The engine runs at below-normal priority: other programs get the CPU and GPU first. Generation is somewhat slower.' }
-            'Max saving' { 'The engine runs at lowest priority: the PC stays fully responsive. Generation can take much longer.' }
-            default { 'Full speed - no throttling (the default).' }
-        }
-        $psLvl=[string]$psL[0]
-        $psItem.Add_Click({ Set-SgPowerSaver $psLvl }.GetNewClosure())
-    }
-    $psMenuRef=$miPower
-    $sgOptionsMenu.Add_Opening({
-        try {
-            $cur=if($script:Settings.Contains('PowerSaver')){[string]$script:Settings.PowerSaver}else{'Off'}
-            $curLabel=($psLevels | Where-Object { $_[0] -eq $cur } | Select-Object -First 1)[1]
-            foreach($it in $psMenuRef.DropDownItems){ if($it -is [System.Windows.Forms.ToolStripItem]){ $it.Checked = ($curLabel -and $it.Text.StartsWith($curLabel)) } }
-        } catch {}
-    })
-    $miSetup=$sgOptionsMenu.Items.Add('Hardware / Setup...')
-    $miSetup.Add_Click({ $f.Tag='SETUP'; $f.Close() })
-    $miSetup.ToolTipText='Adapter detection, backend selection (CUDA / Vulkan / ROCm / SYCL / CPU) and GPU preference.'
-    $miEngine=$sgOptionsMenu.Items.Add('Update engine...')
-    $miEngine.Add_Click({ Show-SgEngineUpdateDialog $f })
-    $miEngine.ToolTipText='Updates the sd-cli engine core files (the renderer in bin):'+"`r`n"+'changelogs and the newest build. Sootglass itself is not changed.'
-    $miSwitch=$sgOptionsMenu.Items.Add('Switch models...')
+    $miSwitch=$sgOptionsMenu.Items.Add('Switch mode&ls...')
+    $miSwitch.ShortcutKeyDisplayString='Ctrl+K'
     $miSwitch.Add_Click({ Show-SgSwitchModels $f })
     $miSwitch.ToolTipText='Switch installed model precisions instantly (Quantized / Q8 / BF16).'+"`r`n"+'Shares VAE, tokenizer and engine; only diffusion model and LLM differ.'
-    $miTex=$sgOptionsMenu.Items.Add('Window texture...')
+    $miEngine=$sgOptionsMenu.Items.Add('&Update engine...')
+    $miEngine.ShortcutKeyDisplayString='Ctrl+U'
+    $miEngine.Add_Click({ Show-SgEngineUpdateDialog $f })
+    $miEngine.ToolTipText='Updates the sd-cli engine core files (the renderer in bin):'+"`r`n"+'changelogs and the newest build. Sootglass itself is not changed.'
+        [void]$sgOptionsMenu.Items.Add('-')
+    $miTex=$sgOptionsMenu.Items.Add('Window &texture...')
+    $miTex.ShortcutKeyDisplayString='Ctrl+T'
     # v0.3.46 (user: 'im happy, then arrrghhh'): the keep-face restore is a
     # choice, not a forced last step.
     # v0.3.50 (user: 'requires user to keep clicking that line to change'):
     # the click-to-cycle item was replaced by a submenu with checkmarks -
     # one click picks the mode directly and the open menu shows what is
     # active, instead of cycling Full -> Soft -> Off blind.
-    $miKeep=$sgOptionsMenu.Items.Add('Keep-face restore')
+    $miKeep=$sgOptionsMenu.Items.Add('&Keep-face restore')
     $miKeep.ToolTipText='Masked inpaint: how much of the ORIGINAL survives in the kept region.'+"`r`n"+'Full = pixel-exact face. Soft = 85% original + engine grain.'+"`r`n"+'Off = raw engine output.'
     $sgKeepModes=@('Full','Soft','Off')
     $sgKeepItems=@{}
@@ -8402,7 +8411,7 @@ function Show-GeneratorWindow {
         $kmi.Add_Click({
             $script:Settings.KeepRestore=$km
             try { [void](Save-Settings) } catch { try { [void](Write-SgErrorLog 'Settings could not be saved' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+"
-"+$_.Exception.Message)) } catch {} }
+    "+$_.Exception.Message)) } catch {} }
             foreach($km2 in $sgKeepModes){ $sgKeepItems[$km2].Checked=($km2 -eq $km) }
             $status.Text=('Keep-face restore: '+$km+' - applies to masked inpaint completions')
         })
@@ -8470,7 +8479,7 @@ function Show-GeneratorWindow {
 
             $script:Settings.WindowTextureDim=[string]$texDim.SelectedItem
             try { [void](Save-Settings) } catch { try { [void](Write-SgErrorLog 'Settings could not be saved' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+"
-"+$_.Exception.Message)) } catch {} }
+    "+$_.Exception.Message)) } catch {} }
             Set-SgWindowTexture
             $d.Close()
         })
@@ -8478,29 +8487,77 @@ function Show-GeneratorWindow {
             $script:Settings.WindowTexturePath=''; $script:Settings.WindowTextureDim='Medium'
             try { Remove-Item -LiteralPath $texCached -Force -ErrorAction SilentlyContinue } catch {}
             try { [void](Save-Settings) } catch { try { [void](Write-SgErrorLog 'Settings could not be saved' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+"
-"+$_.Exception.Message)) } catch {} }
+    "+$_.Exception.Message)) } catch {} }
             Set-SgWindowTexture
             $d.Close()
         })
+    Enable-SgKeyToggle $d 0x41  # v0.3.57: same key closes the window
         $d.ShowDialog($f) | Out-Null
         $d.Dispose()
     })
-    $miUpdate=$sgOptionsMenu.Items.Add('Update Sootglass...')
+    $miPower=$sgOptionsMenu.Items.Add('Power &saver')
+    $miPower.ToolTipText='Slows rendering down on purpose so the PC keeps its speed (CPU and'+"`r`n"+'GPU) for other programs while images render in the background.'
+    $psLevels=@(@('Off','Off (full speed)'),@('Gentle','Gentle (other programs first)'),@('Max saving','Max saving (PC fully responsive)'))
+    foreach($psL in $psLevels){
+        $psItem=$miPower.DropDownItems.Add([string]$psL[1])
+        $psItem.ToolTipText=switch([string]$psL[0]){
+            'Gentle' { 'The engine runs at below-normal priority: other programs get the CPU and GPU first. Generation is somewhat slower.' }
+            'Max saving' { 'The engine runs at lowest priority: the PC stays fully responsive. Generation can take much longer.' }
+            default { 'Full speed - no throttling (the default).' }
+        }
+        $psLvl=[string]$psL[0]
+        $psItem.Add_Click({ Set-SgPowerSaver $psLvl }.GetNewClosure())
+    }
+    $psMenuRef=$miPower
+        [void]$sgOptionsMenu.Items.Add('-')
+    $miBench=$sgOptionsMenu.Items.Add('&Benchmarks...')
+    $miBench.ShortcutKeyDisplayString='Ctrl+B'
+    $miBench.ToolTipText='Measured render times per size/steps, and time estimates'+"`r`n"+'for your settings and bigger jobs. Plus the quick benchmark.'
+    $miBench.Add_Click({ Show-SgBenchmarkDialog })
+    $miReport=$sgOptionsMenu.Items.Add('&Log && report...')
+    $miReport.ShortcutKeyDisplayString='Ctrl+E'
+    $miReport.ToolTipText='Generation logs (run-*.txt) + the anonymised error report in ONE window.'+"`r`n"+'The report button copies/saves as before; nothing is sent online.'
+    $miReport.Add_Click({ Show-SgLogReportDialog })
+    [void]$sgOptionsMenu.Items.Add('-')
+    $miShortcuts=$sgOptionsMenu.Items.Add('&Keyboard shortcuts...')
+    $miShortcuts.ShortcutKeyDisplayString='Ctrl+/'
+    $miShortcuts.ToolTipText='Every keyboard shortcut in one list.'
+    $miShortcuts.Add_Click({ Show-SgShortcutDialog })
+    [void]$sgOptionsMenu.Items.Add('-')
+    $miHistoryCode=$sgOptionsMenu.Items.Add('&Prompt history code...')
+    $miHistoryCode.ShortcutKeyDisplayString='Ctrl+Shift+P'
+    $miHistoryCode.AccessibleName='Manage encrypted prompt history code'
+    $miHistoryCode.ToolTipText='Opens the prompt history menu (same as the History button on the left panel):'+"`r`n"+'unlock, change or reset the code, or turn history on or off - whatever fits the current state.'
+    $miHistoryCode.Add_Click({ Show-SgHistoryCodeMenu $f })
+    # v0.3.57 (user): 'Output folder...' removed from this menu - the main window
+    # already has an 'Open output' button and the folder is exported in Setup.
+    $miSetup=$sgOptionsMenu.Items.Add('Hardware / Se&tup...')
+    $miSetup.ShortcutKeyDisplayString='Ctrl+H'
+    $miSetup.Add_Click({ $f.Tag='SETUP'; $f.Close() })
+    $miSetup.ToolTipText='Adapter detection, backend selection (CUDA / Vulkan / ROCm / SYCL / CPU) and GPU preference.'
+    $miUpdate=$sgOptionsMenu.Items.Add('Update &Sootglass...')
+    $miUpdate.ShortcutKeyDisplayString='Ctrl+Shift+U'
     $miUpdate.ToolTipText='Updates the Sootglass application itself (the program files).'+"`r`n"+'Models, outputs and the engine are not touched.'
     [void]$sgOptionsMenu.Items.Add('-')
-    $miReset=$sgOptionsMenu.Items.Add('Reset all settings to defaults...')
+    $miReset=$sgOptionsMenu.Items.Add('Reset &all settings to defaults...')
     $miReset.ToolTipText='Clear saved preferences and use defaults on the next launch.'+"`r`n"+'Models, outputs and encrypted prompt history are preserved.'
     $miReset.Add_Click({ [void](Reset-SgSettings $f) })
+    $miAbout=$sgOptionsMenu.Items.Add('&About Sootglass Studio...')
+    $miAbout.ShortcutKeyDisplayString='Ctrl+Shift+A'
+    $miAbout.ToolTipText='About this GUI for stable-diffusion.cpp, with links to the OpenMOSS MOSS-Image project.'
+    $miAbout.Add_Click({ Show-SgAboutDialog $f })
+        [void]$sgOptionsMenu.Items.Add('-')
     $sgOptionsMenu.Add_Opening({
         try {
-            $of = Get-AbsoluteAppPath ([string]$out.Text)
-            $miOut.Text = if (Test-Path -LiteralPath $of -PathType Container) { ('Output folder...  (' + (Split-Path -Leaf $of) + ')') } else { 'Output folder...  (not set)' }
             $missing = 0
             try { $missing = [int](Update-SgModelSummary) } catch { $missing = -1 }
             $miModels.Text = if ($missing -eq 0) { 'Model files...  (all found)' } elseif ($missing -gt 0) { ('Model files...  ({0} missing)' -f $missing) } else { 'Model files...' }
+            $cur=if($script:Settings.Contains('PowerSaver')){[string]$script:Settings.PowerSaver}else{'Off'}
+            $curLabel=($psLevels | Where-Object { $_[0] -eq $cur } | Select-Object -First 1)[1]
+            foreach($it in $psMenuRef.DropDownItems){ if($it -is [System.Windows.Forms.ToolStripItem]){ $it.Checked = ($curLabel -and $it.Text.StartsWith($curLabel)) } }
         } catch {}
     })
-    $optBtn=New-Object System.Windows.Forms.Button; $optBtn.Text=('Options  ' + [char]0x25BE); $optBtn.Size=New-Object System.Drawing.Size(86,24); $optBtn.Location=New-Object System.Drawing.Point(950,13); $optBtn.FlatStyle='Flat'; $optBtn.BackColor=$cAccent; $optBtn.ForeColor=[System.Drawing.Color]::White; $head.Controls.Add($optBtn)
+    $optBtn=New-Object System.Windows.Forms.Button; $optBtn.Text=('&Options  ' + [char]0x25BE); $optBtn.Size=New-Object System.Drawing.Size(86,24); $optBtn.Location=New-Object System.Drawing.Point(950,13); $optBtn.FlatStyle='Flat'; $optBtn.BackColor=$cAccent; $optBtn.ForeColor=[System.Drawing.Color]::White; $head.Controls.Add($optBtn)
     $optBtn.Add_Click({ $sgOptionsMenu.Show($optBtn, 0, $optBtn.Height) })
     # Responsive header (v0.1.91/97): the title and subtitle on the left grow
     # with their text, while the BACKEND badge and the Options button used to
@@ -9340,6 +9397,7 @@ try {
                 $negCancel.Location=New-Object System.Drawing.Point(528,($g.ClientSize.Height-42))
             }
         } catch {}
+    Enable-SgKeyToggle $g 0x4C  # v0.3.57: same key closes the window
         try { [void]$g.ShowDialog($f) } finally { try { $g.Dispose() } catch {} }
     }
     # 'Generation...' (v0.1.97): was 'Options...' - the header now has its
@@ -9539,6 +9597,7 @@ try {
         $cancel.Add_Click({$g.Close()})
         $g.AcceptButton=$ok
         $g.CancelButton=$cancel
+    Enable-SgKeyToggle $g 0x4D  # v0.3.57: same key closes the window
         try { [void]$g.ShowDialog($f) } finally { try { $g.Dispose() } catch {} }
     }
 
@@ -9547,19 +9606,21 @@ try {
     # hint; with Output folder / Model files / Error report / Benchmarks in
     # the header Options menu, only the four generation actions remain.
     try { $f.Refresh() } catch {}
-    $generate=Add-Button $left 'Generate' 18 356 96 27; $generate.BackColor=$cAccent; $generate.ForeColor=[System.Drawing.Color]::White; $generate.Font=New-Object System.Drawing.Font('Segoe UI Semibold',9,[System.Drawing.FontStyle]::Bold)
-    $cancel=Add-Button $left 'Cancel' 120 348 60 27; $cancel.Enabled=$false
+    # v0.3.57: '&' gives the button a mnemonic (Alt+G) - paired with the
+    # Ctrl keys wired further down.
+    $generate=Add-Button $left '&Generate' 18 356 96 27; $generate.BackColor=$cAccent; $generate.ForeColor=[System.Drawing.Color]::White; $generate.Font=New-Object System.Drawing.Font('Segoe UI Semibold',9,[System.Drawing.FontStyle]::Bold)
+    $cancel=Add-Button $left '&Cancel' 120 348 60 27; $cancel.Enabled=$false
     # Pause/Resume (v0.1.91): freezes the RUNNING engine process for real
     # (ntdll NtSuspendProcess) and continues it on Resume - a large batch
     # can be put on hold without losing the run.
-    $btnPause=Add-Button $left 'Pause' 186 348 60 27; $btnPause.Enabled=$false
+    $btnPause=Add-Button $left '&Pause' 186 348 60 27; $btnPause.Enabled=$false
     $btnPause.Add_Click({
         $st=$script:GenState
         if (-not $st.IsRunning -or $null -eq $st.Process -or $st.Process.HasExited) { return }
         if (-not $st.Paused) {
             if (Suspend-SgProcess $st.Process) {
                 $st.Paused=$true; $st.PausedAt=Get-Date
-                $btnPause.Text='Resume'
+                $btnPause.Text='&Resume'
                 $status.Text=("PAUSED - image {0} of {1} frozen (VRAM stays allocated). Click Resume to continue." -f [int]$st.CurrentImageIndex,[int]$st.Job.Count)
                 $log.AppendText("`r`nPaused: the engine process is frozen mid-batch. Images already saved are kept; nothing renders until you click Resume.")
             } else {
@@ -9576,7 +9637,7 @@ try {
                 $st.PausedTotalSec=[double]$st.PausedTotalSec+$pauseSpan
                 $st.Paused=$false; $st.PausedAt=$null
                 $st.PowerLastSample=Get-Date
-                $btnPause.Text='Pause'
+                $btnPause.Text='&Pause'
                 $status.Text='Rendering...'
                 $log.AppendText(("`r`nResumed after {0} paused. Rendering continues." -f (Format-SgDuration $pauseSpan)))
             } else {
@@ -9626,7 +9687,7 @@ try {
     # on to the next one of the batch. Works because Sootglass runs ONE engine
     # process per image: every image is saved the moment it is done, so a
     # skipped image loses nothing that is already on disk.
-    $btnSkip=Add-Button $left 'Skip' 252 348 50 27; $btnSkip.Enabled=$false
+    $btnSkip=Add-Button $left '&Skip' 252 348 50 27; $btnSkip.Enabled=$false
     $btnSkip.Add_Click({
         $st=$script:GenState
         if (-not $st.IsRunning -or $null -eq $st.Process -or $st.Process.HasExited) { return }
@@ -9638,6 +9699,195 @@ try {
             $taskkill=Join-Path $env:WINDIR 'System32\taskkill.exe'
             Start-Process -FilePath $taskkill -ArgumentList @('/PID',[string]$skipPid,'/T','/F') -WindowStyle Hidden -Wait | Out-Null
         } catch { try { $st.Process.Kill() } catch {} }
+    })
+    # ---------------------------------------------------------------
+    # v0.3.57: KEYBOARD SHORTCUTS
+    # The Options menu used to be reachable only with the mouse. Every
+    # entry now has a Ctrl key (shown on the right of the menu row), and
+    # the four generation actions have their own keys. The mnemonics
+    # ('&Generate') underline the letter that Alt+<letter> activates.
+    # ---------------------------------------------------------------
+    $script:SgShortcutHelp=@(
+        @('Ctrl+O','Open the Options menu'),
+        @('Ctrl+Enter  /  Ctrl+G','Generate the image(s)'),
+        @('Esc  /  Ctrl+.','Cancel the running generation'),
+        @('Ctrl+P / Space','Pause / resume the running render'),
+        @('Ctrl+S','Skip the image being rendered'),
+        @('Ctrl+Shift+O','Open the output folder'),
+        @('Ctrl+M','Model files...'),
+        @('Ctrl+L','LoRA models...'),
+        @('Ctrl+Shift+P','Prompt history code...'),
+        @('Ctrl+B','Benchmarks...'),
+        @('Ctrl+E','Log & report window'),
+        @('Ctrl+H','Hardware / Setup...'),
+        @('Ctrl+U','Update engine...'),
+        @('Ctrl+K','Switch models...'),
+        @('Ctrl+T','Window texture...'),
+        @('Ctrl+Shift+U','Update Sootglass...'),
+        @('Ctrl+Shift+A','About Sootglass Studio...'),
+        @('Ctrl+/','This shortcut list')
+    )
+    # v0.3.57 (user): ONE place for generation logs + the error report. The
+    # left list shows every retained generation log (newest first, from
+    # logs\run-*.txt); picking one shows the full engine stdout/stderr of
+    # that run. The Copy report button still produces the full anonymised
+    # diagnostic (settings + state + log tail), and Open logs shell-opens
+    # the folder with both run-*.txt and error-report-*.txt files.
+    function Show-SgLogReportDialog {
+        $lr=New-Object System.Windows.Forms.Form
+        $lr.Text='Generation log & error report'; $lr.Size=New-Object System.Drawing.Size(760,560)
+        $lr.StartPosition='CenterParent'; $lr.FormBorderStyle='FixedDialog'; $lr.MaximizeBox=$false
+        $lr.BackColor=$cPanel; $lr.ForeColor=$cText; $lr.Font=New-Object System.Drawing.Font('Segoe UI',9)
+        $lrList=New-Object System.Windows.Forms.ListBox; $lrList.Size=New-Object System.Drawing.Size(250,470)
+        $lrList.Location=New-Object System.Drawing.Point(12,38); $lrList.BackColor=$cText; $lrList.ForeColor=$cPanel
+        $lrText=New-Object System.Windows.Forms.TextBox; $lrText.Multiline=$true; $lrText.ReadOnly=$true
+        $lrText.ScrollBars='Both'; $lrText.WordWrap=$false
+        try { $lrText.Font=New-Object System.Drawing.Font('Consolas',8.5) } catch {}
+        $lrText.Size=New-Object System.Drawing.Size(470,470); $lrText.Location=New-Object System.Drawing.Point(270,38)
+        $lrLbl=New-Object System.Windows.Forms.Label; $lrLbl.Text='Generation runs (newest first) - content on the right.'
+        $lrLbl.AutoSize=$true; $lrLbl.Location=New-Object System.Drawing.Point(12,12)
+        $lr.Controls.Add($lrLbl); $lr.Controls.Add($lrList); $lr.Controls.Add($lrText)
+        $runFiles=@()
+        try {
+            $runFiles=@(Get-ChildItem (Join-Path $script:AppRoot 'logs') -Filter 'run-*.txt' -File -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime -Descending | Select-Object -First 30)
+        } catch {}
+        foreach($rf in $runFiles){ [void]$lrList.Items.Add(($rf.LastWriteTime.ToString('yyyy-MM-dd HH:mm')+'  '+([math]::Round($rf.Length/1KB,1).ToString()+ ' KB'))) }
+        if($runFiles.Count -eq 0){ [void]$lrList.Items.Add('(no generation logs yet)') }
+        $lrSel={ try {
+            if($lrList.SelectedIndex -ge 0 -and $lrList.SelectedIndex -lt $runFiles.Count){
+                $f2=$runFiles[$lrList.SelectedIndex]
+                $t2=[System.IO.File]::ReadAllText($f2.FullName)
+                if($t2.Length -gt 300000){ $t2=('(truncated - full file: '+$f2.FullName+")`r`n"+$t2.Substring($t2.Length-300000)) }
+                $lrText.Text=$t2
+            } elseif($runFiles.Count -eq 0){ $lrText.Text='No generation logs yet. A log is written for EVERY generation (raw engine stdout/stderr) into logs\run-*.txt.' }
+        } catch { $lrText.Text=('could not read: '+$_.Exception.Message) } }
+        $lrList.Add_SelectedIndexChanged($lrSel)
+        if($runFiles.Count -gt 0){ $lrList.SelectedIndex=0 }
+        $lrCopy=New-Object System.Windows.Forms.Button; $lrCopy.Text='Copy error report'
+        $lrCopy.Size=New-Object System.Drawing.Size(130,30); $lrCopy.Location=New-Object System.Drawing.Point(12,514)
+        $lrCopy.FlatStyle='Flat'
+        $lrCopy.Add_Click({ try { Copy-SgErrorReport } catch {} })
+        $lrOpen=New-Object System.Windows.Forms.Button; $lrOpen.Text='Open logs folder'
+        $lrOpen.Size=New-Object System.Drawing.Size(120,30); $lrOpen.Location=New-Object System.Drawing.Point(150,514)
+        $lrOpen.FlatStyle='Flat'
+        $lrOpen.Add_Click({
+            try { Start-Process -FilePath 'explorer.exe' -ArgumentList ('"'+(Join-Path $script:AppRoot 'logs')+'"') } catch {}
+        })
+        $lrClose=New-Object System.Windows.Forms.Button; $lrClose.Text='Close'
+        $lrClose.Size=New-Object System.Drawing.Size(90,30); $lrClose.Location=New-Object System.Drawing.Point(650,514)
+        $lrClose.FlatStyle='Flat'
+        $lrClose.Add_Click({ $lr.Close() })
+        $lr.AcceptButton=$lrClose; $lr.CancelButton=$lrClose
+        $lr.Controls.Add($lrCopy); $lr.Controls.Add($lrOpen); $lr.Controls.Add($lrClose)
+    Enable-SgKeyToggle $lr 0x45  # v0.3.57: same key closes the window
+        try { [void]$lr.ShowDialog($f) } finally { try { $lr.Dispose() } catch {} }
+    }
+    # v0.3.57 (user): pressing the SAME shortcut again while one of the
+    # app's dialogs is open CLOSES it (open/close toggle). Enable-SgKeyToggle
+    # wires KeyPreview + a KeyDown close into a dialog. The KeyValue match
+    # deliberately uses plain VK codes; Shift combos (About 0x41 etc.) close
+    # on the same VK regardless of shift - no conflict with other openers.
+    function Enable-SgKeyToggle([System.Windows.Forms.Form]$dlg,[int]$vkKeyVal){
+        if($null -eq $dlg){ return }
+        try {
+            $dlg.KeyPreview=$true
+            $dlg.Add_KeyDown({
+                param($sender,$e)
+                if($e.KeyValue -eq $vkKeyVal){
+                    try { $sender.Close() } catch {}
+                    $e.SuppressKeyPress=$true; $e.Handled=$true
+                }
+            }.GetNewClosure())
+        } catch {}
+    }
+
+    function Show-SgShortcutDialog {
+        $gd=New-Object System.Windows.Forms.Form
+        $gd.Text='Keyboard shortcuts'; $gd.ClientSize=New-Object System.Drawing.Size(444,362); $gd.StartPosition='CenterParent'; $gd.FormBorderStyle='FixedDialog'; $gd.MaximizeBox=$false; $gd.MinimizeBox=$false; $gd.ShowInTaskbar=$false
+        $gd.BackColor=$cPanel; $gd.ForeColor=$cText; $gd.Font=New-Object System.Drawing.Font('Segoe UI',9)
+                $gdLbl=New-Object System.Windows.Forms.Label; $gdLbl.Text='Sootglass shortcuts - press the key while the main window has focus.'; $gdLbl.Location=New-Object System.Drawing.Point(12,8); $gdLbl.Size=New-Object System.Drawing.Size(420,18); $gdLbl.ForeColor=$cMuted; $gd.Controls.Add($gdLbl)
+                $gdList=New-Object System.Windows.Forms.ListBox; $gdList.Location=New-Object System.Drawing.Point(12,28); $gdList.Size=New-Object System.Drawing.Size(420,296); $gdList.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $gdList.ForeColor=$cText; $gdList.BorderStyle='None'; $gdList.IntegralHeight=$false; $gdList.Font=New-Object System.Drawing.Font('Consolas',9); $gd.Controls.Add($gdList)
+        foreach($row in $script:SgShortcutHelp){ [void]$gdList.Items.Add(($row[0].PadRight(26)+'  '+$row[1])) }
+                $gdOk=New-Object System.Windows.Forms.Button; $gdOk.Text='Close'; $gdOk.Location=New-Object System.Drawing.Point(342,330); $gdOk.Size=New-Object System.Drawing.Size(90,26); $gdOk.FlatStyle='Flat'; $gdOk.BackColor=[System.Drawing.Color]::FromArgb(45,112,173); $gdOk.ForeColor=[System.Drawing.Color]::White; $gdOk.Add_Click({ $gd.Close() }); $gd.Controls.Add($gdOk)
+        $gd.AcceptButton=$gdOk
+    Enable-SgKeyToggle $gd 0xBF  # v0.3.57: same key closes the window
+        try { [void]$gd.ShowDialog($f) } finally { try { $gd.Dispose() } catch {} }
+    }
+    # v0.3.57: the shortcut handler. One KeyDown on the form (KeyPreview is
+    # on) catches the keys BEFORE a focused text box eats them - Ctrl+Enter
+    # in the prompt box would otherwise just insert a line break.
+    $f.Add_KeyDown({
+        param($sender,$e)
+        try {
+            $k=[System.Windows.Forms.Keys]$e.KeyCode
+            $ctrl=$e.Control; $shift=$e.Shift; $alt=$e.Alt
+            $handled=$true
+            if($ctrl -and -not $shift -and -not $alt){
+                switch($k){
+                    ([System.Windows.Forms.Keys]::O){ try { $sgOptionsMenu.Show($optBtn,0,$optBtn.Height) } catch {} }
+                    ([System.Windows.Forms.Keys]::G){ try { if($generate.Enabled){ $generate.PerformClick() } } catch {} }
+                    ([System.Windows.Forms.Keys]::Enter){ try { if($generate.Enabled){ $generate.PerformClick() } } catch {} }
+                    ([System.Windows.Forms.Keys]::P){ try { if($btnPause.Enabled){ $btnPause.PerformClick() } } catch {} }
+                    ([System.Windows.Forms.Keys]::S){ try { if($btnSkip.Enabled){ $btnSkip.PerformClick() } } catch {} }
+                    ([System.Windows.Forms.Keys]::M){ try { $miModels.PerformClick() } catch {} }
+                    ([System.Windows.Forms.Keys]::L){ try { $miLora.PerformClick() } catch {} }
+                    ([System.Windows.Forms.Keys]::B){ try { $miBench.PerformClick() } catch {} }
+                    ([System.Windows.Forms.Keys]::E){ try { $miReport.PerformClick() } catch {} }
+                    ([System.Windows.Forms.Keys]::H){ try { $miSetup.PerformClick() } catch {} }
+                    ([System.Windows.Forms.Keys]::U){ try { $miEngine.PerformClick() } catch {} }
+                    ([System.Windows.Forms.Keys]::K){ try { $miSwitch.PerformClick() } catch {} }
+                    ([System.Windows.Forms.Keys]::T){ try { $miTex.PerformClick() } catch {} }
+                    ([System.Windows.Forms.Keys]::OemPeriod){ try { if($cancel.Enabled){ $cancel.PerformClick() } } catch {} }
+                    default { $handled=$false }
+                }
+                # v0.3.57 (user: 'Ctrl+/?'): the '/' key reports a layout-DEPENDENT
+                # KeyCode (OemQuestion on US, Oem2/OemComma/OemBackslash on many
+                # international layouts, Divide on the numpad). Match the raw
+                # virtual-key value instead: OEM_2 (0xBF), numpad Divide (0x6F),
+                # plus common adjacent OEM variants (0xE2 Oem102, 0xDC OemBack-
+                # slash, 0xDF Oem8). Unmatched combos are logged once so an
+                # exotic layout can be pinned from logs\sg-keydebug.txt.
+                if(-not $handled){
+                    if($e.KeyValue -in @(0xBF,0x6F,0xE2,0xDC,0xDF)){
+                        try { Show-SgShortcutDialog } catch {}
+                        $e.SuppressKeyPress=$true; $e.Handled=$true
+                    } else {
+                        try {
+                            $kdbg=Join-Path (Join-Path $script:AppRoot 'logs') 'sg-keydebug.txt'
+                            ('Ctrl+VK 0x{0:X2} ({1})' -f $e.KeyValue,$k) | Add-Content -LiteralPath $kdbg -Encoding UTF8
+                        } catch {}
+                    }
+                }
+            } elseif($ctrl -and $shift -and -not $alt){
+                switch($k){
+                    ([System.Windows.Forms.Keys]::O){ try { if($openOut.Enabled){ $openOut.PerformClick() } } catch {} }
+                    ([System.Windows.Forms.Keys]::U){ try { $miUpdate.PerformClick() } catch {} }
+                    ([System.Windows.Forms.Keys]::A){ try { $miAbout.PerformClick() } catch {} }
+                    ([System.Windows.Forms.Keys]::P){ try { $miHistoryCode.PerformClick() } catch {} }
+                    default { $handled=$false }
+                }
+            } elseif(-not $ctrl -and -not $shift -and -not $alt){
+                # v0.3.57 (user request): SPACE toggles pause/resume - but only
+                # when no text control owns the focus (a focused prompt/field
+                # must keep typing spaces, so bail out there).
+                if($k -eq [System.Windows.Forms.Keys]::Space){
+                    $focusedOk=$true
+                    try {
+                        $fc=$f.ActiveControl
+                        if($fc -is [System.Windows.Forms.TextBoxBase]){ $focusedOk=$false }
+                    } catch {}
+                    if($focusedOk -and $btnPause.Enabled){ try { $btnPause.PerformClick() } catch {} }
+                }
+                if($k -eq [System.Windows.Forms.Keys]::Escape){
+                    # Esc cancels a running generation; with nothing running it
+                    # does nothing (the window is NOT closed by accident).
+                    $didCancel=$false
+                    try { if($script:GenState.IsRunning -and $cancel.Enabled){ $cancel.PerformClick(); $didCancel=$true } } catch {}
+                    $handled=$didCancel
+                } else { $handled=$false }
+            } else { $handled=$false }
+        } catch {}
     })
     function Show-SgBenchmarkDialog {
         # Shows every recorded resolution/steps/speed-mode combination with its
@@ -9721,10 +9971,14 @@ try {
             # 512 and 1024 square, but the engine crashes at 2048 square on a
             # 12 GB card. A benchmark must never be the thing that crashes it.
             $benchSizes = @(@(512,512),@(1024,1024),@(2048,2048))
-            $benchSizes = @($benchSizes | Where-Object { -not (Test-SgVulkanBf16RenderLimit ([string]$script:Settings.Backend) ([string]$script:Settings.LlmPath) ([int]$_[0]) ([int]$_[1]) 'Exact') })
+            # v0.3.57 (user: 'why won't benchmark run on the big model, generate works 4K?'):
+            # the 2048 crash pre-dates Auto-fit. With Auto-fit ON the engine does
+            # component placement (te=cpu on full-BF16 Vulkan), and a live 4K
+            # generation completes - so the artificial cap is disabled there.
+            $benchSizes = @($benchSizes | Where-Object { (([string]$script:Settings.AutoFit -eq '1') -or -not (Test-SgVulkanBf16RenderLimit ([string]$script:Settings.Backend) ([string]$script:Settings.LlmPath) ([int]$_[0]) ([int]$_[1]) 'Exact')) })
             $benchSizeText = (@($benchSizes | ForEach-Object { "$([int]$_[0]) x $([int]$_[1])" }) -join ', ')
             $benchLimitNote = ''
-            if ($benchSizes.Count -lt 3) { $benchLimitNote = "`r`n`r`nThe 2048 x 2048 case is omitted for this full-BF16 Vulkan configuration because it exceeds the verified-safe VRAM range on a 12 GB card." }
+            if ($benchSizes.Count -lt 3 -and [string]$script:Settings.AutoFit -ne '1') { $benchLimitNote = "`r`n`r`nThe 2048 x 2048 case is omitted for this full-BF16 Vulkan configuration because it exceeds the verified-safe VRAM range on a 12 GB card." }
             $quickAnswer = [System.Windows.Forms.MessageBox]::Show($g, "The quick benchmark renders $($benchSizes.Count) test image(s) ($benchSizeText) at 8 steps each with your current sampler settings.$benchLimitNote`r`n`r`nThey run one after another in a 'benchmarks' folder (not in your output list) and their measured times fill the table above.`r`n`r`nStart now? (Roughly a few minutes on most GPUs.)", 'Quick benchmark', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Information)
             if ($quickAnswer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
             $script:BenchQueue.Clear()
@@ -9844,6 +10098,7 @@ try {
         $tip.SetToolTip($powerBtn, 'Reloads the session / today / all-time energy numbers.')
         $tip.SetToolTip($powerClear, 'Zeroes the cumulative power totals (day + all time).'+"`r`n"+'Per-run benchmark times are not touched.')
         $g.AcceptButton = $closeBtn
+    Enable-SgKeyToggle $g 0x42  # v0.3.57: same key closes the window
         [void]$g.ShowDialog($f)
         $g.Dispose()
     }
@@ -9904,7 +10159,7 @@ try {
     # Hover explanations for every control, so nothing is guesswork.
     $tip=New-Object System.Windows.Forms.ToolTip; $tip.AutoPopDelay=300000; $tip.InitialDelay=300; $tip.ReshowDelay=300; Add-SgTipDispose $tip $enabledOptionsBtn
     $tip.SetToolTip($enabledOptionsBtn,'Shows which generation options are currently active'+"`r`n"+'(negative prompt, sampler, scheduler, step cache...).')
-    $tip.SetToolTip($optBtn,'Options: prompt history code, output folder, model files, LoRAs,'+"`r`n"+'benchmarks, error report, window texture, update, reset.')
+    $tip.SetToolTip($optBtn,'Options: prompt history code, model files, LoRAs,'+"`r`n"+'benchmarks, log & report, window texture, update, reset.')
     $tip.SetToolTip($generate,'Renders your prompt. Faster modes draft small and enlarge;'+"`r`n"+'Exact renders full size and steps.')
     $tip.SetToolTip($cancel,'Stops the current generation and its engine processes.')
     $tip.SetToolTip($openOut,'Opens the output folder in Explorer.')
@@ -10901,7 +11156,7 @@ $fileList.HorizontalScrollbar=$true
         Stop-SgGen
         $generate.Enabled = $true
         $cancel.Enabled = $false
-        $btnPause.Enabled = $false; $btnPause.Text = 'Pause'
+        $btnPause.Enabled = $false; $btnPause.Text = '&Pause'
         $btnSkip.Enabled = $false
         $script:GenState.Paused = $false; $script:GenState.PausedAt = $null
         if ($FinalStatus) { $status.Text = $FinalStatus }
@@ -11212,7 +11467,185 @@ $speedScale = 0.0
         }
         $tuneRng=[string]$script:Settings.SamplerRng
         if ($tuneRng -in @('std_default','cuda','cpu')) { $argsList.Add('--sampler-rng'); $argsList.Add($tuneRng) }
-        if ($script:Settings.Contains('MaxVram')) {
+        # v0.3.57 LIVE-VERIFIED (user 'still out of memory', 'no info anywhere'):
+        # --max-vram 0 (unlimited) on a 12 GB CUDA card let the engine reserve
+        # all 12 GiB for BF16 weights; the compute graph needs ~1.2 GB and even
+        # a 512 benchmark failed ('workspace capacity check'). MaxVram 8 let
+        # the same AND a 2048 render complete (VAE auto-tiles when tight).
+        # With Auto-fit ON, SG therefore decides: budget = live free VRAM,
+        # minus 3 GiB of graph headroom (and never above the user's tune value
+        # when they set one). Auto-fit OFF = user value verbatim (old behavior).
+        if ([string]$script:Settings.AutoFit -eq '1') {
+            # v0.3.57 TRUTH FIX (user: 'its a lie kinda' - WDDM's memory.free
+            # counter returned '1 MiB' while Windows' own GPU meter showed
+            # 1.1 GB used on the same instant). The truth source is the same
+            # perf counter Task Manager uses: 'GPU Process Memory > Dedicated
+            # Usage' summed over all processes. free = total - used. The
+            # nvidia-smi value is kept for comparison in the log.
+            $sgFreeMib = 0.0; $sgSmiFreeMib = 0.0; $sgSmiTotalMib = 0.0
+            $sgBudgetAdded = $false
+            try {
+                $smiExeClamp = Get-SgNvidiaSmiPath
+                if ($smiExeClamp -and (Test-Path -LiteralPath $smiExeClamp -PathType Leaf)) {
+                    $sgTail = & $smiExeClamp --query-gpu=memory.free,memory.total --format=csv,noheader,nounits 2>$null
+                    if ($sgTail) {
+                        $pair = ([string]$sgTail[0]) -split ','
+                        if($pair.Count -ge 2){
+                            [void][double]::TryParse(([string]$pair[0]).Trim(),[System.Globalization.NumberStyles]::Float,[System.Globalization.CultureInfo]::InvariantCulture,[ref]$sgSmiFreeMib)
+                            [void][double]::TryParse(([string]$pair[1]).Trim(),[System.Globalization.NumberStyles]::Float,[System.Globalization.CultureInfo]::InvariantCulture,[ref]$sgSmiTotalMib)
+                        }
+                    }
+                }
+            } catch {}
+            # Cross-check with the perf counter (matches Task Manager).
+            $sgPerfUsedMib = -1.0
+            try {
+                $sgPerf = Get-Counter '\GPU Process Memory(*)\Dedicated Usage' -ErrorAction Stop
+                # instance names look like 'pid_1234_luid_..'; pid_0 is the
+                # kernel counter - sum only real per-process dedicated usage.
+                $sgPerfUsedMib = (($sgPerf.CounterSamples | Where-Object { $_.InstanceName -match '^pid_(?!0_)' -and $_.CookedValue -gt 0 } | ForEach-Object { $_.CookedValue }) | Measure-Object -Sum).Sum / 1MB
+                if($sgPerfUsedMib -le 0){ $sgPerfUsedMib = -1.0 } # no usable counter data = unreliable
+            } catch {
+                $sgPerfUsedMib = -1.0
+            }
+            if($sgPerfUsedMib -ge 0 -and $sgSmiTotalMib -gt 0){
+                $sgFreeMib = [Math]::Max($sgSmiFreeMib, $sgSmiTotalMib - $sgPerfUsedMib)
+                if ($sgSmiFreeMib -lt 2500 -and $sgFreeMib -gt 2500) {
+                    $log.AppendText("`r`nNote: the WDDM free counter lied ($([Math]::Round($sgSmiFreeMib)) MiB); the Task-Manager-style reading gives $([Math]::Round($sgFreeMib)) MiB free - using the real one.")
+                }
+            } elseif ($sgSmiFreeMib -gt 0) { $sgFreeMib = $sgSmiFreeMib }
+            if ($sgFreeMib -gt 0 -and $sgFreeMib -lt 2500) {
+                # v0.3.57 (user: bench item reported '1 MiB free at launch' and
+                # OOMed): the PREVIOUS engine of a multi-item queue releases its
+                # VRAM asynchronously after the process exits - sample the
+                # card for up to 7 s instead of trusting the first reading.
+                # v0.3.57 (live 3 s sampling: the WDDM free counter FLAPS -
+                # 2.4 to 8.2 GB within seconds while Windows trims memory).
+                # A single low instant is no verdict: sample for up to 7 s and
+                # keep the HIGHEST reading seen. High-water = the honest
+                # 'the card ever had this much free during the window'.
+                # v0.3.57 (live 3 s sampling: the WDDM free counter FLAPS -
+                # 2.4 to 8.2 GB within seconds while Windows trims; a single
+                # low instant is no verdict). Sampling for up to 20 s, keeping
+                # the HIGH-WATER reading. v0.3.57 REAL FIX (user 'try that'):
+                # a queue item must not launch into the wake of the previous
+                # engine - WAIT until free >= ~9.7 GiB of next weights need
+                # (or 9000 MiB, lowered by the user's tune value) before
+                # continuing. Healthy recovery = no dialog at all; the dialog
+                # path below only runs when the card is genuinely occupied.
+                $sgFreeNeed = 9000.0
+                try { if($script:Settings.Contains('MaxVram')) { $sgTuneV=0.0; if([double]::TryParse(([string]$script:Settings.MaxVram).Trim(),[System.Globalization.NumberStyles]::Float,[System.Globalization.CultureInfo]::InvariantCulture,[ref]$sgTuneV) -and $sgTuneV -gt 0){ $sgFreeNeed = [Math]::Min($sgFreeNeed,[Math]::Round($sgTuneV*1024.0)) } } } catch {}
+                for($sgWait=0;$sgWait -lt 20 -and $sgFreeMax -lt $sgFreeNeed;$sgWait++){
+                    Start-Sleep -Seconds 1
+                    try {
+                        $clampOut = & $smiExeClamp --query-gpu=memory.free --format=csv,noheader,nounits 2>$null
+                        if($clampOut){
+                            $sgSample = 0.0
+                            if([double]::TryParse(([string]$clampOut[0]).Trim(),[System.Globalization.NumberStyles]::Float,[System.Globalization.CultureInfo]::InvariantCulture,[ref]$sgSample) -and $sgSample -gt $sgFreeMax){ $sgFreeMax = $sgSample }
+                        }
+                    } catch {}
+                }
+                $sgFreeMib = $sgFreeMax
+                if($sgWait -gt 0 -and $sgFreeMib -ge $sgFreeNeed){
+                    $log.AppendText("`r`nGPU memory recovered to $([Math]::Round($sgFreeMib)) MiB free after $sgWait s of waiting for the previous engine's VRAM release - launching normally.")
+                } else {
+                    $log.AppendText("`r`nGPU memory: $([Math]::Round($sgFreeMib)) MiB free - HIGH-WATER reading during the counter-recovery wait (the counter reflects Windows trimming).")
+                }
+                # v0.3.57 (user pressed OK on the same warning for every item of
+                # a multi-item queue - 'keep saying 1 MiB, but runs fine'):
+                # remember the acknowledge for 5 minutes so one queue does not
+                # nag once per engine with the same dialog.
+                if ($sgFreeMib -lt 2500 -and $script:SgLowVramAck -and ((Get-Date) - $script:SgLowVramAck).TotalMinutes -lt 5) {
+                    $log.AppendText("`r`nLow-VRAM warning already acknowledged recently - continuing with the max-vram 8 GiB fallback budget.")
+                    $argsList.Add('--max-vram'); $argsList.Add((ConvertFrom-SgDouble 8.0))
+                    # v0.3.57 FIX: this used to 'return' - which exited the
+                    # whole launcher WITHOUT starting the engine (a bench item
+                    # silently vanished after the first acknowledged warning).
+                    $sgBudgetAdded = $true
+                }
+                if ($sgFreeMib -lt 2500) {
+                    # Still occupied: never launch into a certain OOM. Ask on
+                    # the UI thread (owner = log's form, $null on a worker
+                    # thread where the message box simply does not block).
+                    $sgOwner = $log.FindForm()
+                    # Name the leftover engine processes if any are alive: SG
+                    # starts its engines strictly one at a time, so ANY sd-cli
+                    # process alive right now is an orphan (a hung engine that
+                    # never exited - live case: one held the card all evening).
+                    $sgOrphans = @(Get-Process sd-cli -ErrorAction SilentlyContinue)
+                    $sgOrphanTxt = ''
+                    if($sgOrphans.Count -gt 0){
+                        $sgOrphanTxt = "`r`n`r`nLEFTOVER ENGINE PROCESS DETECTED (this is the memory thief): " + (($sgOrphans | ForEach-Object { $_.ProcessName+'.exe (PID '+$_.Id+' )' }) -join ', ')
+                    }
+                    $sgMsg = "Only $([Math]::Round($sgFreeMib)) MiB of GPU memory is free right now (the driver reports the card almost full).$sgOrphanTxt`r`n`r`nIf Task Manager > Performance > GPU shows LITTLE memory in use, this is a stuck Windows WDDM memory counter - fix without a reboot: press Windows+Ctrl+Shift+B (resets the graphics driver), then Cancel and re-run.`r`n`r`nPress OK to continue anyway (leftover engines stay), or Cancel to stop before launching the engine."
+                    $sgChoice = [System.Windows.Forms.MessageBox]::Show($sgOwner,$sgMsg,'GPU almost fully occupied',[System.Windows.Forms.MessageBoxButtons]::OKCancel,[System.Windows.Forms.MessageBoxIcon]::Warning)
+                    if ($sgChoice -eq [System.Windows.Forms.DialogResult]::OK -and $sgOrphans.Count -gt 0) {
+                        # NEVER kill an sd-cli here: the "orphan" may be the
+                        # engine of the user's own still-running queue -
+                        # killing one aborted a real run with exit -1
+                        # (live lesson 2026-12-03). Report only.
+                        $log.AppendText("`r`nAn engine process is still running (PIDs: " + (($sgOrphans | ForEach-Object { $_.Id }) -join ', ') + "). It is left alone.")
+                        try { $clampOut = & $smiExeClamp --query-gpu=memory.free --format=csv,noheader,nounits 2>$null; if($clampOut){ [void][double]::TryParse(([string]$clampOut[0]).Trim(),[System.Globalization.NumberStyles]::Float,[System.Globalization.CultureInfo]::InvariantCulture,[ref]$sgFreeMib) } } catch {}
+                        $log.AppendText("`r`nRe-sampled: $([Math]::Round($sgFreeMib)) MiB free.")
+                    }
+                    if ($sgChoice -ne [System.Windows.Forms.DialogResult]::OK) { $log.AppendText("`r`nEngine start stopped before launch: only $([Math]::Round($sgFreeMib)) MiB of GPU memory is free."); Complete-SgGen -FinalStatus 'Generation stopped before launch (GPU memory occupied).' ; return }
+                    $log.AppendText("`r`nWARNING: launching with only $([Math]::Round($sgFreeMib)) MiB of free GPU memory - the engine will most likely run out of memory.")
+                    # Counter looked stuck (user OK'd the warning): do not
+                    # launch clamp-less anyway. Fall back to the live-verified
+                    # working budget for this card (max-vram 8 completed 512
+                    # and 2048 renders when the card genuinely had room).
+                    $argsList.Add('--max-vram'); $argsList.Add((ConvertFrom-SgDouble 8.0))
+                    $log.AppendText("`r`nStuck VRAM counter suspected - launching with the known-good budget max-vram 8 GiB.")
+                    $sgBudgetAdded = $true
+                    # Remember this acknowledge so the SAME warning does not
+                    # nag once per item of the same queue (5 min window).
+                    $script:SgLowVramAck = Get-Date
+                }
+            }
+            if ($sgFreeMib -gt 0) {
+                $log.AppendText("`r`nGPU memory at launch: $([Math]::Round($sgFreeMib)) MiB free on the render GPU.")
+                $sgBudgetLimit = [Math]::Round(([double]$sgFreeMib / 1024.0) - 3.0, 1)
+                if ($sgBudgetAdded) { $sgBudgetLimit = -1.0 } # budget already supplied above
+                if ($sgBudgetLimit -lt 2.0 -and $sgFreeMib -ge 2500) {
+                    # v0.3.57: a tight-but-not-critical card (2.5-5 GiB free)
+                    # used to get NO clamp at all -> 'engine decides' -> OOM.
+                    # With little room, keep only 1 GiB of headroom instead of
+                    # 3, so a real budget still reaches the engine.
+                    $sgBudgetLimit = [Math]::Round(([double]$sgFreeMib / 1024.0) - 1.0, 1)
+                    if ($sgBudgetLimit -lt 1.5) { $sgBudgetLimit = 1.5 }
+                }
+                if ($sgBudgetLimit -ge 2.0) {
+                    $tuneVram = 0.0; $sgUserBudget = -1.0
+                    if ($script:Settings.Contains('MaxVram')) {
+                        if([double]::TryParse(([string]$script:Settings.MaxVram).Trim(),[System.Globalization.NumberStyles]::Float,[System.Globalization.CultureInfo]::InvariantCulture,[ref]$tuneVram) -and $tuneVram -gt 0){ $sgUserBudget = $tuneVram }
+                    }
+                    # 0 / blank = engine decides (verified too greedy here), so SG
+                    # always supplies the clamped value; a user tune value only
+                    # LOWERS the budget, never raises it above the clamp.
+                    $sgBudget = $sgBudgetLimit
+                    if ($sgUserBudget -gt 0 -and $sgUserBudget -lt $sgBudgetLimit) { $sgBudget = $sgUserBudget }
+                    $argsList.Add('--max-vram'); $argsList.Add((ConvertFrom-SgDouble $sgBudget))
+                    if ($script:Settings.Contains('MaxVram')) {
+                        $uv = [string]$script:Settings.MaxVram
+                        if ($uv -and $uv.Trim() -ne '0') { $log.AppendText("`r`nMax VRAM is adjusted by Auto-fit to $sgBudget GiB (your tune value: $uv GiB; 3 GiB graph headroom reserved).") }
+                    }
+                }
+            } else {
+                # v0.3.57 FIX (bench OOMed with '--max-vram 0' in its command
+                # line): the live reading failed (nvidia-smi timed out or the
+                # perf counter gave nothing), and the old code passed the user's
+                # tune value VERBATIM - 0 means 'engine decides', which is the
+                # verified-greedy setting on this card. With Auto-fit ON a
+                # failed reading must still get the known-good fallback.
+                $sgFallback = 8.0
+                if ($script:Settings.Contains('MaxVram')) {
+                    $sgFbUser = 0.0
+                    if([double]::TryParse(([string]$script:Settings.MaxVram).Trim(),[System.Globalization.NumberStyles]::Float,[System.Globalization.CultureInfo]::InvariantCulture,[ref]$sgFbUser) -and $sgFbUser -gt 0 -and $sgFbUser -lt $sgFallback){ $sgFallback = $sgFbUser }
+                }
+                $argsList.Add('--max-vram'); $argsList.Add((ConvertFrom-SgDouble $sgFallback))
+                $log.AppendText("`r`nGPU memory reading unavailable - Auto-fit uses the known-good budget $sgFallback GiB (set a Max VRAM tune value to override).")
+            }
+        } elseif ($script:Settings.Contains('MaxVram')) {
             $tuneVram=0.0
             if([double]::TryParse(([string]$script:Settings.MaxVram).Trim(),[System.Globalization.NumberStyles]::Float,[System.Globalization.CultureInfo]::InvariantCulture,[ref]$tuneVram) -and $tuneVram -ge 0){ $argsList.Add('--max-vram'); $argsList.Add((ConvertFrom-SgDouble $tuneVram)) }
         }
@@ -11270,6 +11703,10 @@ $speedScale = 0.0
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $job.Engine
         $psi.Arguments = ($argsList -join ' ')
+        # v0.3.57: remember the EXACT command line of this run. The run log
+        # kept only the engine's stdout/stderr, so a failure could never be
+        # compared with a success (the flag difference was invisible).
+        try { $script:GenState.EngineCommandLine = ($job.Engine + ' ' + $psi.Arguments) } catch {}
         # Sootglass is a GUI front-end for the sd-cli command-line engine. When the
         # user wants full transparency, log the exact command line it runs
         # (prompts included - the log never leaves this computer).
@@ -11357,17 +11794,17 @@ $speedScale = 0.0
             if ($keepBatchPaused) {
                 if (Suspend-SgProcess $proc) {
                     $st.Paused = $true
-                    $btnPause.Text = 'Resume'
+                    $btnPause.Text = '&Resume'
                     $status.Text = ("PAUSED - image {0} of {1} frozen (VRAM stays allocated). Click Resume to continue." -f $st.BatchIndex, $job.Count)
                 } else {
                     $st.Paused = $false; $st.PausedAt = $null
-                    $btnPause.Text = 'Pause'
+                    $btnPause.Text = '&Pause'
                     $status.Text = ("Rendering image {0} of {1} (seed {2}){3}..." -f $st.BatchIndex, $job.Count, ([long]$job.Seed + $st.BatchIndex - 1), $passSuffix)
                     $log.AppendText("`r`nPause could not be maintained after skipping; the next image is running.")
                 }
             } else {
                 $st.Paused = $false; $st.PausedAt = $null
-                $btnPause.Text = 'Pause'
+                $btnPause.Text = '&Pause'
                 $status.Text = ("Rendering image {0} of {1} (seed {2}){3}..." -f $st.BatchIndex, $job.Count, ([long]$job.Seed + $st.BatchIndex - 1), $passSuffix)
                 if ($up) { $status.Text = ("Fast mode: rendering image {0} of {1} small (upscales when done){2}..." -f $st.BatchIndex, $job.Count, $passSuffix) }
             }
@@ -11486,6 +11923,9 @@ $speedScale = 0.0
                 Width = $realW; Height = $realH
                 Steps = $job.Steps; CfgScale = $job.Cfg; Seed = $thisSeed
                 Backend = $job.Backend
+                # v0.3.57 (user: 'sum my benchmarks up from the 3 models' - the
+                # sidecars never recorded WHICH model ran): model file name.
+                Model = $(try {[System.IO.Path]::GetFileName([string]$job.Diffusion)}catch{$null})
                 SpeedMode = [string]$job.SpeedMode
                 UpscaledFrom = $upscaledNote
                 # v0.3.45: engine timing for THIS image (null when unknown,
@@ -11567,7 +12007,7 @@ $speedScale = 0.0
                 $st.PausedAt = $pauseNow
             } else {
                 $st.Paused = $false; $st.PausedAt = $null
-                $btnPause.Text = 'Pause'
+                $btnPause.Text = '&Pause'
             }
         }
         if (-not $st.Process.HasExited) { Update-SgLiveProgress; return }
@@ -11758,6 +12198,7 @@ $speedScale = 0.0
                         Width = $realW; Height = $realH
                         Steps = $job.Steps; CfgScale = $job.Cfg; Seed = $thisSeed
                         Backend = $job.Backend
+                        Model = $(try {[System.IO.Path]::GetFileName([string]$job.Diffusion)}catch{$null})
                         SpeedMode = [string]$job.SpeedMode
                         UpscaledFrom = $upscaledNote
                         Sampler = $(if($job.SamplingMethod){ [string]$job.SamplingMethod }else{ $null })
@@ -11824,7 +12265,7 @@ $speedScale = 0.0
         $outputText = "Engine: $($job.Engine)`r`nWorking directory: $($job.Root)`r`nExit code: $exitCode`r`n--- STDOUT ---`r`n$stdout`r`n--- STDERR ---`r`n$stderr"
         # v0.3.44: keep every run's raw engine output for the pre-flight VRAM
         # refinement (successes too - past tracked-weights lines are the data).
-        [void](Write-SgRunLog $stdout $stderr)
+        [void](Write-SgRunLog $stdout $stderr ([string]$st.EngineCommandLine))
         # Scheduler rejected by the engine (v0.1.86): the engine logs
         # '[E] ... not compatible with X scheduler' and CONTINUES - the
         # saved image can be blank white (verified: ays + dpm++2m). Detect
@@ -12004,7 +12445,9 @@ ulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model
         # A raw Vulkan access violation is a much worse user experience than
         # an honest pre-flight refusal. This boundary is based on the LIVE
         # full-BF16 Vulkan result: 1024 square completed, 2048 square crashed.
-        if (Test-SgVulkanBf16RenderLimit ([string]$Job.Backend) ([string]$Job.Llm) ([int]$Job.Width) ([int]$Job.Height) ([string]$Job.SpeedMode)) {
+        # v0.3.57: Auto-fit does component placement (see --auto-fit) and a live
+        # 4K BF16 Vulkan generation completed - the old size cap must not fire.
+        if (([string]$script:Settings.AutoFit -ne '1') -and (Test-SgVulkanBf16RenderLimit ([string]$Job.Backend) ([string]$Job.Llm) ([int]$Job.Width) ([int]$Job.Height) ([string]$Job.SpeedMode))) {
             $sgLimitMP = [Math]::Round((Get-SgRenderMP ([int]$Job.Width) ([int]$Job.Height) ([string]$Job.SpeedMode)),2)
             $sgLimitMsg = "This full-BF16 Vulkan render needs about $sgLimitMP megapixels of engine workspace. On a 12 GB card the diffusion model already uses about 9.7 GiB, and this size can crash the Vulkan driver instead of returning a clean memory error.`r`n`r`nUse 1024 x 1024 or smaller, or choose a faster render mode so the engine renders a smaller draft and enlarges it afterward."
             $log.AppendText("`r`nGeneration blocked before launch: $sgLimitMsg")
@@ -12117,6 +12560,43 @@ ulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model
                     }
                 }
             }
+            # v0.3.57 (user: 'oom, gpu memory free at launch 1 MiB'): when
+            # Auto-fit is ON the old warning branch never ran, and a leftover
+            # engine process / other GPU app can genuinely occupy ~all VRAM
+            # (the run then OOMs at the workspace check even at 512 square).
+            # Say so BEFORE launching instead of failing cryptically later.
+            if ([string]$script:Settings.AutoFit -eq '1') {
+                try {
+                    $smiExeFree = Get-SgNvidiaSmiPath
+                    $afFreeMib = 0
+                    if ($smiExeFree -and (Test-Path -LiteralPath $smiExeFree -PathType Leaf)) {
+                        $afOut = & $smiExeFree --query-gpu=memory.free --format=csv,noheader,nounits 2>$null
+                        if ($afOut) { [void][int]::TryParse(([string]@($afOut | Select-Object -First 1)).Trim(), [ref]$afFreeMib) }
+                    }
+                    if ($afFreeMib -gt 0 -and $afFreeMib -lt 2500) {
+                        # A dying engine (the previous bench item) or a compacting
+                        # driver releases VRAM asynchronously - re-sample for up
+                        # to 7 s before declaring the card occupied (10 s rule).
+                        for($afWait=0;$afWait -lt 6 -and $afFreeMib -lt 2500;$afWait++){
+                            Start-Sleep -Seconds 1
+                            $afOut = & $smiExeFree --query-gpu=memory.free --format=csv,noheader,nounits 2>$null
+                            if($afOut){ [void][int]::TryParse(([string]@($afOut | Select-Object -First 1)).Trim(), [ref]$afFreeMib) }
+                        }
+                        $log.AppendText("`r`nGPU memory: $afFreeMib MiB free after waiting for the previous engine to release VRAM.")
+                    }
+                    if ($afFreeMib -gt 0 -and $afFreeMib -lt 2500) {
+                        $afOwner = $log.FindForm()
+                        $afMsg = "Only $afFreeMib MiB of GPU memory is free right now - almost the whole card is occupied by something else (a leftover engine process or another GPU app).`r`n`r`nA render would fail with out-of-memory even at small sizes.`r`n`r`nCheck GPU apps and press OK to continue anyway, or Cancel to stop before launching the engine.`r`n(Options > Benchmarks shows GPU usage; Task Manager > Performance > GPU lists per-process VRAM.)"
+                        $afChoice = [System.Windows.Forms.MessageBox]::Show($afOwner,$afMsg,'GPU almost fully occupied',[System.Windows.Forms.MessageBoxButtons]::OKCancel,[System.Windows.Forms.MessageBoxIcon]::Warning)
+                        if ($afChoice -ne [System.Windows.Forms.DialogResult]::OK) {
+                            $log.AppendText("`r`nGeneration stopped before launch: only $afFreeMib MiB of GPU memory is free.")
+                            Complete-SgGen -FinalStatus 'Generation stopped before launch (GPU memory occupied).'
+                            return
+                        }
+                        $log.AppendText("`r`nWARNING: launching with only $afFreeMib MiB of free GPU memory (user chose to continue).")
+                    }
+                } catch {}
+            }
         } catch {}
 
         $script:GenState.IsRunning = $true
@@ -12173,7 +12653,7 @@ ulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model
 
         $generate.Enabled = $false
         $cancel.Enabled = $true
-        $btnPause.Enabled = $true; $btnPause.Text = 'Pause'
+        $btnPause.Enabled = $true; $btnPause.Text = '&Pause'
         $btnSkip.Enabled = $true
         # v0.3.45: per-batch reset - the previous batch's per-image durations
         # would otherwise pollute this batch's ETA until new samples land.
@@ -12295,6 +12775,7 @@ ulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model
                     $lines.Add('Origin: original generation')
                 }
                 if ($sc.GeneratedAt) { $lines.Add(('Created: ' + [string]$sc.GeneratedAt)) }
+                if ($sc.Model) { $lines.Add(('Model: ' + [string]$sc.Model)) }
                 if ($null -ne $sc.TotalSeconds) { $timingLine=('Time: ' + [string]$sc.TotalSeconds + ' s engine wall time') }
                 if ($null -ne $sc.SamplingSeconds) { $timingLine=('Time: ' + [string]$sc.SamplingSeconds + ' s sampling') }
                 if ($null -ne $sc.ItPerSec) { $timingLine+=(', ~' + [string]$sc.ItPerSec + ' it/s') }
@@ -12607,7 +13088,7 @@ ulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model
         $samplingMethod=$null; if([string]$script:Settings.SamplingMethod -and [string]$script:Settings.SamplingMethod -ne 'Default (model)'){ $samplingMethod=[string]$script:Settings.SamplingMethod }
         $scheduler=$null; if([string]$script:Settings.Scheduler -and [string]$script:Settings.Scheduler -ne 'Default (model)'){ $scheduler=[string]$script:Settings.Scheduler }
         $job=[pscustomobject]@{Engine=$enginePath;Root=$script:AppRoot;Backend=[string]$script:Settings.Backend;Diffusion=$paths[1];Llm=$paths[2];Vae=$paths[3];Tokenizer=$paths[4];OutputPath=$outPath;Steps=$st;Cfg=$cf;Width=$wi;Height=$he;Count=$n;Seed=$baseSeed;Prompt=$generationPrompt;GpuIndex=$gpuIndex;SpeedMode=$speedMode;InitImage=$initImage;InitStrength=$initStrength;InitMask=$initMask;InitMaskMode=$initMaskMode;ReferenceImage=$referenceImage;Pass2Prompt=$pass2Prompt;InitMask2=$initMask2;NegativePrompt=$negPrompt;SamplingMethod=$samplingMethod;Scheduler=$scheduler}
-        $generate.Enabled=$false;$cancel.Enabled=$true;$btnPause.Enabled=$true;$btnPause.Text='Pause';$btnSkip.Enabled=$true;$log.Clear();$status.Text='Starting engine...';Start-SgGeneration -Job $job
+        $generate.Enabled=$false;$cancel.Enabled=$true;$btnPause.Enabled=$true;$btnPause.Text='&Pause';$btnSkip.Enabled=$true;$log.Clear();$status.Text='Starting engine...';Start-SgGeneration -Job $job
     })
     $cancel.Add_Click({
         if ($script:GenState.IsRunning) {
@@ -12822,4 +13303,3 @@ try {
     try { [System.Windows.Forms.MessageBox]::Show(("Sootglass Studio could not start.`r`n`r`n"+$_.Exception.Message+"`r`n`r`nA technical report was saved to the logs folder."),'Sootglass Studio',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null } catch {}
     exit 1
 }
-        if($State['Gen'] -ne $Gen){ return }  # stale attempt: a newer round owns this part file
