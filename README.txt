@@ -1,4 +1,4 @@
-﻿SOOTGLASS STUDIO (v0.3.56)
+﻿SOOTGLASS STUDIO (v0.3.57)
 ===========================
 Generate images with the open MOSS-Image model on your own computer - with
 one download, one window, and zero command line.
@@ -59,12 +59,14 @@ installing an app - and as private as keeping a diary.
    benchmarked, so Sootglass can tell you how long the next batch will take
    before you press the button.
 
- * MEASURED, NOT GUESSED
+ * MEASURED, NOT GUESSED - WITH THE RIGHT MEASUREMENT
    The Benchmarks dialog records real seconds per image for every size,
-   speed mode and step count you have run - and estimates the combinations
-   you have not. It also tracks GPU power and energy: session, day and
-   all-time totals, measured via nvidia-smi where available instead of
-   guessing from a rated wattage.
+   speed mode, step count AND model pair you have run - and estimates the
+   combinations you have not, from a run made with the same pair. An
+   estimate never borrows a number measured with a different precision, a
+   different backend or a different sampler without saying so. It also
+   tracks GPU power and energy: session, day and all-time totals, measured
+   via nvidia-smi where available instead of guessing from a rated wattage.
 
  * LoRAs WITHOUT THE RITUAL
    Drop .safetensors files into models\loras (or fetch the official
@@ -84,11 +86,18 @@ installing an app - and as private as keeping a diary.
    draft' tick renders a smaller copy first (about 1.9x faster) when speed
    matters more than background fidelity.
 
- * PRECISIONS THAT SWITCH INSTANTLY
+ * PRECISIONS THAT SWITCH INSTANTLY - AND EVERYTHING KNOWS WHICH ONE
    Quantized (~11 GB), high-quality Q8 (~15 GB) or full 16-bit BF16
    (~28 GB): switching between installed variants is instant and shares the
    VAE, tokenizer and engine. Missing files download through the same
    dialog - models only, engine and graphics runtime untouched.
+   The precision is not a secret anymore. Every picture you make is named
+   for it (Sootglass_20261203_231341_020_q8_01.png), its sidecar records
+   it, the Benchmarks table keeps one row per model pair instead of
+   averaging a Q4 run with a BF16 one, and the time estimate only answers
+   from a measurement made with the same pair. A switch made here is
+   remembered: it cannot be silently undone by a second, older copy of
+   Sootglass that still had the old model open.
 
  * PRIVATE BY DESIGN
    Prompts are never sent anywhere. Failed runs are logged locally; the
@@ -155,6 +164,23 @@ ____________________________________________________________________________
  GOOD TO KNOW
 ____________________________________________________________________________
 
+ - v0.3.57: everything knows which precision made an image. A deliberate
+   Q8 switch can no longer be undone by a second, older copy of Sootglass
+   (the model pair is merged on save instead of overwritten), the model
+   files you type in by hand are applied to the settings too, and the
+   settings save is serialized so two copies cannot clobber each other.
+   File names carry the precision (q4 / q8 / q16), sidecars record the
+   diffusion model, the LLM, the precision and the measured time, the
+   Benchmarks table keeps one row per model pair, and the time estimate
+   prefers a measurement from the same model pair, backend and sampler.
+   Sidecars are written atomically, so a crash can no longer leave a
+   half-written metadata file. The image info panel shows the wall time
+   AND the sampling time. The old key-debug logger (which wrote to disk on
+   every keypress) is gone.
+ - v0.3.57 keyboard shortcuts: Ctrl+G or Ctrl+Enter generates, Esc or
+   Ctrl+. cancels, Ctrl+P or Space pauses, Ctrl+S skips, Ctrl+O opens the
+   Options menu, Ctrl+/ shows the full shortcut list. Every dialog a
+   shortcut opens closes with the same key.
  - v0.3.56 independent engine-copy updates: the Engine update dialog now has
    an "UPDATE INSTALLED COPY" control. Choose CPU or Vulkan and refresh that
    side-by-side engine copy without changing the active backend, EnginePath,

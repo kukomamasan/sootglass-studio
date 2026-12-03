@@ -120,6 +120,12 @@ $script:ConfigDir = Join-Path $script:AppRoot 'config'
 $script:ConfigFile = Join-Path $script:ConfigDir 'settings.json'
 $script:Settings = [ordered]@{ Backend = 'Auto'; BackendSelectionSaved = $false; EnginePath = (Join-Path $script:AppRoot 'bin\sd-cli.exe'); HardwareSetupComplete = $false; ImageStyle = 'Photorealistic'; PreferredGpuIndex = -1; PreferredGpuName = ''; ShowEngineCommandLine = '1'; SafeMode = $false; PowerSaver = 'Off'; KeepRestore = 'Full'; SetupDialogSeen = $false }
 $script:HistoryPassphrase = $null
+# v0.3.57: model-pair merge state for Save-Settings (see the function).
+# SgModelPairTouched = this instance changed the model pair on purpose.
+# SgLoadedLlmPath / SgLoadedDiffusionPath = the pair this instance started with.
+$script:SgModelPairTouched = $false
+$script:SgLoadedLlmPath = ''
+$script:SgLoadedDiffusionPath = ''
 # POWER SAVER (v0.2.5): top-level setter because menu click handlers run in
 # closures where '$script:' may not reach the app scope (same rule the GPU
 # scan follows with Set-SgInventory).
@@ -646,6 +652,13 @@ function Load-Settings {
             if (($saved.PSObject.Properties.Name -notcontains 'BackendSelectionSaved' -or -not [bool]$saved.BackendSelectionSaved) -and [string]$script:Settings.Backend -eq 'CPU') {
                 $script:Settings.Backend = 'Auto'
             }
+            # v0.3.57 (user: 'I did switch to q8, and now its switched to q4 again'):
+            # remember WHICH model pair this instance started with. Save-Settings
+            # uses it to tell "this instance never changed the model" from "the
+            # user switched models HERE", so a stale second instance can never
+            # overwrite a switch made in a newer one (last-writer-wins bug).
+            $script:SgLoadedLlmPath = [string]$script:Settings['LlmPath']
+            $script:SgLoadedDiffusionPath = [string]$script:Settings['DiffusionModelPath']
         } catch {
             # v0.3.52 (user: 'no code prompt after restart - not every time'):
             # an unreadable settings file used to only Write-Warning (into a
@@ -661,6 +674,34 @@ function Load-Settings {
 }
 function Save-Settings {
     if (-not (Test-Path -LiteralPath $script:ConfigDir)) { New-Item -ItemType Directory -Path $script:ConfigDir -Force | Out-Null }
+    # v0.3.57 (user: 'it switched back to q4 on its own'): two instances of the
+    # app can exist for a while (the single-instance mutex only covers the
+    # moment of launch). Each keeps its own in-memory copy of the settings and
+    # Save-Settings writes the WHOLE file - so the older instance, still
+    # holding Q4, stamped Q4 over the Q8 the user had just selected in the
+    # newer one (observed 2026-12-03: settings.json rewritten at 20:59:07 and
+    # the next generation ran Q4 again).
+    # Merge instead of clobber: if the model pair on disk is DIFFERENT from
+    # the one this instance started with, another instance changed it. When
+    # this instance did not touch the model itself, the newer on-disk pair
+    # wins - the user's switch survives. A change made in THIS instance
+    # ($script:SgModelPairTouched) still wins over the disk.
+    # v0.3.57 (night audit MED): the merge read the file and the write
+    # below are two separate steps - two instances could both read the old
+    # pair and then both write, the later write erasing the earlier one's
+    # change. Hold a named mutex across the whole read-merge-write.
+    $sgSaveMutex=$null; $sgSaveHeld=$false
+    try { $sgSaveMutex=New-Object System.Threading.Mutex($false,'Global\SootglassStudio-SettingsSave'); $sgSaveHeld=$sgSaveMutex.WaitOne(15000) } catch { $sgSaveMutex=$null; $sgSaveHeld=$false }
+    try {
+        if ((-not $script:SgModelPairTouched) -and (Test-Path -LiteralPath $script:ConfigFile)) {
+            $sgDisk = Get-Content -LiteralPath $script:ConfigFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            $diskLlm = [string]$sgDisk.LlmPath; $diskDiff = [string]$sgDisk.DiffusionModelPath
+            $myLlm = [string]$script:Settings['LlmPath']; $myDiff = [string]$script:Settings['DiffusionModelPath']
+            $loadedLlm = [string]$script:SgLoadedLlmPath; $loadedDiff = [string]$script:SgLoadedDiffusionPath
+            if ($diskLlm -and ($diskLlm -ne $myLlm) -and ($myLlm -eq $loadedLlm)) { $script:Settings['LlmPath'] = $diskLlm }
+            if ($diskDiff -and ($diskDiff -ne $myDiff) -and ($myDiff -eq $loadedDiff)) { $script:Settings['DiffusionModelPath'] = $diskDiff }
+        }
+    } catch {}
     $persist = [ordered]@{}
     foreach ($key in $script:Settings.Keys) { if ($key -ne 'PromptHistory') { $persist[$key] = $script:Settings[$key] } }
     $persist.PromptHistoryEnabled=[bool]$script:HistoryEnabled
@@ -713,6 +754,13 @@ function Save-Settings {
     }
     $tmpCfg=Join-Path $script:ConfigDir ('settings.json.new-'+[guid]::NewGuid().ToString('N'))
     try { $persist | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $tmpCfg -Encoding UTF8 -ErrorAction Stop; Move-Item -LiteralPath $tmpCfg -Destination $script:ConfigFile -Force -ErrorAction Stop } catch { try { Remove-Item -LiteralPath $tmpCfg -Force -ErrorAction SilentlyContinue } catch {}; throw }
+    finally { if($sgSaveMutex){ try { if($sgSaveHeld){ $sgSaveMutex.ReleaseMutex() } } catch {}; try { $sgSaveMutex.Dispose() } catch {} } }
+    # v0.3.57: this save is now the baseline for this instance. Without this the
+    # instance would keep claiming the model pair for ever and would clobber a
+    # NEWER instance's switch on the next save (the exact bug being fixed).
+    $script:SgLoadedLlmPath = [string]$script:Settings['LlmPath']
+    $script:SgLoadedDiffusionPath = [string]$script:Settings['DiffusionModelPath']
+    $script:SgModelPairTouched = $false
     return $true
 }
 
@@ -1733,12 +1781,35 @@ function Get-SgRenderMP([int]$W,[int]$H,[string]$SpeedMode) {
     return (([double]$W * [double]$H) / 1000000.0)
 }
 
+function Get-SgModelSignature([string]$DiffusionPath, [string]$LlmPath, [switch]$NoSettingsFallback) {
+    # v0.3.57: benchmark rows are only comparable when the SAME model pair
+    # produced them. The three Switch-models precisions share the VAE,
+    # tokenizer and engine, but their time per image is NOT the same thing:
+    # measured today on the RTX 3080 Ti, 512x512 took 28.6 s total with the
+    # full BF16 pair, 15.6 s with int8+Q8 and 8.3-9.1 s with int8+Q4 - so a
+    # table or estimate that mixes them is meaningless (and it did mix).
+    # Returns @{ Key = unique lowercase pair id for matching; Short = compact
+    # label for display; Model/Llm = file names as recorded }.
+    $dLeaf = try { [System.IO.Path]::GetFileName([string]$DiffusionPath) } catch { '' }
+    $lLeaf = try { [System.IO.Path]::GetFileName([string]$LlmPath) } catch { '' }
+    # v0.3.57 (night audit LOW): with -NoSettingsFallback an empty path
+    # stays EMPTY. Without it the current settings are used, which is what
+    # a caller that genuinely means "the model in use" wants - but it must
+    # not silently label a job that carried no path at all.
+    if ((-not $dLeaf) -and (-not $NoSettingsFallback)) { $dLeaf = try { [System.IO.Path]::GetFileName([string]$script:Settings.DiffusionModelPath) } catch { '' } }
+    if ((-not $lLeaf) -and (-not $NoSettingsFallback)) { $lLeaf = try { [System.IO.Path]::GetFileName([string]$script:Settings.LlmPath) } catch { '' } }
+    $dShort = if ($dLeaf -match '(?i)int8') { 'int8' } elseif ($dLeaf -match '(?i)bf16|fp16|f16') { 'bf16' } elseif ($dLeaf) { [System.IO.Path]::GetFileNameWithoutExtension($dLeaf) } else { '?' }
+    $lShort = if ($lLeaf -match '(?i)Q4') { 'Q4' } elseif ($lLeaf -match '(?i)Q8') { 'Q8' } elseif ($lLeaf -match '(?i)BF16|FP16|F16') { 'bf16' } elseif ($lLeaf) { [System.IO.Path]::GetFileNameWithoutExtension($lLeaf) } else { '?' }
+    return @{ Key = ((($dLeaf.ToLowerInvariant()) + '|' + ($lLeaf.ToLowerInvariant()))); Short = ($dShort + '+' + $lShort); Model = $dLeaf; Llm = $lLeaf }
+}
+
 function Add-SgBenchmarkEntry {
     param($Job, [double]$SecondsPerImage, [int]$Images)
     if ($SecondsPerImage -le 0.05 -or $Images -le 0) { return }
     $list = Load-SgBenchmarks
     $gpuName = ''
     try { $g0 = @($script:Inventory | Where-Object { -not $_.IsVirtual } | Select-Object -First 1); if ($g0) { $gpuName = [string]$g0.Name } } catch {}
+    $sgSig = Get-SgModelSignature ([string]$Job.Diffusion) ([string]$Job.Llm)
     $rw = [int]$Job.Width; $rh = [int]$Job.Height
     $scale = switch ([string]$Job.SpeedMode) { '2x' { 0.7 } '4x' { 0.5 } '8x' { 0.35 } 'Fast' { [Math]::Min(0.35, 128.0 / [Math]::Min($Job.Width, $Job.Height)) } default { 0 } }
     if ($scale -gt 0 -and $scale -lt 1) {
@@ -1748,6 +1819,10 @@ function Add-SgBenchmarkEntry {
     }
     $entry = [ordered]@{
         Date = (Get-Date).ToString('o'); Backend = [string]$Job.Backend; Gpu = $gpuName
+        # v0.3.57: identify the model pair this was measured with (see
+        # Get-SgModelSignature). Grouping and estimates use it, so an
+        # int8+Q4 run can no longer answer for a BF16 run.
+        Model = $sgSig.Model; Llm = $sgSig.Llm; Precision = (Get-SgNameTag ([string]$Job.Diffusion) ([string]$Job.Llm))
         # v0.3.46 NIT fix: W/H = the REQUESTED job size, RenderW/H = the
         # actual (possibly draft-scaled) render size. W/H used to hold the
         # render size too, so speed-mode runs showed e.g. 179 x 101 in the
@@ -1776,11 +1851,42 @@ function Add-SgBenchmarkEntry {
     Save-SgBenchmarks $list
 }
 
+# v0.3.57: the original model-blind Get-SgBenchmarkEstimate was replaced by
+# the precision-aware version below (benchmark rows recorded with a different
+# model pair than the current settings must not answer for each other).
+function Get-SgNameTag([string]$DiffusionPath, [string]$LlmPath) {
+    # v0.3.57 (user: 'yea i want to show it in the filename ... maybe a short
+    # version, like q4 q8 and q16'): short, filesystem-safe code for the
+    # precision pair. One tag function rails every surface (file name, sidecar
+    # Precision field, benchmarks table, info panel): q4 / q8 / q16.
+    # Unknown model pairs return '' so names keep the old neutral form.
+    $sig = Get-SgModelSignature $DiffusionPath $LlmPath -NoSettingsFallback
+    $d = [string]$sig.Model; $l = [string]$sig.Llm
+    if (-not $d -or -not $l) { return '' }
+    # v0.3.57 (night audit): only THREE model pairs are real - the ones
+    # the Switch-models dialog offers. A tag on any other combination
+    # would be a guess (bf16 diffusion + a Q8 llm is NOT the same weight
+    # set as int8 + Q8), so those get NO tag. An honest empty tag beats a
+    # wrong one in a file name or a sidecar.
+    if ($d -match '(?i)bf16|fp16|f16' -and $l -match '(?i)bf16|fp16|f16') { return 'q16' }
+    if ($d -match '(?i)int8|convrot|quant' -and $l -match '(?i)Q8') { return 'q8' }
+    if ($d -match '(?i)int8|convrot|quant' -and $l -match '(?i)Q4') { return 'q4' }
+    return ''
+}
+
+# (the pair key is built by Get-SgModelSignature; the tag by Get-SgNameTag)
 function Get-SgBenchmarkEstimate {
     # Seconds-per-image extrapolated from the benchmark store.
-    param([int]$W, [int]$H, [string]$SpeedMode, [int]$Steps, [bool]$IsImg2Img, [bool]$IsReference=$false)
+    param([int]$W, [int]$H, [string]$SpeedMode, [int]$Steps, [bool]$IsImg2Img, [bool]$IsReference=$false, [string]$Diffusion='', [string]$Llm='')
     try {
         $list = Load-SgBenchmarks
+        # v0.3.57: match the model pair FIRST. Rows recorded before this
+        # version carry no Model/Llm field - they count as 'unknown
+        # precision' and are only used when nothing better exists (a list
+        # where every row predates the change must still estimate).
+        $wantKey = (Get-SgModelSignature $Diffusion $Llm).Key
+        $wantKnown = ($Diffusion -or $Llm -or ([string]$script:Settings.DiffusionModelPath) -or ([string]$script:Settings.LlmPath))
+        $eKey = { param($e) $m=''; $l=''; if ($e.PSObject.Properties['Model']) { $m=[string]$e.Model }; if ($e.PSObject.Properties['Llm']) { $l=[string]$e.Llm }; if (-not $m -and -not $l) { return '' }; return (($m.ToLowerInvariant()) + '|' + ($l.ToLowerInvariant())) }
         # Detail-regeneration runs are recorded with HiresScale >= 1.5: their
         # measured time includes the enlarged second pass, so they must never
         # be matched for a PLAIN estimate (the 853 s hires verify run would
@@ -1790,30 +1896,62 @@ function Get-SgBenchmarkEstimate {
         $plain = @($list | Where-Object { -not ($_.PSObject.Properties['HiresScale'] -and [double]$_.HiresScale -ge 1.5) })
         # Best matching recorded run for a target render size (MP x steps
         # score, same rule as the live ETA), scaled to the target.
+        # v0.3.57 (night audit MED): a row measured on ANOTHER backend
+        # (CPU/Vulkan instead of CUDA) or another sampler is a much weaker
+        # basis for an estimate - it can be several times slower. Rows from
+        # the current backend and sampler are preferred; a row from another
+        # one is only used when there is nothing better, and the estimate
+        # then says it is approximate.
+        $wantBackend=''; try { $wantBackend=[string]$script:Settings.Backend } catch {}
+        $wantSampler=''; try { $wantSampler=[string]$script:Settings.SamplingMethod } catch {}
         $bestMatch = {
-            param($targetMP, $isI2I)
-            $best = $null; $bestScore = [double]::MaxValue
-            foreach ($e in $plain) {
+            param($targetMP, $isI2I, $rows, $allowUnknown)
+            $best = $null; $bestScore = [double]::MaxValue; $unknownHit = $false
+            $bestOther = $null; $bestOtherScore = [double]::MaxValue; $otherHw = $false
+            foreach ($e in $rows) {
                 if ([bool]$e.Img2Img -ne $isI2I) { continue }
                 # Reference edits only match reference entries: their cost
                 # includes VAE reference latents and is not comparable.
                 $eRef=$false
                 if ($e.PSObject.Properties['Reference']) { $eRef=[bool]$e.Reference }
                 if ($eRef -ne $IsReference) { continue }
+                $k = & $eKey $e
+                if ($k -eq '') { if (-not $allowUnknown) { continue } ; $unknownHit = $true }
+                elseif ($wantKnown -and $k -ne $wantKey) { continue }
                 $recMP = (([double]$e.RenderW * [double]$e.RenderH) / 1000000.0)
                 if ($recMP -le 0) { continue }
                 $recSteps = [Math]::Max(1, [int]$e.Steps)
                 $score = [Math]::Abs([Math]::Log((($targetMP * [Math]::Max(1, $Steps)) + 1.0) / (($recMP * $recSteps) + 1.0)))
-                if ($score -lt $bestScore) { $bestScore = $score; $best = $e }
+                $rowBackend=''; if ($e.PSObject.Properties['Backend']) { $rowBackend=[string]$e.Backend }
+                $rowSampler=''; if ($e.PSObject.Properties['Sampler']) { $rowSampler=[string]$e.Sampler }
+                $mismatch = (($wantBackend -and $rowBackend -and ($rowBackend -ne $wantBackend)) -or ($wantSampler -and $rowSampler -and $rowSampler -ne $wantSampler))
+                if ($mismatch) {
+                    if ($score -lt $bestOtherScore) { $bestOtherScore = $score; $bestOther = $e }
+                } else {
+                    if ($score -lt $bestScore) { $bestScore = $score; $best = $e }
+                }
             }
-            if (-not $best) { return $null }
+            if (-not $best) { if ($bestOther) { $best = $bestOther; $otherHw = $true } else { return $null } }
             $recMP = (([double]$best.RenderW * [double]$best.RenderH) / 1000000.0)
-            return @{ Sec = [double]$best.SecondsPerImage * ($targetMP / $recMP) * ([double]$Steps / [Math]::Max(1, [int]$best.Steps)); E = $best }
+            return @{ Sec = [double]$best.SecondsPerImage * ($targetMP / $recMP) * ([double]$Steps / [Math]::Max(1, [int]$best.Steps)); E = $best; Unknown = $unknownHit; OtherHardware = $otherHw }
         }
         $targetMP = Get-SgRenderMP $W $H $SpeedMode
-        $m = & $bestMatch $targetMP $IsImg2Img
+        $m = & $bestMatch $targetMP $IsImg2Img $plain $false
+        if (-not $m -and $wantKnown) {
+            # Nothing measured with THIS pair yet: fall back to rows that
+            # predate model tracking rather than saying 'no data'. Rows that
+            # were measured with a DIFFERENT (named) pair are never used -
+            # that was the whole bug.
+            $m = & $bestMatch $targetMP $IsImg2Img $plain $true
+        }
         if (-not $m) { return $null }
-        return @{ Sec = [Math]::Max(1.0, [Math]::Round([double]$m.Sec, 1)); Based = ('{0} x {1} {2} @ {3} steps' -f $m.E.W, $m.E.H, $m.E.SpeedMode, $m.E.Steps) }
+        $pUsed = ''
+        if ($m.E.PSObject.Properties['Precision'] -and [string]$m.E.Precision) { $pUsed = [string]$m.E.Precision }
+        $based = ('{0} x {1} {2} @ {3} steps' -f $m.E.W, $m.E.H, $m.E.SpeedMode, $m.E.Steps)
+        if ($m.Unknown) { $based += ' (model not recorded - measured before precision tracking)' }
+        elseif ($pUsed) { $based += (' [' + $pUsed + ']') }
+        if ($m.OtherHardware) { $based += ' (measured on a different backend/sampler - an approximation)' }
+        return @{ Sec = [Math]::Max(1.0, [Math]::Round([double]$m.Sec, 1)); Based = $based; Precision = $pUsed; Cross = [bool]$m.Unknown; OtherHardware = [bool]$m.OtherHardware }
     } catch { return $null }
 }
 
@@ -1842,6 +1980,91 @@ function Get-SgGpuTdp([string]$GpuName) {
     return $null
 }
 
+function Add-SgSidecarFallbackTiming($Meta, $St, [int]$Index, $Job) {
+    # v0.3.57 (live 2026-12-03 20:31: the LAST item of a benchmark queue saved
+    # its PNG but the sidecar had SamplingSeconds/TotalSeconds/ItPerSec = null,
+    # so the image info panel lost its 'Time: ... s sampling, ~... it/s' line).
+    # The per-image bag is only filled when ImageStartedAt is set, the image
+    # index is > 0 and no Skip was requested - the queue tail can miss all three
+    # while the engine text of THAT run is still held in $st.LastStdout. Parse
+    # it: a saved image must always carry its measured sampling time.
+    try {
+        if ($null -ne $Meta.SamplingSeconds) { return }
+        $txt = [string]$St.LastStdout
+        if ([string]::IsNullOrEmpty($txt)) { return }
+        $m = [regex]::Match($txt, '(?i)sampling completed, taking ([0-9.]+)\s*s')
+        if (-not $m.Success) { return }
+        $sec = 0.0
+        if (-not [double]::TryParse($m.Groups[1].Value, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$sec)) { return }
+        if ($sec -le 0) { return }
+        $Meta.SamplingSeconds = [Math]::Round($sec, 2)
+        $eff = [int]$Job.Steps
+        try { if ($Job.InitImage -and [double]$Job.InitStrength -gt 0 -and [double]$Job.InitStrength -lt 1) { $eff = [int][Math]::Ceiling([int]$Job.Steps * [double]$Job.InitStrength) } } catch {}
+        if ($eff -lt 1) { $eff = [int]$Job.Steps }
+        $Meta.ItPerSec = [Math]::Round([double]$eff / $sec, 2)
+        if ($eff -ne [int]$Job.Steps) { $Meta.EffectiveSteps = $eff }
+    } catch {}
+}
+
+function Update-SgSidecarTimingFromStdout($St, $Job, [int]$Index, [string]$Stdout, [double]$CombinedSamplingSec = 0) {
+ # v0.3.57 (live 2026-12-03 21:49, Q8 run): the PNG appears on disk BEFORE
+ # the engine process exits, so the live-completion path writes the sidecar
+ # while this run's stdout is still unknown - SamplingSeconds/TotalSeconds/
+ # ItPerSec came out null and the info panel lost its 'Time: ...' line. The
+ # stdout only becomes available when the process is reaped, so repair the
+ # sidecar then: the image is on disk, the file exists, only the numbers are
+ # missing. Writing them back keeps the panel and any later reader correct.
+ try {
+ if ([string]::IsNullOrWhiteSpace($Stdout)) { return }
+ if ($Index -lt 1) { return }
+ $patternBase = ((([string]$St.CurrentFile) -replace '\{','{{' -replace '\}','}}')) -replace '%02d','{0:D2}'
+ $file = $patternBase -f $Index
+ if (-not (Test-Path -LiteralPath $file)) { return }
+ $sidePath = Get-SgSidecarPath $file
+ if (-not (Test-Path -LiteralPath $sidePath -PathType Leaf)) { return }
+ $meta = Get-Content -LiteralPath $sidePath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+ if ($null -ne $meta.SamplingSeconds) { return }
+ # v0.3.57 (night audit MED): for a 2-pass (hires) image this run's stdout
+ # only holds PASS 2. The caller already knows the combined sampling time
+ # of both passes - use it when it is given, otherwise parse this stdout.
+ $sec = 0.0
+ if ($CombinedSamplingSec -gt 0) {
+ $sec = [double]$CombinedSamplingSec
+ } else {
+ $m = [regex]::Match($Stdout, '(?i)sampling completed, taking ([0-9.]+)\s*s')
+ if (-not $m.Success) { return }
+ if (-not [double]::TryParse($m.Groups[1].Value, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$sec)) { return }
+ }
+ if ($sec -le 0) { return }
+ $meta.SamplingSeconds = [Math]::Round($sec, 2)
+ $eff = [int]$Job.Steps
+ try { if ($Job.InitImage -and [double]$Job.InitStrength -gt 0 -and [double]$Job.InitStrength -lt 1) { $eff = [int][Math]::Ceiling([int]$Job.Steps * [double]$Job.InitStrength) } } catch {}
+ if ($eff -lt 1) { $eff = [int]$Job.Steps }
+ # 2-pass: BOTH passes did steps, so the rate uses the step total of both.
+ try { if ($St.PassTwoActive -and $null -ne $St.PassOneTiming -and $St.PassOneTiming.Steps) { $eff = $eff + [int]$St.PassOneTiming.Steps } } catch {}
+ $meta.ItPerSec = [Math]::Round([double]$eff / $sec, 2)
+ if ($eff -ne [int]$Job.Steps) { $meta | Add-Member -NotePropertyName EffectiveSteps -NotePropertyValue $eff -Force }
+ $wall = 0.0
+ try { if ($St.ImageTimings -and $St.ImageTimings.ContainsKey([int]$Index)) { $wall = [double]$St.ImageTimings[[int]$Index].WallSec } } catch {}
+ if ($wall -le 0) { try { if ($St.ImageStartedAt) { $wall = [Math]::Max(0.1, ((Get-Date) - $St.ImageStartedAt).TotalSeconds) } } catch {} }
+ if ($wall -gt 0) { $meta.TotalSeconds = [Math]::Round([double]$wall,1) }
+ # v0.3.57 (night audit LOW): write atomically - a crash or a write
+ # failure must never leave a truncated sidecar behind (the info panel
+ # then reports the file as unreadable).
+ $sgTmp=$sidePath+'.tmp'
+ try { $meta | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $sgTmp -Encoding UTF8 -ErrorAction Stop; Move-Item -LiteralPath $sgTmp -Destination $sidePath -Force -ErrorAction Stop } catch { try { Remove-Item -LiteralPath $sgTmp -Force -ErrorAction SilentlyContinue } catch {}; throw }
+ } catch { try { [void](Write-SgErrorLog 'Sidecar timing repair could not be written' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+'
+'+$_.Exception.Message)) } catch {} }
+}
+
+function Get-SgSidecarModelFields($Job) {
+    # v0.3.57: 'Model' alone cannot answer "which precision did I switch to?" -
+    # the int8+Q4 and int8+Q8 presets share the SAME diffusion file, so both
+    # sidecars said moss_image_sft_int8_convrot.safetensors and looked
+    # unchanged. Record the LLM too, plus the short pair label.
+    $sig = Get-SgModelSignature ([string]$Job.Diffusion) ([string]$Job.Llm)
+    return @{ Model = $sig.Model; Llm = $sig.Llm; Precision = (Get-SgNameTag ([string]$Job.Diffusion) ([string]$Job.Llm)) }
+}
 function Get-SgSidecarPath([string]$ImagePath) {
     # Where a NEW per-image sidecar is written: '<image folder>\metadata\
     # <name>.json'. The output folder therefore only shows the pictures;
@@ -1905,6 +2128,18 @@ function New-SgAlphaCutCopy {
                     $cutDstDir=[System.IO.Path]::GetDirectoryName($cutDst)
                     if(-not (Test-Path -LiteralPath $cutDstDir)){ [void][System.IO.Directory]::CreateDirectory($cutDstDir) }
                     [System.IO.File]::Copy($sc,$cutDst,$true)
+                    # v0.3.57 (night audit LOW): the copied sidecar kept the
+                    # ORIGINAL Width/Height - the cut image has different
+                    # dimensions. Fix them so the copy never lies.
+                    try {
+                        $cutMeta=Get-Content -LiteralPath $cutDst -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                        $cutIm=[System.Drawing.Image]::FromFile($outPath)
+                        $cutMeta.Width=[int]$cutIm.Width; $cutMeta.Height=[int]$cutIm.Height
+                        if($cutMeta.PSObject.Properties['Size']){ $cutMeta.Size=([string]$cutIm.Width+'x'+[string]$cutIm.Height) }
+                        $cutMeta | Add-Member -NotePropertyName CroppedFrom -NotePropertyValue ([string]$ImagePath) -Force
+                        $cutMeta | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $cutDst -Encoding UTF8
+                        $cutIm.Dispose()
+                    } catch {}
                 }
             } catch {}
         }
@@ -5611,6 +5846,18 @@ function Show-SgSwitchModels([System.Windows.Forms.Form]$Owner=$null) {
         try {
             $script:Settings['DiffusionModelPath']=Get-RelativeAppPath $sel.DiffPath
             $script:Settings['LlmPath']=Get-RelativeAppPath $sel.LlmPath
+            # v0.3.57: this instance changed the model pair on purpose - it must
+            # win over whatever another instance has on disk.
+            $script:SgModelPairTouched=$true
+            # v0.3.57: ALSO update the generator window's model boxes. They are
+            # what the Generate button actually uses, and they still held the
+            # previous pair - so the next generation ran the OLD model and then
+            # wrote that old path back into the settings (a deliberate Q8
+            # switch silently reverting to Q4).
+            if($script:SgModelControls){
+                try{ $script:SgModelControls['DiffusionModelPath'].Text=[string]$sel.DiffPath }catch{}
+                try{ $script:SgModelControls['LlmPath'].Text=[string]$sel.LlmPath }catch{}
+            }
             if(Save-Settings){
                 $status.Text=('Switched to: '+$sel.Label+'. Takes effect on the next generation.')
             }
@@ -9539,6 +9786,14 @@ try {
       @('Tokenizer','TokenizerPath','tokenizer_qwen3.5.json')
     )
     $modelControls=@{}
+ # v0.3.57 (user: 'I did switch to q8, and now its switched to q4 again'):
+ # these hidden boxes are the model's source of truth for the Generate button,
+ # but they are filled ONCE when this window is built. A model switch made
+ # later (Ctrl+K -> Use selected) updated $script:Settings only, so Generate
+ # kept running the OLD model and then wrote that old path back into
+ # settings.json - which is exactly how a deliberate Q8 switch reverted to Q4.
+ # Publish the boxes so the switch dialog can keep them in sync.
+ $script:SgModelControls=$modelControls
     foreach($mr in $modelRows){
         $val=[string]$script:Settings[$mr[1]]; if([string]::IsNullOrWhiteSpace($val)){$val=Join-Path $script:AppRoot ('models\'+$mr[2])} else {$val=Get-AbsoluteAppPath $val}
         $tb=Add-TextBox $left $val 0 0 419 23; $tb.Visible=$false
@@ -9592,6 +9847,19 @@ try {
         $cancel.AccessibleName='Cancel without applying model file paths'; $cancel.TabIndex=9
         $ok.Add_Click({
             foreach($k in @('DiffusionModelPath','LlmPath','VaePath','TokenizerPath')){ $modelControls[$k].Text=[string]$dlgBoxes[$k].Text }
+ # v0.3.57 (night audit HIGH): the user typed the model paths here - that
+ # is a deliberate change in THIS instance and must win over any other
+ # instance's file. It must ALSO reach $script:Settings: Save-Settings
+ # writes the file from there, so setting only the touched flag made the
+ # save SKIP the disk merge and then write the OLD pair back - a stale
+ # pair stomping a newer one. Apply the pair to the settings as well, and
+ # only claim "touched" when the pair really changed.
+ $newDiff=[string]$dlgBoxes['DiffusionModelPath'].Text; $newLlm=[string]$dlgBoxes['LlmPath'].Text
+ $changedPair=$false
+ try { $changedPair=((Get-AbsoluteAppPath $newDiff) -ne (Get-AbsoluteAppPath ([string]$script:Settings['DiffusionModelPath']))) -or ((Get-AbsoluteAppPath $newLlm) -ne (Get-AbsoluteAppPath ([string]$script:Settings['LlmPath']))) } catch {}
+ if($newDiff){ $script:Settings['DiffusionModelPath']=Get-RelativeAppPath (Get-AbsoluteAppPath $newDiff) }
+ if($newLlm){ $script:Settings['LlmPath']=Get-RelativeAppPath (Get-AbsoluteAppPath $newLlm) }
+ if($changedPair){ $script:SgModelPairTouched=$true }
             $g.Close()
         })
         $cancel.Add_Click({$g.Close()})
@@ -9846,17 +10114,16 @@ try {
                 # international layouts, Divide on the numpad). Match the raw
                 # virtual-key value instead: OEM_2 (0xBF), numpad Divide (0x6F),
                 # plus common adjacent OEM variants (0xE2 Oem102, 0xDC OemBack-
-                # slash, 0xDF Oem8). Unmatched combos are logged once so an
-                # exotic layout can be pinned from logs\sg-keydebug.txt.
+                # slash, 0xDF Oem8). Any other Ctrl combo is left to the app
+                # (it is not the shortcut key).
+                # v0.3.57 (user: 'remove the key debug logger'): the unmatched
+                # combos used to be appended to logs\sg-keydebug.txt on every
+                # keypress. It grew without bound, wrote to disk on the UI
+                # thread and told the user nothing actionable - removed.
                 if(-not $handled){
                     if($e.KeyValue -in @(0xBF,0x6F,0xE2,0xDC,0xDF)){
                         try { Show-SgShortcutDialog } catch {}
                         $e.SuppressKeyPress=$true; $e.Handled=$true
-                    } else {
-                        try {
-                            $kdbg=Join-Path (Join-Path $script:AppRoot 'logs') 'sg-keydebug.txt'
-                            ('Ctrl+VK 0x{0:X2} ({1})' -f $e.KeyValue,$k) | Add-Content -LiteralPath $kdbg -Encoding UTF8
-                        } catch {}
                     }
                 }
             } elseif($ctrl -and $shift -and -not $alt){
@@ -9896,9 +10163,9 @@ try {
         # The bigger-job estimator at the bottom extrapolates the recorded
         # measurements to ANY size / steps / speed mode / image count.
         $g = New-Object System.Windows.Forms.Form
-        $g.Text = 'Performance benchmarks'; $g.Size = New-Object System.Drawing.Size(780, 800); $g.StartPosition = 'CenterParent'; $g.FormBorderStyle = 'FixedDialog'; $g.MaximizeBox = $false
+ $g.Text = ('Performance benchmarks - model: ' + (Get-SgNameTag ([string]$script:Settings.DiffusionModelPath) ([string]$script:Settings.LlmPath))); $g.Size = New-Object System.Drawing.Size(780, 800); $g.StartPosition = 'CenterParent'; $g.FormBorderStyle = 'FixedDialog'; $g.MaximizeBox = $false
         $g.BackColor = $cPanel; $g.ForeColor = $cText; $g.Font = New-Object System.Drawing.Font('Segoe UI', 9); $g.KeyPreview = $true
-        $hint = New-Object System.Windows.Forms.Label; $hint.Text = 'Measured seconds per image for every size / speed mode / step combination that ran on this PC. Times are engine render time per image (image-to-image and reference-edit runs are listed separately).'; $hint.Location = New-Object System.Drawing.Point(14, 10); $hint.Size = New-Object System.Drawing.Size(730, 30); $hint.ForeColor = $cMuted; $g.Controls.Add($hint)
+ $hint = New-Object System.Windows.Forms.Label; $hint.Text = 'Measured seconds per image per size / speed mode / step / MODEL combination on this PC. Rows are kept apart per model pair, because the same size costs very different time with int8+Q4, int8+Q8 or full BF16 weights.'; $hint.Location = New-Object System.Drawing.Point(14, 10); $hint.Size = New-Object System.Drawing.Size(730, 30); $hint.ForeColor = $cMuted; $g.Controls.Add($hint)
 
         $grid = New-Object System.Windows.Forms.DataGridView
         $grid.AccessibleName = 'Recorded performance measurements'; $grid.TabIndex = 0; $grid.ReadOnly = $true; $grid.AllowUserToAddRows = $false; $grid.AllowUserToDeleteRows = $false; $grid.RowHeadersVisible = $false
@@ -9908,9 +10175,9 @@ try {
         $grid.ColumnHeadersDefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(25, 32, 45); $grid.ColumnHeadersDefaultCellStyle.ForeColor = [System.Drawing.Color]::FromArgb(200, 210, 225)
         $grid.DefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(16, 21, 30); $grid.DefaultCellStyle.ForeColor = $cText
         $grid.Location = New-Object System.Drawing.Point(14, 44); $grid.Size = New-Object System.Drawing.Size(734, 300); $g.Controls.Add($grid)
-        foreach ($n in @('Resolution', 'Mode', 'Type', 'Engine steps', 'Avg / image', 'Runs', 'Last recorded')) {
+ foreach ($n in @('Resolution', 'Mode', 'Type', 'Model', 'Engine steps', 'Avg / image', 'Runs', 'Last recorded')) {
             $c = New-Object System.Windows.Forms.DataGridViewTextBoxColumn; $c.Name = $n; $c.HeaderText = $n; $c.ReadOnly = $true
-            if ($n -eq 'Resolution' -or $n -eq 'Avg / image' -or $n -eq 'Last recorded') { $c.FillWeight = 22 } else { $c.FillWeight = 10 }
+ if ($n -eq 'Resolution' -or $n -eq 'Avg / image' -or $n -eq 'Last recorded' -or $n -eq 'Model') { $c.FillWeight = 20 } else { $c.FillWeight = 10 }
             [void]$grid.Columns.Add($c)
         }
 
@@ -9926,26 +10193,42 @@ try {
                 # group by their recorded scale value (0 = plain run).
                 $hr = 0.0; if ($e.PSObject.Properties['HiresScale']) { $hr = [double]$e.HiresScale }
                 $isRef = $false; if ($e.PSObject.Properties['Reference']) { $isRef = [bool]$e.Reference }
-                $k = ('{0}x{1}|{2}|{3}|{4}|{5}|{6}' -f $e.W, $e.H, $e.SpeedMode, $e.Steps, [bool]$e.Img2Img, $isRef, $hr)
-                if (-not $groups.Contains($k)) { $groups[$k] = @{ Sum = 0.0; Runs = 0; Last = '' ; W = $e.W; H = $e.H; Mode = $e.SpeedMode; Steps = $e.Steps; I2I = [bool]$e.Img2Img; Ref = $isRef; Hr = $hr } }
+ # v0.3.57: rows also group per MODEL PAIR. An int8+Q4 2048 run (47 s) and a
+ # full BF16 one (79 s) used to average into one '2048 fresh' row, which made
+ # the table and every estimate built from it meaningless.
+ $pr = ''; if ($e.PSObject.Properties['Model'] -and [string]$e.Model) { $pr = Get-SgNameTag ([string]$e.Model) ([string]$e.Llm) }; if (-not $pr -and $e.PSObject.Properties['Precision'] -and [string]$e.Precision) { $pr = [string]$e.Precision }
+ # v0.3.57 (night audit MED): the group key used only the COARSE tag, so
+ # two different pairs that share a tag (bf16 diffusion + Q8 llm vs int8
+ # diffusion + Q8 llm) were averaged into ONE row - exactly the mixing
+ # this table was meant to stop. Group by the strict pair key as well.
+ $pk = ''; if ($e.PSObject.Properties['Model'] -and [string]$e.Model) { $pk = (Get-SgModelSignature ([string]$e.Model) ([string]$e.Llm) -NoSettingsFallback).Key }
+ $k = ('{0}x{1}|{2}|{3}|{4}|{5}|{6}|{7}|{8}' -f $e.W, $e.H, $e.SpeedMode, $e.Steps, [bool]$e.Img2Img, $isRef, $hr, $pr, $pk)
+ if (-not $groups.Contains($k)) { $groups[$k] = @{ Sum = 0.0; Runs = 0; Last = '' ; W = $e.W; H = $e.H; Mode = $e.SpeedMode; Steps = $e.Steps; I2I = [bool]$e.Img2Img; Ref = $isRef; Hr = $hr; Pr = $pr } }
                 $groups[$k].Sum += ([double]$e.SecondsPerImage * [int]$e.Images)
                 $groups[$k].Runs += [int]$e.Images
                 if ([string]$e.Date -gt $groups[$k].Last) { $groups[$k].Last = [string]$e.Date }
             }
-            $rows = @($groups.Values | Sort-Object { -([double]$_.W * $_.H) }, { -[int]$_.Steps })
+ $curPr = Get-SgNameTag ([string]$script:Settings.DiffusionModelPath) ([string]$script:Settings.LlmPath)
+ $rows = @($groups.Values | Sort-Object { -([double]$_.W * $_.H) }, { -[int]$_.Steps }, { [string]$_.Pr })
+ $curRow = -1; $ri = 0
             foreach ($r0 in $rows) {
-                $avg = if ($r0.Runs -gt 0) { $r0.Sum / $r0.Runs } else { 0 }
+ $avg = if ($r0.Runs -gt 0) { $r0.Sum / $r0.Runs } else { 0 }
+ # rows measured with the currently selected pair are marked and coloured
+ $prCell = $(if (-not $r0.Pr) { 'not recorded' } elseif ($curPr -and $r0.Pr -eq $curPr) { $curPr + ' (current)' } else { $r0.Pr })
+ if ($curPr -and $r0.Pr -eq $curPr -and $curRow -lt 0) { $curRow = $ri }; $ri++
                 [void]$grid.Rows.Add(@(
                     ('{0} x {1}' -f $r0.W, $r0.H),
                     $r0.Mode,
                     $(if ($r0.Hr -ge 1.5) { ('img2img + highres {0}x' -f ([string]$r0.Hr).Replace(',', '.')) } elseif ($r0.Ref) { 'reference' } elseif ($r0.I2I) { 'img2img' } else { 'fresh' }),
-                    ([string]$r0.Steps),
+ $prCell,
+ ([string]$r0.Steps),
                     (Format-SgFixedTime $avg),
                     ([string]$r0.Runs),
                     $r0.Last
                 ))
             }
-            if ($rows.Count -eq 0) { [void]$grid.Rows.Add(@('No data yet - generate images or run the quick benchmark', '', '', '', '', '', '')) }
+ if ($curRow -ge 0) { try { $grid.Rows[$curRow].Cells['Model'].Style.ForeColor = [System.Drawing.Color]::FromArgb(125,205,164) } catch {} }
+ if ($rows.Count -eq 0) { [void]$grid.Rows.Add(@('No data yet - generate images or run the quick benchmark', '', '', '', '', '', '', '')) }
         }
 
         $refreshEstimate = {
@@ -9954,7 +10237,7 @@ try {
                 $mode = switch ([string]$speedCombo.SelectedItem) { '~2x faster (70%)' { '2x' } '~4x faster (50%)' { '4x' } default { 'Exact' } }
                 $bm = Get-SgBenchmarkEstimate $wi $he $mode $stn $false
                 if ($bm) {
-                    $estLabel.Text = ('Estimated for your current settings ({0} x {1}, {2}, {3} steps): ~{4} per image  -  ~{5} for a batch of 16.{6}Based on the measured run: {7}.' -f $wi, $he, $mode, $stn, (Format-SgFixedTime $bm.Sec), (Format-SgFixedTime ($bm.Sec * 16)), [Environment]::NewLine, $bm.Based)
+ $estLabel.Text = ('Estimated for your current settings ({0} x {1}, {2}, {3} steps, model {4}): ~{5} per image - ~{6} for a batch of 16.{7}Based on the measured run: {8}.{9}' -f $wi, $he, $mode, $stn, (Get-SgNameTag ([string]$script:Settings.DiffusionModelPath) ([string]$script:Settings.LlmPath)), (Format-SgFixedTime $bm.Sec), (Format-SgFixedTime ($bm.Sec * 16)), [Environment]::NewLine, $bm.Based, $(if ($bm.Cross) { ' No run measured with this exact model pair yet - a pre-0.3.57 row was used, so this is a rough guess.' } else { '' }))
                 } else {
                     $estLabel.Text = 'No benchmark data yet for an estimate - generate a few images (or run the quick benchmark below) and this fills in automatically.'
                 }
@@ -10043,7 +10326,7 @@ try {
                 if (-not $bm) { $calcOut.Text = 'No benchmark data yet to extrapolate from - generate a few images or run the quick benchmark first.' + [Environment]::NewLine + $gpuLine; return }
                 $tot = [double]$bm.Sec * $n
                 $energy = $(if ($tdp) { ('  ->  about {0:N2} kWh of GPU power for the job.' -f ($tot / 3600.0 * $tdp / 1000.0)) } else { '' })
-                $calcOut.Text = ('{0} x {1} at {2} steps, {3} speed: ~{4} per image  ->  ~{5} for all {6} images (one engine run; the model loads once).{7}Extrapolated from the measured run: {8}.{9}{10}{11}' -f $wi, $he, $stn, $mode, (Format-SgFixedTime $bm.Sec), (Format-SgDuration $tot), $n, [Environment]::NewLine, $bm.Based, [Environment]::NewLine, $gpuLine, $energy)
+ $calcOut.Text = ('{0} x {1} at {2} steps, {3} speed, model {7}: ~{4} per image -> ~{5} for all {6} images (one engine run; the model loads once).{8}Extrapolated from the measured run: {9}{13}{10}{11}{12}' -f $wi, $he, $stn, $mode, (Format-SgFixedTime $bm.Sec), (Format-SgDuration $tot), $n, (Get-SgNameTag ([string]$script:Settings.DiffusionModelPath) ([string]$script:Settings.LlmPath)), [Environment]::NewLine, $bm.Based, [Environment]::NewLine, $gpuLine, $energy, $(if ($bm.Cross) { ('{0}Note: no run was measured with this exact model pair - an older row (recorded before precision tracking) was used, so this is a rough guess.' -f [Environment]::NewLine) } else { '' }))
             } catch { $calcOut.Text = 'Enter whole numbers in every field (e.g. 1360, 768, 25, 16).' }
         })
         $tip = New-Object System.Windows.Forms.ToolTip; $tip.AutoPopDelay=300000; $tip.InitialDelay = 300; Add-SgTipDispose $tip $runBtn
@@ -11484,6 +11767,10 @@ $speedScale = 0.0
             # nvidia-smi value is kept for comparison in the log.
             $sgFreeMib = 0.0; $sgSmiFreeMib = 0.0; $sgSmiTotalMib = 0.0
             $sgBudgetAdded = $false
+            # v0.3.57: the VRAM budget Auto-fit actually hands the engine.
+            # Needed further down to decide whether the VAE live-preview
+            # decoder fits (-1 = unknown/unlimited).
+            $sgBudgetGiB = -1.0
             try {
                 $smiExeClamp = Get-SgNvidiaSmiPath
                 if ($smiExeClamp -and (Test-Path -LiteralPath $smiExeClamp -PathType Leaf)) {
@@ -11535,6 +11822,12 @@ $speedScale = 0.0
                 # path below only runs when the card is genuinely occupied.
                 $sgFreeNeed = 9000.0
                 try { if($script:Settings.Contains('MaxVram')) { $sgTuneV=0.0; if([double]::TryParse(([string]$script:Settings.MaxVram).Trim(),[System.Globalization.NumberStyles]::Float,[System.Globalization.CultureInfo]::InvariantCulture,[ref]$sgTuneV) -and $sgTuneV -gt 0){ $sgFreeNeed = [Math]::Min($sgFreeNeed,[Math]::Round($sgTuneV*1024.0)) } } } catch {}
+                # v0.3.57 FIX: seed the high-water mark with the FIRST honest
+                # reading (the one that already includes the Task-Manager
+                # cross-check). It used to start from nothing, so when the
+                # 20 s window produced only lower samples the loop THREW AWAY
+                # the better reading and reported the worst instant instead.
+                $sgFreeMax = $sgFreeMib
                 for($sgWait=0;$sgWait -lt 20 -and $sgFreeMax -lt $sgFreeNeed;$sgWait++){
                     Start-Sleep -Seconds 1
                     try {
@@ -11558,6 +11851,7 @@ $speedScale = 0.0
                 if ($sgFreeMib -lt 2500 -and $script:SgLowVramAck -and ((Get-Date) - $script:SgLowVramAck).TotalMinutes -lt 5) {
                     $log.AppendText("`r`nLow-VRAM warning already acknowledged recently - continuing with the max-vram 8 GiB fallback budget.")
                     $argsList.Add('--max-vram'); $argsList.Add((ConvertFrom-SgDouble 8.0))
+                    $sgBudgetGiB = 8.0
                     # v0.3.57 FIX: this used to 'return' - which exited the
                     # whole launcher WITHOUT starting the engine (a bench item
                     # silently vanished after the first acknowledged warning).
@@ -11595,6 +11889,7 @@ $speedScale = 0.0
                     # working budget for this card (max-vram 8 completed 512
                     # and 2048 renders when the card genuinely had room).
                     $argsList.Add('--max-vram'); $argsList.Add((ConvertFrom-SgDouble 8.0))
+                    $sgBudgetGiB = 8.0
                     $log.AppendText("`r`nStuck VRAM counter suspected - launching with the known-good budget max-vram 8 GiB.")
                     $sgBudgetAdded = $true
                     # Remember this acknowledge so the SAME warning does not
@@ -11612,7 +11907,13 @@ $speedScale = 0.0
                     # With little room, keep only 1 GiB of headroom instead of
                     # 3, so a real budget still reaches the engine.
                     $sgBudgetLimit = [Math]::Round(([double]$sgFreeMib / 1024.0) - 1.0, 1)
-                    if ($sgBudgetLimit -lt 1.5) { $sgBudgetLimit = 1.5 }
+                    # v0.3.57 FIX (floor 1.5 -> 2.0): with a 1.5 GiB floor the
+                    # emitted budget could sit BELOW the 2.0 GiB gate below it,
+                    # so for cards with 2.5-3.0 GiB free SG launched the engine
+                    # with NO --max-vram at all: exactly the 'engine decides'
+                    # greediness that OOMs. 2 GiB is the smallest budget that
+                    # still lets auto-fit keep something on the card.
+                    if ($sgBudgetLimit -lt 2.0) { $sgBudgetLimit = 2.0 }
                 }
                 if ($sgBudgetLimit -ge 2.0) {
                     $tuneVram = 0.0; $sgUserBudget = -1.0
@@ -11625,6 +11926,10 @@ $speedScale = 0.0
                     $sgBudget = $sgBudgetLimit
                     if ($sgUserBudget -gt 0 -and $sgUserBudget -lt $sgBudgetLimit) { $sgBudget = $sgUserBudget }
                     $argsList.Add('--max-vram'); $argsList.Add((ConvertFrom-SgDouble $sgBudget))
+                    $sgBudgetGiB = $sgBudget
+                    if ($sgBudget -lt 3.0) {
+                        $log.AppendText("`r`nThe GPU budget is tight ($sgBudget GiB): auto-fit will keep part of the model in system RAM, so this render runs slower than normal but will not run out of video memory.")
+                    }
                     if ($script:Settings.Contains('MaxVram')) {
                         $uv = [string]$script:Settings.MaxVram
                         if ($uv -and $uv.Trim() -ne '0') { $log.AppendText("`r`nMax VRAM is adjusted by Auto-fit to $sgBudget GiB (your tune value: $uv GiB; 3 GiB graph headroom reserved).") }
@@ -11643,11 +11948,12 @@ $speedScale = 0.0
                     if([double]::TryParse(([string]$script:Settings.MaxVram).Trim(),[System.Globalization.NumberStyles]::Float,[System.Globalization.CultureInfo]::InvariantCulture,[ref]$sgFbUser) -and $sgFbUser -gt 0 -and $sgFbUser -lt $sgFallback){ $sgFallback = $sgFbUser }
                 }
                 $argsList.Add('--max-vram'); $argsList.Add((ConvertFrom-SgDouble $sgFallback))
+                $sgBudgetGiB = $sgFallback
                 $log.AppendText("`r`nGPU memory reading unavailable - Auto-fit uses the known-good budget $sgFallback GiB (set a Max VRAM tune value to override).")
             }
         } elseif ($script:Settings.Contains('MaxVram')) {
             $tuneVram=0.0
-            if([double]::TryParse(([string]$script:Settings.MaxVram).Trim(),[System.Globalization.NumberStyles]::Float,[System.Globalization.CultureInfo]::InvariantCulture,[ref]$tuneVram) -and $tuneVram -ge 0){ $argsList.Add('--max-vram'); $argsList.Add((ConvertFrom-SgDouble $tuneVram)) }
+            if([double]::TryParse(([string]$script:Settings.MaxVram).Trim(),[System.Globalization.NumberStyles]::Float,[System.Globalization.CultureInfo]::InvariantCulture,[ref]$tuneVram) -and $tuneVram -ge 0){ $argsList.Add('--max-vram'); $argsList.Add((ConvertFrom-SgDouble $tuneVram)); if($tuneVram -gt 0){ $sgBudgetGiB = $tuneVram } }
         }
         if ([string]$script:Settings.EagerLoad -eq '1') { $argsList.Add('--eager-load') }
         if ([string]$script:Settings.DisablePrefetch -eq '1') { $argsList.Add('--disable-prefetch') }
@@ -11690,6 +11996,25 @@ $speedScale = 0.0
                 $taesdPath=Join-Path $script:AppRoot 'models\taesd.safetensors'
                 if(Test-Path -LiteralPath $taesdPath -PathType Leaf){ $argsList.Add('--taesd'); $argsList.Add((Quote-ProcessArgument $taesdPath)); $argsList.Add('--taesd-preview-only') }
                 else { $pvMethod='proj'; $log.AppendText("`r`nLive preview: no models\taesd.safetensors found - using the fast built-in proj preview instead.") }
+            }
+            # v0.3.57 LIVE (user benchmark, 2048 x 2048 on a 12 GB RTX 3080 Ti,
+            # 'vae' preview): the run SAVED its image yet logged the scary pair
+            #   [E] vae segment 1/1 (graph) failed during weight preparation
+            #   [E] preview decode failed at step 5
+            # The engine's own numbers: the VAE decode graph wanted 17135 MB of
+            # an 8192 MB budget at 4.19 MP - about 4.1 GiB per megapixel - and
+            # the PREVIEW path is not tiled (the final decode is, which is why
+            # the image still arrived). So at large sizes a 'vae' preview can
+            # never succeed: no preview pictures plus error noise every run.
+            # Auto-fit the preview decoder to the memory budget instead - the
+            # built-in 'proj' decoder is tiny and previews at any size.
+            if ($pvMethod -eq 'vae' -and $sgBudgetGiB -gt 0) {
+                $pvMP = ([double]$renderW * [double]$renderH) / 1000000.0
+                $pvNeedGiB = [Math]::Round($pvMP * 4.1, 1)
+                if ($pvNeedGiB -gt $sgBudgetGiB) {
+                    $pvMethod = 'proj'
+                    $log.AppendText(("`r`nLive preview: the full VAE decoder needs about {0} GiB at {1} x {2} but this run is limited to {3} GiB, so it would fail every interval (the engine does not tile previews). Switching the preview decoder to the lightweight built-in one - the final image still uses the VAE. Change it back under Generation > Live preview." -f $pvNeedGiB, $renderW, $renderH, $sgBudgetGiB))
+                }
             }
             if($pvMethod -in @('proj','vae','tae')){ $argsList.Add('--preview'); $argsList.Add($pvMethod) }
             $pvInt=4
@@ -11925,7 +12250,7 @@ $speedScale = 0.0
                 Backend = $job.Backend
                 # v0.3.57 (user: 'sum my benchmarks up from the 3 models' - the
                 # sidecars never recorded WHICH model ran): model file name.
-                Model = $(try {[System.IO.Path]::GetFileName([string]$job.Diffusion)}catch{$null})
+                Model = (Get-SgSidecarModelFields $job).Model; Llm = (Get-SgSidecarModelFields $job).Llm; Precision = (Get-SgSidecarModelFields $job).Precision
                 SpeedMode = [string]$job.SpeedMode
                 UpscaledFrom = $upscaledNote
                 # v0.3.45: engine timing for THIS image (null when unknown,
@@ -11961,6 +12286,9 @@ $speedScale = 0.0
                     }
                     if ($imgT.WallSec -gt 0) { $meta.TotalSeconds = [double]$imgT.WallSec }
                 }
+                # v0.3.57: queue-tail runs can miss the bag entirely - derive the
+                # timing from this run's own engine text instead of losing it.
+                if ($null -eq $meta.SamplingSeconds) { Add-SgSidecarFallbackTiming $meta $st $i $job }
             } catch {}
             if ($script:HistoryPassphrase) {
                 $meta.PromptProtected = Protect-SgPayload ([string]$job.Prompt) $script:HistoryPassphrase
@@ -11973,7 +12301,11 @@ $speedScale = 0.0
             $sidePath = Get-SgSidecarPath $file
             $sideDir = [System.IO.Path]::GetDirectoryName($sidePath)
             if (-not (Test-Path -LiteralPath $sideDir)) { New-Item -ItemType Directory -Path $sideDir -Force | Out-Null }
-            $meta | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $sidePath -Encoding UTF8
+            # v0.3.57 (night audit MED): atomic write - a crash mid-write
+            # used to leave a truncated sidecar that the info panel then
+            # reported as unreadable.
+            $sgSideTmp=$sidePath+'.tmp'
+            try { $meta | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $sgSideTmp -Encoding UTF8 -ErrorAction Stop; Move-Item -LiteralPath $sgSideTmp -Destination $sidePath -Force -ErrorAction Stop } catch { try { Remove-Item -LiteralPath $sgSideTmp -Force -ErrorAction SilentlyContinue } catch {}; throw }
         } catch { try { [void](Write-SgErrorLog 'Image sidecar could not be written' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+"
 "+$_.Exception.Message)) } catch {} }
         [void]$st.Results.Add([pscustomobject]@{ Path = $file; ExitCode = 0; Seed = $thisSeed; Output = 'OK' })
@@ -12053,6 +12385,9 @@ $speedScale = 0.0
         $st.LastStdout = $stdout
         $st.LastStderr = $stderr
         $st.LastExitCode = $exitCode
+ # v0.3.57: the sidecar of the image that just landed was written before
+ # this stdout existed - fill its timing in now (it is the same run).
+ # It runs AFTER the timing bag below is filled so the wall time is known too.
         # v0.3.45: record THIS image's engine timing while its own stdout is
         # still the current one (the tick starts the next run right after).
         if ($st.ImageStartedAt -and [int]$st.CurrentImageIndex -gt 0 -and -not $st.SkipRequested) {
@@ -12067,6 +12402,11 @@ $speedScale = 0.0
                 }
             } catch {}
             try { $st.ImageTimings[[int]$st.CurrentImageIndex]=[pscustomobject]@{ SamplingSec=$timingSampling; WallSec=[Math]::Round($timingWall,1) } } catch {}
+ # v0.3.57: the sidecar of the image that just landed was written BEFORE
+ # this stdout existed (the PNG appears while the engine is still exiting),
+ # so its timing was null. Fill it in now - same run, and the wall time
+ # above is already known.
+ try { Update-SgSidecarTimingFromStdout $st $job ([int]$st.CurrentImageIndex) $stdout ([double]$timingSampling) } catch {}
         }
         if ($exitCode -ne 0) {
             $st.LastErrorSummary = "Engine exit code $exitCode for a batch of $($job.Count) image(s)"
@@ -12198,7 +12538,7 @@ $speedScale = 0.0
                         Width = $realW; Height = $realH
                         Steps = $job.Steps; CfgScale = $job.Cfg; Seed = $thisSeed
                         Backend = $job.Backend
-                        Model = $(try {[System.IO.Path]::GetFileName([string]$job.Diffusion)}catch{$null})
+                        Model = (Get-SgSidecarModelFields $job).Model; Llm = (Get-SgSidecarModelFields $job).Llm; Precision = (Get-SgSidecarModelFields $job).Precision
                         SpeedMode = [string]$job.SpeedMode
                         UpscaledFrom = $upscaledNote
                         Sampler = $(if($job.SamplingMethod){ [string]$job.SamplingMethod }else{ $null })
@@ -12229,6 +12569,8 @@ $speedScale = 0.0
                             }
                             if ($imgT.WallSec -gt 0) { $meta.TotalSeconds = [double]$imgT.WallSec }
                         }
+                        # v0.3.57: same engine-text fallback (see the live path).
+                        if ($null -eq $meta.SamplingSeconds) { Add-SgSidecarFallbackTiming $meta $st $i $job }
                     } catch {}
                     if ($script:HistoryPassphrase) {
                         # A code is set and entered: prompts stay encrypted in the sidecar.
@@ -12245,7 +12587,10 @@ $speedScale = 0.0
                     $sidePath = Get-SgSidecarPath $file
                     $sideDir = [System.IO.Path]::GetDirectoryName($sidePath)
                     if (-not (Test-Path -LiteralPath $sideDir)) { New-Item -ItemType Directory -Path $sideDir -Force | Out-Null }
-                    $meta | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $sidePath -Encoding UTF8
+                    # v0.3.57 (night audit MED): atomic write (see the live
+                    # writer above).
+                    $sgSideTmp=$sidePath+'.tmp'
+                    try { $meta | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $sgSideTmp -Encoding UTF8 -ErrorAction Stop; Move-Item -LiteralPath $sgSideTmp -Destination $sidePath -Force -ErrorAction Stop } catch { try { Remove-Item -LiteralPath $sgSideTmp -Force -ErrorAction SilentlyContinue } catch {}; throw }
                 } catch { try { [void](Write-SgErrorLog 'Image sidecar could not be written' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+"
 "+$_.Exception.Message)) } catch {} }
                 [void]$st.Results.Add([pscustomobject]@{ Path = $file; ExitCode = $exitCode; Seed = $thisSeed; Output = 'OK' })
@@ -12625,7 +12970,12 @@ ulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model
         $script:GenState.SkippedImages = New-Object System.Collections.ArrayList
         $script:GenState.SkipRequested = $false
         $stamp39 = Get-Date -Format 'yyyyMMdd_HHmmss_fff'
-        $script:GenState.OutputPattern = Join-Path $Job.OutputPath ("Sootglass_{0}_%02d.png" -f $stamp39)
+        # v0.3.57 (user request): the precision goes INTO the file name, short
+        # form: Sootglass_20261203_205044_552_q8_01.png. Unknown pairs keep the
+        # old neutral name - no invented tag.
+        $sgNameTag = Get-SgNameTag ([string]$Job.Diffusion) ([string]$Job.Llm)
+        if ($sgNameTag) { $script:GenState.OutputPattern = Join-Path $Job.OutputPath ("Sootglass_{0}_{1}_%02d.png" -f $stamp39, $sgNameTag) }
+        else { $script:GenState.OutputPattern = Join-Path $Job.OutputPath ("Sootglass_{0}_%02d.png" -f $stamp39) }
         $script:GenState.EtaShown = $null
         $script:GenState.EtaUpdatedAt = $null
         # Seed the ETA from the benchmark store so it is meaningful from the
@@ -12639,7 +12989,7 @@ ulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model
         $gpuNameEst = ''; try { $g0est = @($script:Inventory | Where-Object { -not $_.IsVirtual } | Select-Object -First 1); if ($g0est) { $gpuNameEst = [string]$g0est.Name } } catch {}
         $script:GenState.PowerEstimateW = Get-SgPowerEstimateWatts (Get-SgGpuTdp $gpuNameEst)
         try {
-            $bmEst = Get-SgBenchmarkEstimate ([int]$Job.Width) ([int]$Job.Height) ([string]$Job.SpeedMode) ([int]$Job.Steps) ($null -ne $Job.InitImage) ([bool]($null -ne $Job.ReferenceImage))
+ $bmEst = Get-SgBenchmarkEstimate ([int]$Job.Width) ([int]$Job.Height) ([string]$Job.SpeedMode) ([int]$Job.Steps) ($null -ne $Job.InitImage) ([bool]($null -ne $Job.ReferenceImage)) ([string]$Job.Diffusion) ([string]$Job.Llm)
             if ($bmEst) {
                 $script:GenState['PredictedPerImage'] = [double]$bmEst.Sec
             }
@@ -12775,9 +13125,12 @@ ulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model
                     $lines.Add('Origin: original generation')
                 }
                 if ($sc.GeneratedAt) { $lines.Add(('Created: ' + [string]$sc.GeneratedAt)) }
-                if ($sc.Model) { $lines.Add(('Model: ' + [string]$sc.Model)) }
+                if ($sc.Model) { $sgMl=('Model: ' + [string]$sc.Model); if ($sc.Llm) { $sgMl+=(' + ' + [string]$sc.Llm) }; if ($sc.Precision) { $sgMl+=('  [' + [string]$sc.Precision + ']') }; $lines.Add($sgMl) }
+                # v0.3.57 (night audit LOW): the sampling line OVERWROTE the
+                # wall-time line, so the wall time was silently dropped even
+                # though the sidecar had it. Show both.
                 if ($null -ne $sc.TotalSeconds) { $timingLine=('Time: ' + [string]$sc.TotalSeconds + ' s engine wall time') }
-                if ($null -ne $sc.SamplingSeconds) { $timingLine=('Time: ' + [string]$sc.SamplingSeconds + ' s sampling') }
+                if ($null -ne $sc.SamplingSeconds) { if ($timingLine) { $timingLine+=(' (' + [string]$sc.SamplingSeconds + ' s sampling)') } else { $timingLine=('Time: ' + [string]$sc.SamplingSeconds + ' s sampling') } }
                 if ($null -ne $sc.ItPerSec) { $timingLine+=(', ~' + [string]$sc.ItPerSec + ' it/s') }
                 if ($timingLine) { $lines.Add($timingLine) }
                 if ($sc.PromptProtected) {
