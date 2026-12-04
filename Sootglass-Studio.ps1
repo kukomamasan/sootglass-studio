@@ -115,7 +115,7 @@ try {
 # any UI appears), so the password prompt and every window run without a
 # visible console. Startup problems still surface: a top-level try/catch
 # shows a message box and writes a log file.
-$script:AppVersion = '0.3.57'  # v0.3.57: keyboard shortcuts + Log&report dialog + Options-menu reorder
+$script:AppVersion = '0.3.58'  # v0.3.58: resizable, readable Log & error report window
 $script:ConfigDir = Join-Path $script:AppRoot 'config'
 $script:ConfigFile = Join-Path $script:ConfigDir 'settings.json'
 $script:Settings = [ordered]@{ Backend = 'Auto'; BackendSelectionSaved = $false; EnginePath = (Join-Path $script:AppRoot 'bin\sd-cli.exe'); HardwareSetupComplete = $false; ImageStyle = 'Photorealistic'; PreferredGpuIndex = -1; PreferredGpuName = ''; ShowEngineCommandLine = '1'; SafeMode = $false; PowerSaver = 'Off'; KeepRestore = 'Full'; SetupDialogSeen = $false }
@@ -10002,19 +10002,220 @@ try {
     # diagnostic (settings + state + log tail), and Open logs shell-opens
     # the folder with both run-*.txt and error-report-*.txt files.
     function Show-SgLogReportDialog {
+        # v0.3.58 (user: 'the log and error report window needs fixing - the
+        # buttons are cut, and it is hard to read the report since it is all
+        # in a couple of lines - maybe make it resizable'):
+        # the old window was a FixedDialog. Its three buttons sat at y=514 of
+        # a 560-pixel OUTER size, but the client area of a window is smaller
+        # than the outer size (title bar + borders), so the whole button row
+        # was clipped off the bottom edge. The log pane also had WordWrap
+        # OFF, so every engine line ran past the right edge and could only be
+        # read by scrolling sideways - a 12 KB log looked like two long,
+        # unreadable lines.
+        # Now: a genuinely resizable window, a DOCKED bottom bar (a docked
+        # panel can never be cut off, whatever the size), wrapped text by
+        # default, a draggable splitter between the run list and the text, a
+        # text-size control, and a second tab that SHOWS the anonymised error
+        # report instead of only copying it to the clipboard.
         $lr=New-Object System.Windows.Forms.Form
-        $lr.Text='Generation log & error report'; $lr.Size=New-Object System.Drawing.Size(760,560)
-        $lr.StartPosition='CenterParent'; $lr.FormBorderStyle='FixedDialog'; $lr.MaximizeBox=$false
-        $lr.BackColor=$cPanel; $lr.ForeColor=$cText; $lr.Font=New-Object System.Drawing.Font('Segoe UI',9)
-        $lrList=New-Object System.Windows.Forms.ListBox; $lrList.Size=New-Object System.Drawing.Size(250,470)
-        $lrList.Location=New-Object System.Drawing.Point(12,38); $lrList.BackColor=$cText; $lrList.ForeColor=$cPanel
-        $lrText=New-Object System.Windows.Forms.TextBox; $lrText.Multiline=$true; $lrText.ReadOnly=$true
-        $lrText.ScrollBars='Both'; $lrText.WordWrap=$false
-        try { $lrText.Font=New-Object System.Drawing.Font('Consolas',8.5) } catch {}
-        $lrText.Size=New-Object System.Drawing.Size(470,470); $lrText.Location=New-Object System.Drawing.Point(270,38)
-        $lrLbl=New-Object System.Windows.Forms.Label; $lrLbl.Text='Generation runs (newest first) - content on the right.'
-        $lrLbl.AutoSize=$true; $lrLbl.Location=New-Object System.Drawing.Point(12,12)
-        $lr.Controls.Add($lrLbl); $lr.Controls.Add($lrList); $lr.Controls.Add($lrText)
+        $lr.Text='Generation log & error report'
+        $lr.ClientSize=New-Object System.Drawing.Size(940,640)
+        $lr.StartPosition='CenterParent'
+        $lr.FormBorderStyle='Sizable'
+        $lr.MaximizeBox=$true
+        $lr.MinimizeBox=$true
+        $lr.MinimumSize=New-Object System.Drawing.Size(760,480)
+        $lr.BackColor=$cPanel
+        $lr.ForeColor=$cText
+        $lr.Font=New-Object System.Drawing.Font('Segoe UI',9)
+        $lr.ShowInTaskbar=$false
+        # The text size is shared by both text views; a hashtable is a
+        # reference type, so the click handlers can change it safely.
+        $lrState=@{Size=9.5}
+
+        # ---- the run log text -----------------------------------------
+        $lrText=New-Object System.Windows.Forms.TextBox
+        $lrText.Multiline=$true
+        $lrText.ReadOnly=$true
+        $lrText.WordWrap=$true
+        $lrText.ScrollBars='Vertical'
+        $lrText.BackColor=[System.Drawing.Color]::FromArgb(252,252,250)
+        $lrText.ForeColor=[System.Drawing.Color]::FromArgb(18,20,24)
+        $lrText.Font=New-Object System.Drawing.Font('Consolas',[double]$lrState.Size)
+        $lrText.Dock='Fill'
+
+        # ---- the error report text ------------------------------------
+        $lrRep=New-Object System.Windows.Forms.TextBox
+        $lrRep.Multiline=$true
+        $lrRep.ReadOnly=$true
+        $lrRep.WordWrap=$true
+        $lrRep.ScrollBars='Vertical'
+        $lrRep.BackColor=[System.Drawing.Color]::FromArgb(252,252,250)
+        $lrRep.ForeColor=[System.Drawing.Color]::FromArgb(18,20,24)
+        $lrRep.Font=New-Object System.Drawing.Font('Consolas',[double]$lrState.Size)
+        $lrRep.Dock='Fill'
+
+        $lrList=New-Object System.Windows.Forms.ListBox
+        $lrList.BackColor=$cText
+        $lrList.ForeColor=$cPanel
+        $lrList.IntegralHeight=$false
+        $lrList.Dock='Fill'
+        # v0.3.58 (user: 'make the window with the dates smaller, to fit'):
+        # the run list only holds 'date + size', so it is a narrow strip by
+        # default - the text pane gets the room it actually needs.
+        $lrList.Font=New-Object System.Drawing.Font('Segoe UI',8.5)
+        $lrList.ItemHeight=16
+
+        $lrSplit=New-Object System.Windows.Forms.SplitContainer
+        $lrSplit.Orientation='Vertical'
+        $lrSplit.Dock='Fill'
+        $lrSplit.SplitterWidth=6
+        $lrSplit.FixedPanel='Panel1'
+        $lrSplit.Panel1.Controls.Add($lrList)
+        $lrSplit.Panel2.Controls.Add($lrText)
+
+        $lrLbl=New-Object System.Windows.Forms.Label
+        $lrLbl.Text='Generation runs (newest first) - drag the splitter to widen the text.'
+        $lrLbl.AutoSize=$true
+        $lrLbl.ForeColor=$cMuted
+        $lrLbl.Dock='Top'
+
+        $lrTabRun=New-Object System.Windows.Forms.TabPage
+        $lrTabRun.Text='Run log'
+        $lrTabRun.BackColor=$cPanel
+        $lrTabRun.ForeColor=$cText
+        $lrTabRun.Padding=New-Object System.Windows.Forms.Padding(6,4,6,6)
+        $lrTabRun.Controls.Add($lrSplit)
+        $lrTabRun.Controls.Add($lrLbl)
+
+        $lrTabRep=New-Object System.Windows.Forms.TabPage
+        $lrTabRep.Text='Error report'
+        $lrTabRep.BackColor=$cPanel
+        $lrTabRep.ForeColor=$cText
+        $lrTabRep.Padding=New-Object System.Windows.Forms.Padding(6,4,6,6)
+        $lrTabRep.Controls.Add($lrRep)
+
+        $lrTabs=New-Object System.Windows.Forms.TabControl
+        $lrTabs.Dock='Fill'
+        $lrTabs.Controls.Add($lrTabRun)
+        $lrTabs.Controls.Add($lrTabRep)
+
+        # ---- the bottom bar (docked: it can never be cut off) --------
+        $lrBar=New-Object System.Windows.Forms.Panel
+        $lrBar.Dock='Bottom'
+        $lrBar.Height=48
+        $lrBar.BackColor=$cPanel
+        $lrBar.ForeColor=$cText
+
+        $lrCopy=New-Object System.Windows.Forms.Button
+        $lrCopy.Text='Copy error report'
+        $lrCopy.Size=New-Object System.Drawing.Size(140,30)
+        $lrCopy.Location=New-Object System.Drawing.Point(12,9)
+        $lrCopy.FlatStyle='Flat'
+        $lrCopy.Add_Click({ try { Copy-SgErrorReport } catch {} })
+
+        $lrOpen=New-Object System.Windows.Forms.Button
+        $lrOpen.Text='Open logs folder'
+        $lrOpen.Size=New-Object System.Drawing.Size(130,30)
+        $lrOpen.Location=New-Object System.Drawing.Point(158,9)
+        $lrOpen.FlatStyle='Flat'
+        $lrOpen.Add_Click({
+            try { Start-Process -FilePath 'explorer.exe' -ArgumentList ('"'+(Join-Path $script:AppRoot 'logs')+'"') } catch {}
+        })
+
+        $lrRefresh=New-Object System.Windows.Forms.Button
+        $lrRefresh.Text='Refresh report'
+        $lrRefresh.Size=New-Object System.Drawing.Size(120,30)
+        $lrRefresh.Location=New-Object System.Drawing.Point(294,9)
+        $lrRefresh.FlatStyle='Flat'
+        $lrRefresh.Add_Click({
+            try { $lrRep.Text=[string](Build-SgErrorReport) } catch { $lrRep.Text=('could not build the report: '+$_.Exception.Message) }
+        })
+
+        $lrWrap=New-Object System.Windows.Forms.CheckBox
+        $lrWrap.Text='Wrap lines'
+        $lrWrap.Checked=$true
+        $lrWrap.Size=New-Object System.Drawing.Size(90,24)
+        $lrWrap.Location=New-Object System.Drawing.Point(424,12)
+        $lrWrap.BackColor=$cPanel
+        $lrWrap.ForeColor=$cText
+        $lrWrap.Add_CheckedChanged({
+            try {
+                if($lrWrap.Checked){
+                    $lrText.WordWrap=$true
+                    $lrText.ScrollBars='Vertical'
+                    $lrRep.WordWrap=$true
+                    $lrRep.ScrollBars='Vertical'
+                } else {
+                    $lrText.WordWrap=$false
+                    $lrText.ScrollBars='Both'
+                    $lrRep.WordWrap=$false
+                    $lrRep.ScrollBars='Both'
+                }
+            } catch {}
+        })
+
+        $lrSetSize={
+            param([double]$NewSize)
+            try {
+                $sz=[double]$NewSize
+                if($sz -lt 7){ $sz=7 }
+                if($sz -gt 18){ $sz=18 }
+                $lrState.Size=$sz
+                $f1=New-Object System.Drawing.Font('Consolas',$sz)
+                $f2=New-Object System.Drawing.Font('Consolas',$sz)
+                $old1=$lrText.Font
+                $old2=$lrRep.Font
+                $lrText.Font=$f1
+                $lrRep.Font=$f2
+                if($old1){ try { $old1.Dispose() } catch {} }
+                if($old2){ try { $old2.Dispose() } catch {} }
+            } catch {}
+        }
+
+        $lrSmaller=New-Object System.Windows.Forms.Button
+        $lrSmaller.Text='A-'
+        $lrSmaller.Size=New-Object System.Drawing.Size(36,30)
+        $lrSmaller.Location=New-Object System.Drawing.Point(524,9)
+        $lrSmaller.FlatStyle='Flat'
+        $lrSmaller.Add_Click({ try { & $lrSetSize ([double]$lrState.Size - 0.5) } catch {} })
+
+        $lrBigger=New-Object System.Windows.Forms.Button
+        $lrBigger.Text='A+'
+        $lrBigger.Size=New-Object System.Drawing.Size(36,30)
+        $lrBigger.Location=New-Object System.Drawing.Point(564,9)
+        $lrBigger.FlatStyle='Flat'
+        $lrBigger.Add_Click({ try { & $lrSetSize ([double]$lrState.Size + 0.5) } catch {} })
+
+        $lrClose=New-Object System.Windows.Forms.Button
+        $lrClose.Text='Close'
+        $lrClose.Size=New-Object System.Drawing.Size(90,30)
+        $lrClose.Dock='Fill'
+        $lrClose.FlatStyle='Flat'
+        $lrClose.Add_Click({ $lr.Close() })
+        # v0.3.58: the Close button lives in a right-docked panel. An
+        # anchored button was placed before the bar knew its real width, so
+        # it ended up outside the window - a docked panel cannot.
+        $lrCloseWrap=New-Object System.Windows.Forms.Panel
+        $lrCloseWrap.Dock='Right'
+        $lrCloseWrap.Width=110
+        $lrCloseWrap.BackColor=$cPanel
+        $lrCloseWrap.Padding=New-Object System.Windows.Forms.Padding(12,9,8,9)
+        $lrCloseWrap.Controls.Add($lrClose)
+
+        $lrBar.Controls.Add($lrCopy)
+        $lrBar.Controls.Add($lrOpen)
+        $lrBar.Controls.Add($lrRefresh)
+        $lrBar.Controls.Add($lrWrap)
+        $lrBar.Controls.Add($lrSmaller)
+        $lrBar.Controls.Add($lrBigger)
+        $lrBar.Controls.Add($lrCloseWrap)
+
+        # Fill first, then the docked bottom bar: the bar is docked first and
+        # the tabs take the rest (WinForms docks the LAST added control first).
+        $lr.Controls.Add($lrTabs)
+        $lr.Controls.Add($lrBar)
+
         $runFiles=@()
         try {
             $runFiles=@(Get-ChildItem (Join-Path $script:AppRoot 'logs') -Filter 'run-*.txt' -File -ErrorAction SilentlyContinue |
@@ -10028,27 +10229,25 @@ try {
                 $t2=[System.IO.File]::ReadAllText($f2.FullName)
                 if($t2.Length -gt 300000){ $t2=('(truncated - full file: '+$f2.FullName+")`r`n"+$t2.Substring($t2.Length-300000)) }
                 $lrText.Text=$t2
+                $lrText.SelectionStart=0
+                $lrText.ScrollToCaret()
             } elseif($runFiles.Count -eq 0){ $lrText.Text='No generation logs yet. A log is written for EVERY generation (raw engine stdout/stderr) into logs\run-*.txt.' }
         } catch { $lrText.Text=('could not read: '+$_.Exception.Message) } }
         $lrList.Add_SelectedIndexChanged($lrSel)
         if($runFiles.Count -gt 0){ $lrList.SelectedIndex=0 }
-        $lrCopy=New-Object System.Windows.Forms.Button; $lrCopy.Text='Copy error report'
-        $lrCopy.Size=New-Object System.Drawing.Size(130,30); $lrCopy.Location=New-Object System.Drawing.Point(12,514)
-        $lrCopy.FlatStyle='Flat'
-        $lrCopy.Add_Click({ try { Copy-SgErrorReport } catch {} })
-        $lrOpen=New-Object System.Windows.Forms.Button; $lrOpen.Text='Open logs folder'
-        $lrOpen.Size=New-Object System.Drawing.Size(120,30); $lrOpen.Location=New-Object System.Drawing.Point(150,514)
-        $lrOpen.FlatStyle='Flat'
-        $lrOpen.Add_Click({
-            try { Start-Process -FilePath 'explorer.exe' -ArgumentList ('"'+(Join-Path $script:AppRoot 'logs')+'"') } catch {}
+
+        # v0.3.58: show the report instead of only copying it.
+        try { $lrRep.Text=[string](Build-SgErrorReport) } catch { $lrRep.Text=('the error report could not be built: '+$_.Exception.Message) }
+
+        # v0.3.58: the splitter needs a real size before it can be placed.
+        $lr.Add_Load({
+            try { $lrSplit.Panel1MinSize=140 } catch {}
+            try { $lrSplit.Panel2MinSize=280 } catch {}
+            try { $lrSplit.SplitterDistance=205 } catch {}
         })
-        $lrClose=New-Object System.Windows.Forms.Button; $lrClose.Text='Close'
-        $lrClose.Size=New-Object System.Drawing.Size(90,30); $lrClose.Location=New-Object System.Drawing.Point(650,514)
-        $lrClose.FlatStyle='Flat'
-        $lrClose.Add_Click({ $lr.Close() })
-        $lr.AcceptButton=$lrClose; $lr.CancelButton=$lrClose
-        $lr.Controls.Add($lrCopy); $lr.Controls.Add($lrOpen); $lr.Controls.Add($lrClose)
-    Enable-SgKeyToggle $lr 0x45  # v0.3.57: same key closes the window
+        $lr.AcceptButton=$lrClose
+        $lr.CancelButton=$lrClose
+        Enable-SgKeyToggle $lr 0x45  # v0.3.57: same key closes the window
         try { [void]$lr.ShowDialog($f) } finally { try { $lr.Dispose() } catch {} }
     }
     # v0.3.57 (user): pressing the SAME shortcut again while one of the

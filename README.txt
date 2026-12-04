@@ -1,4 +1,4 @@
-﻿SOOTGLASS STUDIO (v0.3.57)
+﻿SOOTGLASS STUDIO (v0.3.58)
 ===========================
 Generate images with the open MOSS-Image model on your own computer - with
 one download, one window, and zero command line.
@@ -164,6 +164,14 @@ ____________________________________________________________________________
  GOOD TO KNOW
 ____________________________________________________________________________
 
+ - v0.3.58: the Log & error report window (Ctrl+E) is a real window now.
+   It resizes (drag the edges, or maximise it), the buttons sit in a bar
+   that is pinned to the bottom, so no button can be cut off again, and the
+   log text WRAPS - a long engine line no longer runs off the right edge.
+   The run list is a narrow strip (drag the splitter to widen it if you
+   want more of it), 'Wrap lines' turns the wrapping off for wide lines,
+   'A-'/'A+' change the text size, and a second tab SHOWS the anonymised
+   error report instead of only copying it to the clipboard.
  - v0.3.57: everything knows which precision made an image. A deliberate
    Q8 switch can no longer be undone by a second, older copy of Sootglass
    (the model pair is merged on save instead of overwritten), the model
