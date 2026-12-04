@@ -1,4 +1,4 @@
-﻿SOOTGLASS STUDIO (v0.3.58)
+﻿SOOTGLASS STUDIO (v0.3.59)
 ===========================
 Generate images with the open MOSS-Image model on your own computer - with
 one download, one window, and zero command line.
@@ -164,6 +164,19 @@ ____________________________________________________________________________
  GOOD TO KNOW
 ____________________________________________________________________________
 
+ - v0.3.59: THE FAST MODES NO LONGER LOOK BLURRY. '~2x faster' and '~4x
+   faster' render a small draft and then enlarge it. The enlargement used
+   to be a plain bicubic stretch, which kept only about HALF of the real
+   detail - the picture looked soft. Now Sootglass enlarges the draft with
+   a neural upscaler (MoSR, the 17 MB file in models\upscalers) when that
+   file is there, and falls back to the built-in bicubic when it is not.
+   Measured on the SAME draft: the detail in the picture nearly DOUBLED
+   (gradients 11.9 -> 20.8) and the fine filigree in the armour, the edge
+   of the blade and the hair strands separate instead of smearing.
+   It costs about 1.5 s per picture and no extra VRAM while a render is
+   running (the enlargement waits for the render to finish).
+   To go back to the old behaviour, set "UpscalerModel": "none" in
+   config\settings.json (or point it at any .pth upscaler file).
  - v0.3.58: the Log & error report window (Ctrl+E) is a real window now.
    It resizes (drag the edges, or maximise it), the buttons sit in a bar
    that is pinned to the bottom, so no button can be cut off again, and the

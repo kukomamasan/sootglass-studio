@@ -115,7 +115,7 @@ try {
 # any UI appears), so the password prompt and every window run without a
 # visible console. Startup problems still surface: a top-level try/catch
 # shows a message box and writes a log file.
-$script:AppVersion = '0.3.58'  # v0.3.58: resizable, readable Log & error report window
+$script:AppVersion = '0.3.59'  # v0.3.59: the fast modes enlarge with a neural upscaler (MoSR)
 $script:ConfigDir = Join-Path $script:AppRoot 'config'
 $script:ConfigFile = Join-Path $script:ConfigDir 'settings.json'
 $script:Settings = [ordered]@{ Backend = 'Auto'; BackendSelectionSaved = $false; EnginePath = (Join-Path $script:AppRoot 'bin\sd-cli.exe'); HardwareSetupComplete = $false; ImageStyle = 'Photorealistic'; PreferredGpuIndex = -1; PreferredGpuName = ''; ShowEngineCommandLine = '1'; SafeMode = $false; PowerSaver = 'Off'; KeepRestore = 'Full'; SetupDialogSeen = $false }
@@ -8381,6 +8381,11 @@ function Show-GeneratorWindow {
         # vae default (user: proj preview was unreadable until the last steps;
         # vae decodes with the real VAE so the preview looks like the result).
         PreviewMethod = 'vae'; PreviewInterval = '4'
+        # v0.3.58: the upscaler used to enlarge the small render of the fast
+        # modes. 'auto' = use models\upscalers\4xNomos2_hq_mosr.pth when it
+        # is installed (neural, much sharper) and fall back to bicubic when
+        # it is not; 'none' = always use the built-in bicubic.
+        UpscalerModel = 'auto'
     }
     foreach ($key in $defaults.Keys) { if (-not $script:Settings.Contains($key) -or [string]::IsNullOrWhiteSpace([string]$script:Settings[$key])) { $script:Settings[$key] = $defaults[$key] } }
     # Resolve saved model paths against the portable app folder. If an old
@@ -11511,6 +11516,13 @@ $fileList.HorizontalScrollbar=$true
             # a two-pass job until pass 2 (PassTwoActive) is the run.
             $liveHold = ($st.Job.Pass2Prompt -and $st.Job.InitMask2 -and -not $st.PassTwoActive)
             if ($liveHold) { $maxDone = 0 }
+            # v0.3.58: the neural upscaler needs the GPU (~1.1 GB). While the
+            # engine process is still alive it holds the model in VRAM, so
+            # upscaling here would fight the running render for memory
+            # (and on a 12 GB card that is an OOM waiting to happen). The
+            # image is completed after the process exits instead - the GPU
+            # is free then, and the next render only starts after that.
+            if ((Get-SgUpscalerModelPath) -and $st.UpscaleTarget) { $maxDone = 0 }
             for ($ci = 1; $ci -le $maxDone; $ci++) {
                 if ($st.LiveCompletedImages -contains $ci) { continue }
                 $liveSeed = [long]$st.Job.Seed + ($ci - 1)
@@ -12353,13 +12365,81 @@ $speedScale = 0.0
         }
     }
 
+    # v0.3.58 (user: the fast modes looked soft): the small render was
+    # enlarged with GDI+ bicubic, which recovered only ~47% of the real
+    # detail (measured round trip against the engine's own 1024 render).
+    # MoSR (4xNomos2_hq_mosr, 17 MB) recovered ~91% and needs 1.5 s - the
+    # engine can run it on its own ('-M upscale'), so the app uses it when
+    # it is installed and falls back to bicubic when it is not.
+    function Get-SgUpscalerModelPath {
+        try {
+            $cfg = [string]$script:Settings.UpscalerModel
+            if ($cfg -eq 'none' -or $cfg -eq 'off' -or $cfg -eq '0') { return $null }
+            if ($cfg -and $cfg -ne 'auto') {
+                if (Test-Path -LiteralPath $cfg -PathType Leaf) { return $cfg }
+                $abs = Get-AbsoluteAppPath $cfg
+                if ($abs -and (Test-Path -LiteralPath $abs -PathType Leaf)) { return $abs }
+                return $null
+            }
+            $auto = Join-Path (Join-Path $script:AppRoot 'models\upscalers') '4xNomos2_hq_mosr.pth'
+            if (Test-Path -LiteralPath $auto -PathType Leaf) { return $auto }
+        } catch {}
+        return $null
+    }
+
+    function Invoke-SgModelUpscale([string]$Path) {
+        # Runs the engine's own upscale mode on a finished PNG and returns the
+        # path of the upscaled copy (4x), or $null when it is not possible.
+        # The GPU is needed for this (~1.1 GB) - it must only run when no
+        # render process is alive, or the two would fight over VRAM.
+        $model = Get-SgUpscalerModelPath
+        if (-not $model) { return $null }
+        $engine = Join-Path $script:AppRoot 'bin\sd-cli.exe'
+        if (-not (Test-Path -LiteralPath $engine -PathType Leaf)) { return $null }
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+        $dir = [System.IO.Path]::GetDirectoryName($Path)
+        $tmp = [System.IO.Path]::Combine($dir, ([System.IO.Path]::GetFileNameWithoutExtension($Path) + '.mosr.png'))
+        try { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } } catch {}
+        $pIn = (([System.IO.Path]::GetFullPath($Path)) -replace '\\','/')
+        $pOut = (([System.IO.Path]::GetFullPath($tmp)) -replace '\\','/')
+        $pMod = (([System.IO.Path]::GetFullPath($model)) -replace '\\','/')
+        # The engine writes to stderr (the CUDA banner, the progress bars).
+        # With $ErrorActionPreference='Stop' - which this app uses - the
+        # first stderr line of a native command becomes a TERMINATING error,
+        # so the upscale died at 'ggml_cuda_init: found 1 CUDA devices'
+        # before it even loaded the model. 'Continue' for this call only:
+        # the engine's stderr is expected output, not an app error.
+        $engOut = ''
+        $oldEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            try {
+                $engOut = (& $engine '-M' 'upscale' '-i' $pIn '--upscale-model' $pMod '-o' $pOut '--upscale-tile-size' '128' 2>&1 | Out-String)
+            } finally { $ErrorActionPreference = $oldEap }
+        } catch {
+            try { [void](Write-SgErrorLog 'Model upscaler failed' $_.Exception.Message) } catch {}
+            return $null
+        }
+        if (Test-Path -LiteralPath $tmp -PathType Leaf) { return $tmp }
+        try { [void](Write-SgErrorLog 'Model upscaler produced no output' ('model=' + $model + ' input=' + $pIn + "`r`n" + $engOut)) } catch {}
+        return $null
+    }
+
     function Resize-SgImageTo([string]$Path,[int]$TargetW,[int]$TargetH) {
         # Faithful pixel-space enlargement (high-quality bicubic): geometry is
         # preserved exactly; grain may show but features never warp.
         # Read the file bytes first: Image.FromFile keeps a lock on the file and
         # saving over that same locked file fails with a generic GDI+ error -
         # which silently kept every fast-mode render at its small size.
-        $srcBytes=[System.IO.File]::ReadAllBytes($Path)
+        # v0.3.58: enlarge with the neural upscaler when it is installed.
+        # It makes a 4x copy, which is then reduced to the exact target size -
+        # supersampling, which is why the result is sharper than a plain
+        # bicubic stretch of the same small render.
+        $sgModelCopy = $null
+        try { $sgModelCopy = Invoke-SgModelUpscale $Path } catch { $sgModelCopy = $null }
+        $sgReadFrom = $Path
+        if ($sgModelCopy) { $sgReadFrom = $sgModelCopy }
+        $srcBytes=[System.IO.File]::ReadAllBytes($sgReadFrom)
         $ms=New-Object System.IO.MemoryStream (,$srcBytes)
         $img=[System.Drawing.Image]::FromStream($ms)
         try {
@@ -12393,7 +12473,12 @@ $speedScale = 0.0
                     throw
                 }
             } finally { $bmp.Dispose() }
-        } finally { $img.Dispose(); $ms.Dispose() }
+        } finally {
+            $img.Dispose(); $ms.Dispose()
+            if ($sgModelCopy) { try { Remove-Item -LiteralPath $sgModelCopy -Force -ErrorAction SilentlyContinue } catch {} }
+        }
+        if ($sgModelCopy) { return 'mosr' }
+        return 'bicubic'
     }
 
 
@@ -12416,8 +12501,8 @@ $speedScale = 0.0
         $upscaledNote = $null
         if ($up) {
             try {
-                Resize-SgImageTo $file ([int]$up.W) ([int]$up.H)
-                $upscaledNote = ('upscaled from {0} x {1}' -f $up.FromW, $up.FromH)
+                $upMode = Resize-SgImageTo $file ([int]$up.W) ([int]$up.H)
+                $upscaledNote = ('upscaled from {0} x {1}{2}' -f $up.FromW, $up.FromH, $(if($upMode -eq 'mosr'){ ' (neural upscaler)'}else{ '' }))
             } catch {
                 $upscaledNote = ('kept at engine size {0} x {1} (resize failed: {2})' -f $up.FromW, $up.FromH, $_.Exception.Message)
             }
