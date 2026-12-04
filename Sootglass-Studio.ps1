@@ -115,7 +115,7 @@ try {
 # any UI appears), so the password prompt and every window run without a
 # visible console. Startup problems still surface: a top-level try/catch
 # shows a message box and writes a log file.
-$script:AppVersion = '0.3.60'  # v0.3.60: 'same seed for every image' - N exact copies in one run
+$script:AppVersion = '0.3.61'  # v0.3.61: 'Variations' - redraw a picked image from itself (img2img at low strength)
 $script:ConfigDir = Join-Path $script:AppRoot 'config'
 $script:ConfigFile = Join-Path $script:ConfigDir 'settings.json'
 $script:Settings = [ordered]@{ Backend = 'Auto'; BackendSelectionSaved = $false; EnginePath = (Join-Path $script:AppRoot 'bin\sd-cli.exe'); HardwareSetupComplete = $false; ImageStyle = 'Photorealistic'; PreferredGpuIndex = -1; PreferredGpuName = ''; ShowEngineCommandLine = '1'; SafeMode = $false; PowerSaver = 'Off'; KeepRestore = 'Full'; SetupDialogSeen = $false }
@@ -1814,7 +1814,11 @@ function Get-SgModelSignature([string]$DiffusionPath, [string]$LlmPath, [switch]
 # '~2x faster' gives a DIFFERENT picture, not a smaller copy.
 function Get-SgImageSeed($Job,[int]$Index) {
     $s=[long]$Job.Seed
-    if([string]$script:Settings.SameSeedForAll -ne '1'){ $s=$s + $Index - 1 }
+    # v0.3.61: a variation run ALWAYS uses a different seed per image, even
+    # when 'same seed for every image' is on - the whole point of a
+    # variation is the same picture drawn again, not the same file twice.
+    $same=([string]$script:Settings.SameSeedForAll -eq '1') -and (-not $Job.ForceDifferentSeeds)
+    if(-not $same){ $s=$s + $Index - 1 }
     return $s
 }
 
@@ -9975,6 +9979,35 @@ Add-WrapLabel $tabBatch ('OFF (default): every image of the run gets the next se
             }
         }
     })
+    # v0.3.61 VARIATIONS: redraw the SELECTED picture from itself. The
+    # button sits under 'Cut background' in the action stack.
+    $varBtn=Add-Button $left 'Variations' 384 170 150 27
+    $varBtn.Add_Click({
+        if(-not $fileList.SelectedItem){
+            [System.Windows.Forms.MessageBox]::Show($f,'Select a generated image in the list first - the variations are made from the selected PNG.','Variations',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null
+            return
+        }
+        $varSrc=[string]$fileList.SelectedItem
+        if(-not (Test-Path -LiteralPath $varSrc -PathType Leaf)){
+            [System.Windows.Forms.MessageBox]::Show($f,('That image is gone from disk:'+[Environment]::NewLine+$varSrc),'Variations',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning)|Out-Null
+            return
+        }
+        if($script:GenState -and $script:GenState.IsRunning){
+            [System.Windows.Forms.MessageBox]::Show($f,'A generation is already running. Wait for it to finish (or cancel it) before making variations.','Variations',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null
+            return
+        }
+        if(-not (Test-SgPngValid $varSrc)){
+            [System.Windows.Forms.MessageBox]::Show($f,'That file is not a complete, readable PNG - it cannot be used as a variation source.','Variations',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning)|Out-Null
+            return
+        }
+        $vinfo=Get-SgVariationSourceInfo $varSrc
+        $defCount=1
+        try { $defCount=[int][Math]::Max(1,[int]$count.Text) } catch { $defCount=1 }
+        $defSpeed=[string]$speedCombo.SelectedItem
+        $vres=Show-SgVariationDialog $varSrc $defCount $vinfo.Prompt $defSpeed
+        if($null -eq $vres){ return }
+        Start-SgVariations $varSrc $vres.Strength $vres.Count $vres.UseSourcePrompt $vres.SpeedMode
+    })
     $openOut=Add-Button $left 'Open output' 308 348 92 27
     # v0.3.46 (user: 'transparent background - worth keeping in sg?'): the
     # engine cannot generate alpha, so this is the honest post-process: cut
@@ -12597,6 +12630,9 @@ $speedScale = 0.0
                 Model = (Get-SgSidecarModelFields $job).Model; Llm = (Get-SgSidecarModelFields $job).Llm; Precision = (Get-SgSidecarModelFields $job).Precision
                 SpeedMode = [string]$job.SpeedMode
                 UpscaledFrom = $upscaledNote
+                # v0.3.61: a variation remembers what it was made from.
+                VariationOf = $(if($job.VariationSource){ Split-Path ([string]$job.VariationSource) -Leaf }else{ $null })
+                VariationStrength = $(if($job.VariationSource){ [double]$job.InitStrength }else{ $null })
                 # v0.3.45: engine timing for THIS image (null when unknown,
                 # e.g. a sidecar rewritten by an older version or a failed run).
                 SamplingSeconds = $null; TotalSeconds = $null; ItPerSec = $null
@@ -13320,7 +13356,12 @@ ulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model
         # form: Sootglass_20261203_205044_552_q8_01.png. Unknown pairs keep the
         # old neutral name - no invented tag.
         $sgNameTag = Get-SgNameTag ([string]$Job.Diffusion) ([string]$Job.Llm)
-        if ($sgNameTag) { $script:GenState.OutputPattern = Join-Path $Job.OutputPath ("Sootglass_{0}_{1}_%02d.png" -f $stamp39, $sgNameTag) }
+        # v0.3.61: a variation run says so in the file name (_var_).
+        $sgVarTag=''
+        if ($Job.VariationSource) { $sgVarTag='var' }
+        if ($sgNameTag -and $sgVarTag) { $script:GenState.OutputPattern = Join-Path $Job.OutputPath ("Sootglass_{0}_{1}_{2}_%02d.png" -f $stamp39,$sgVarTag,$sgNameTag) }
+        elseif ($sgNameTag) { $script:GenState.OutputPattern = Join-Path $Job.OutputPath ("Sootglass_{0}_{1}_%02d.png" -f $stamp39, $sgNameTag) }
+        elseif ($sgVarTag) { $script:GenState.OutputPattern = Join-Path $Job.OutputPath ("Sootglass_{0}_{1}_%02d.png" -f $stamp39, $sgVarTag) }
         else { $script:GenState.OutputPattern = Join-Path $Job.OutputPath ("Sootglass_{0}_%02d.png" -f $stamp39) }
         $script:GenState.EtaShown = $null
         $script:GenState.EtaUpdatedAt = $null
@@ -13582,6 +13623,196 @@ ulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model
 
     # --- end Timer + Process worker ---
 
+    # =====================================================================
+    # v0.3.61 (user: 'if i spot a nice image, but i want to see if it could
+    # be nicer, can it generate it?') - VARIATIONS.
+    # The engine can redraw an existing picture from itself (img2img: -i
+    # <image> --strength <s>). The composition stays where it was, only
+    # the details are drawn again:
+    #   strength 0.20-0.35 = the same picture, but the details may be
+    #                         nicer (exactly what the user asked for)
+    #   strength 0.60-0.90 = a clearly different picture, same style
+    # =====================================================================
+    function Add-SgVarLabel([string]$text,[int]$x,[int]$y,[int]$w,[int]$h,[bool]$bold=$false) {
+        $l=New-Object System.Windows.Forms.Label
+        $l.Text=$text
+        $l.Location=New-Object System.Drawing.Point($x,$y)
+        $l.Size=New-Object System.Drawing.Size($w,$h)
+        $l.ForeColor=[System.Drawing.Color]::FromArgb(205,215,232)
+        if($bold){ $l.Font=New-Object System.Drawing.Font('Segoe UI',10.5,[System.Drawing.FontStyle]::Bold) }
+        return $l
+    }
+    function Get-SgVariationSourceInfo([string]$ImagePath) {
+        # Everything we can learn about the source picture: its saved
+        # prompt (if the history code was entered), its steps and its REAL
+        # size on disk (a speed-mode run enlarges the file after the
+        # engine wrote it, so the file is the truth).
+        $info=[pscustomobject]@{ Prompt=''; Steps=0; Width=0; Height=0; HasSidecar=$false }
+        try {
+            $sc=Get-SgSidecarReadPath $ImagePath
+            if(Test-Path -LiteralPath $sc -PathType Leaf){
+                $j=Get-Content -Raw -LiteralPath $sc | ConvertFrom-Json
+                $info.HasSidecar=$true
+                $pn=@($j.PSObject.Properties.Name)
+                if($pn -contains 'Prompt'){ $info.Prompt=[string]$j.Prompt }
+                if($pn -contains 'Steps'){ $info.Steps=[int]$j.Steps }
+            }
+        } catch {}
+        try {
+            $im=[System.Drawing.Image]::FromFile($ImagePath)
+            $info.Width=[int]$im.Width; $info.Height=[int]$im.Height
+            $im.Dispose()
+        } catch {}
+        return $info
+    }
+    function Show-SgVariationDialog([string]$ImagePath,[int]$DefaultCount,[string]$SourcePrompt,[string]$DefaultSpeed) {
+        $dlg=New-Object System.Windows.Forms.Form
+        $dlg.Text='Variations'
+        $dlg.StartPosition='CenterParent'
+        $dlg.FormBorderStyle='FixedDialog'
+        $dlg.MaximizeBox=$false
+        $dlg.MinimizeBox=$false
+        $dlg.ClientSize=New-Object System.Drawing.Size(540,366)
+        $dlg.BackColor=[System.Drawing.Color]::FromArgb(18,22,31)
+        $dlg.ForeColor=[System.Drawing.Color]::FromArgb(220,228,240)
+        $dlg.ShowInTaskbar=$false
+        $dlg.Font=New-Object System.Drawing.Font('Segoe UI',9)
+        $dlg.Controls.Add((Add-SgVarLabel ('Variations of '+(Split-Path $ImagePath -Leaf)) 16 12 508 22 $true))
+        $dlg.Controls.Add((Add-SgVarLabel 'The engine redraws the picture from itself: the composition stays where it was, the details are drawn again.' 16 38 508 34))
+        # v0.3.61 (live bug): a NumericUpDown silently clamps a decimal
+        # separator the desktop locale does not use (this machine uses ',',
+        # so a typed '0.25' became the MAXIMUM 0.95 and the picture was
+        # redrawn from scratch instead of refined). A plain text box plus
+        # our own parsing has no such surprise: the text the user sees is
+        # the text we use.
+        $strNum=New-Object System.Windows.Forms.TextBox
+        $strNum.Location=New-Object System.Drawing.Point(16,90); $strNum.Size=New-Object System.Drawing.Size(74,24)
+        $strNum.Text='0.35'
+        $strNum.BackColor=[System.Drawing.Color]::FromArgb(16,21,30)
+        $strNum.ForeColor=[System.Drawing.Color]::FromArgb(220,228,240)
+        $dlg.Controls.Add($strNum)
+        $dlg.Controls.Add((Add-SgVarLabel 'strength - how much may change' 100 94 300 20))
+        $dlg.Controls.Add((Add-SgVarLabel '0.25 = almost the same picture, only the details change.' 16 118 508 18))
+        $dlg.Controls.Add((Add-SgVarLabel '0.60 = clearly different, same style and composition.' 16 136 508 18))
+        $cntNum=New-Object System.Windows.Forms.TextBox
+        $cntNum.Location=New-Object System.Drawing.Point(16,164); $cntNum.Size=New-Object System.Drawing.Size(74,24)
+        if($DefaultCount -lt 1){ $DefaultCount=1 }; if($DefaultCount -gt 32){ $DefaultCount=32 }
+        $cntNum.Text=[string]$DefaultCount
+        $cntNum.BackColor=[System.Drawing.Color]::FromArgb(16,21,30)
+        $cntNum.ForeColor=[System.Drawing.Color]::FromArgb(220,228,240)
+        $dlg.Controls.Add($cntNum)
+        $dlg.Controls.Add((Add-SgVarLabel 'how many variations' 100 168 300 20))
+        $spdCombo=New-Object System.Windows.Forms.ComboBox
+        $spdCombo.DropDownStyle='DropDownList'
+        $spdCombo.Location=New-Object System.Drawing.Point(100,192); $spdCombo.Size=New-Object System.Drawing.Size(230,24)
+        foreach($spdItem in @('Exact (full quality)','~2x faster (70%)','~4x faster (50%)')){ [void]$spdCombo.Items.Add($spdItem) }
+        if(-not $spdCombo.Items.Contains($DefaultSpeed)){ $DefaultSpeed='Exact (full quality)' }
+        $spdCombo.SelectedItem=$DefaultSpeed
+        $dlg.Controls.Add($spdCombo)
+        $dlg.Controls.Add((Add-SgVarLabel 'render speed' 16 196 80 20))
+        $dlg.Controls.Add((Add-SgVarLabel '~2x and ~4x render a smaller draft and enlarge it: roughly half / a quarter of the GPU work (and of the power), but the details come out a little softer.' 16 222 508 34))
+        $useChk=New-Object System.Windows.Forms.CheckBox
+        $useChk.Text='Use the prompt of the source image'
+        $useChk.Location=New-Object System.Drawing.Point(16,260); $useChk.AutoSize=$true
+        $useChk.ForeColor=[System.Drawing.Color]::FromArgb(205,215,232)
+        $useChk.Checked=([string]$SourcePrompt -ne '')
+        $dlg.Controls.Add($useChk)
+        $dlg.Controls.Add((Add-SgVarLabel ('Prompt: '+$(if($SourcePrompt){$SourcePrompt}else{'(not saved with the image - the prompt box will be used)'})) 16 288 508 34))
+        $okBtn=New-Object System.Windows.Forms.Button
+        $okBtn.Text='Generate'; $okBtn.Location=New-Object System.Drawing.Point(330,326); $okBtn.Size=New-Object System.Drawing.Size(94,28); $okBtn.DialogResult='OK'
+        $dlg.Controls.Add($okBtn)
+        $cancelBtn=New-Object System.Windows.Forms.Button
+        $cancelBtn.Text='Cancel'; $cancelBtn.Location=New-Object System.Drawing.Point(432,326); $cancelBtn.Size=New-Object System.Drawing.Size(92,28); $cancelBtn.DialogResult='Cancel'
+        $dlg.Controls.Add($cancelBtn)
+        $dlg.AcceptButton=$okBtn
+        $dlg.CancelButton=$cancelBtn
+        $dlg.ShowDialog($f)|Out-Null
+        if($dlg.DialogResult -ne [System.Windows.Forms.DialogResult]::OK){ return $null }
+        # What the user SEES is what runs: read the text of the strength
+        # box (the control may not have parsed it yet) and accept both
+        # '.' and ',' as the decimal separator.
+        $strength=0.35
+        $raw=([string]$strNum.Text).Trim()
+        if($raw){ $raw=$raw -replace ',','.' }
+        $parsed=0.0
+        if(-not [double]::TryParse($raw,[System.Globalization.NumberStyles]::Float,[System.Globalization.CultureInfo]::InvariantCulture,[ref]$parsed)){
+            $parsed=0.35
+        }
+        $strength=$parsed
+        if($strength -lt 0.05){ $strength=0.05 }
+        if($strength -gt 0.95){ $strength=0.95 }
+        $varCount=$DefaultCount
+        $craw=([string]$cntNum.Text).Trim()
+        $cparsed=0
+        if([int]::TryParse($craw,[ref]$cparsed) -and $cparsed -ge 1){ $varCount=$cparsed }
+        if($varCount -gt 32){ $varCount=32 }
+        $speedMode=switch([string]$spdCombo.SelectedItem){'~2x faster (70%)'{'2x'} '~4x faster (50%)'{'4x'} default{'Exact'}}
+        return [pscustomobject]@{ Strength=[double]$strength; Count=[int]$varCount; UseSourcePrompt=[bool]$useChk.Checked; SpeedMode=[string]$speedMode }
+    }
+    function Start-SgVariations([string]$ImagePath,[double]$Strength,[int]$Count,[bool]$UseSourcePrompt,[string]$SpeedMode='Exact') {
+        $info=Get-SgVariationSourceInfo $ImagePath
+        $vp=''
+        if($UseSourcePrompt -and $info.Prompt){ $vp=$info.Prompt } else { $vp=($prompt.Text -replace "(\r?\n)+",' ').Trim() }
+        if(-not $vp){
+            [System.Windows.Forms.MessageBox]::Show($f,'There is no prompt to work from. The source image has no saved prompt (the history code was not entered when it was made) and the prompt box is empty. Type a prompt and try again.','Variations',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null
+            return
+        }
+        if($info.Width -lt 64 -or $info.Height -lt 64){
+            [System.Windows.Forms.MessageBox]::Show($f,'The size of that image could not be read, so the variation cannot be prepared.','Variations',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning)|Out-Null
+            return
+        }
+        $enginePath=Get-AbsoluteAppPath ([string]$script:Settings.EnginePath)
+        $paths=@($enginePath,(Get-AbsoluteAppPath $modelControls.DiffusionModelPath.Text),(Get-AbsoluteAppPath $modelControls.LlmPath.Text),(Get-AbsoluteAppPath $modelControls.VaePath.Text),(Get-AbsoluteAppPath $modelControls.TokenizerPath.Text))
+        foreach($path in $paths){
+            if(-not(Test-Path -LiteralPath $path -PathType Leaf)){
+                [System.Windows.Forms.MessageBox]::Show($f,("A required file is missing:`r`n{0}`r`n`r`nCheck the model paths in Settings." -f $path),'Variations',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning)|Out-Null
+                return
+            }
+        }
+        $outPath=Get-AbsoluteAppPath $out.Text.Trim()
+        if(-not $outPath){
+            [System.Windows.Forms.MessageBox]::Show($f,'Choose an output folder first.','Variations',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null
+            return
+        }
+        # v0.3.61 (review fix): the engine only accepts sizes that are a
+        # multiple of 16. A picture made by the app always is; a picture
+        # from somewhere else may not be - snap it down to a size the
+        # engine can render instead of failing the run later.
+        $vW=[int]$info.Width; $vH=[int]$info.Height
+        $vSnapped=$false
+        if(-not (Test-SgImageDimension $vW)){ $vW=[int]([Math]::Floor($vW/16.0)*16); $vSnapped=$true }
+        if(-not (Test-SgImageDimension $vH)){ $vH=[int]([Math]::Floor($vH/16.0)*16); $vSnapped=$true }
+        if($vW -lt 64){ $vW=64 }
+        if($vH -lt 64){ $vH=64 }
+        if(-not $SpeedMode){ $SpeedMode='Exact' }
+        $vSteps=$info.Steps
+        if($vSteps -lt 1){ try { $vSteps=[int]$steps.Text } catch { $vSteps=24 } }
+        if($vSteps -lt 1){ $vSteps=24 }
+        $vCfg=3.0
+        try { if(-not [double]::TryParse(([string]$cfg.Text).Trim().Replace(',','.'),[System.Globalization.NumberStyles]::Float,[System.Globalization.CultureInfo]::InvariantCulture,[ref]$vCfg)){ $vCfg=3.0 } } catch { $vCfg=3.0 }
+        $gpuIndex=-1; try { $gpuIndex=[int]$script:Settings.PreferredGpuIndex } catch { $gpuIndex=-1 }
+        $samplingMethod=$null; try { $samplingMethod=[string]$script:Settings.SamplingMethod } catch {}
+        $scheduler=$null; try { $scheduler=[string]$script:Settings.Scheduler } catch {}
+        $negPrompt=[string]$script:Settings.NegativePrompt
+        $baseSeed=Get-Random -Minimum 1 -Maximum 2147483000
+        $job=[pscustomobject]@{Engine=$enginePath;Root=$script:AppRoot;Backend=[string]$script:Settings.Backend;Diffusion=$paths[1];Llm=$paths[2];Vae=$paths[3];Tokenizer=$paths[4];OutputPath=$outPath;Steps=$vSteps;Cfg=$vCfg;Width=[int]$vW;Height=[int]$vH;Count=[int]$Count;Seed=[long]$baseSeed;Prompt=$vp;GpuIndex=$gpuIndex;SpeedMode=[string]$SpeedMode;InitImage=$ImagePath;InitStrength=[double]$Strength;InitMask=$null;InitMaskMode=$null;ReferenceImage=$null;Pass2Prompt=$null;InitMask2=$null;NegativePrompt=$negPrompt;SamplingMethod=$samplingMethod;Scheduler=$scheduler;VariationSource=$ImagePath;ForceDifferentSeeds=$true}
+        $generate.Enabled=$false; $cancel.Enabled=$true; $btnPause.Enabled=$true; $btnPause.Text='&Pause'
+        $log.Clear()
+        $status.Text=('Variations of '+(Split-Path $ImagePath -Leaf)+' - strength {0}, {1} image(s), {2}' -f $Strength,$Count,$SpeedMode)
+        try { $log.AppendText(("`r`nVariations: redrawing {0} from itself (strength {1}, {2} image(s), size {3} x {4}, mode {5}, seed {6})." -f (Split-Path $ImagePath -Leaf),$Strength,$Count,$vW,$vH,$SpeedMode,$baseSeed)) } catch {}
+        if($vSnapped){ try { $log.AppendText(("`r`nThe source size is not a multiple of 16 - the run uses {0} x {1} (the engine's size rule)." -f $vW,$vH)) } catch {} }
+        # v0.3.61 (review fix): Start-SgGeneration can refuse the run (a
+        # self-update in progress, a Vulkan size rule). Then no process is
+        # running - so the buttons must go back to their idle state, or
+        # Generate stays dead until the app is restarted.
+        try {
+            Start-SgGeneration -Job $job
+        } finally {
+            if(-not ($script:GenState -and $script:GenState.IsRunning)){
+                $generate.Enabled=$true; $cancel.Enabled=$false; $btnPause.Enabled=$false
+            }
+        }
+    }
     $generate.Add_Click({
         # Prompts are sent to the engine as a single line; pasted multi-line text is
         # flattened so no characters are lost or misinterpreted in process arguments.

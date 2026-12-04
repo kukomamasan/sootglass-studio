@@ -1,4 +1,4 @@
-﻿SOOTGLASS STUDIO (v0.3.60)
+﻿SOOTGLASS STUDIO (v0.3.61)
 ===========================
 Generate images with the open MOSS-Image model on your own computer - with
 one download, one window, and zero command line.
@@ -164,7 +164,40 @@ ____________________________________________________________________________
  GOOD TO KNOW
 ____________________________________________________________________________
 
- - v0.3.60: YOU CAN FINALLY ASK FOR 3 IMAGES. The 'Images' list used to hold
+ - v0.3.61: TRY A NEW VARIATION OF A PICTURE YOU ALREADY MADE. Select an
+   image in the 'Generated images' list, then click 'Variations' next to
+   'Cut background'. Sootglass redraws that picture from itself: the scene
+   stays in place, but the details are drawn again. A low strength keeps
+   almost everything and mainly changes fine detail; a higher strength
+   changes the picture more clearly while keeping its style and composition.
+   The dialog asks for a strength from 0.05 to 0.95 (default 0.35), the
+   number of variations (1 to 32, defaulting to the Images count), and the
+   render speed: 'Exact (full quality)', '~2x faster (70%)' or '~4x faster
+   (50%)'. The fast modes render a smaller draft and enlarge it with the
+   neural upscaler. They use roughly half or a quarter of the GPU work and
+   power, but the final details are a little softer.
+   'Use the prompt of the source image' is ticked by default. If the prompt
+   was not saved by the app's privacy history feature, the dialog says so
+   and uses the prompt box instead.
+   The strength is read as text, so a decimal point works in every locale.
+   This matters here: this computer uses a comma as the decimal separator,
+   and a numeric spinner silently changed 0.25 into 0.95. Every variation
+   gets its own seed, even when 'same seed for every image' is switched on,
+   so a variation cannot be the same file twice. The output is named
+   Sootglass_<stamp>_var_<precision>_01.png (and _02, _03...); its sidecar
+   records the source as VariationOf, plus VariationStrength, SpeedMode and
+   the seed. The source must be a valid PNG. If its size is not a multiple
+   of 16, the app snaps it down to a size the engine accepts.
+   Measured live on an RTX 3080 Ti (int8 diffusion, Q8_0 LLM, 1360x768,
+   24 steps, MOSS-Image): strength 0.25 in ~2x mode took 4.0 s to sample and
+   12.7 s in total including the model load. Its mean pixel difference from
+   the source was 10.0, with about 26-31% of pixels visibly changed, mainly
+   fine detail. The same test at strength 0.95 took 19.3 s to sample and
+   29.4 s in total; mean difference was 39.8. So ~2x was about 2.3x faster
+   and used roughly half the GPU energy. The result kept the same apple,
+   table, window and light; only the wood grain, highlights and small details
+   changed.
+ The 'Images' list used to hold
    1, 2, 4, 8, 16, 32, 64... - powers of two only - so 3 (or 5, or 6) could
    not be picked at all. Every count from 1 to 32 is there now, then 64, 128,
    256, 512 and 1000.
