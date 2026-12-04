@@ -1,4 +1,4 @@
-﻿SOOTGLASS STUDIO (v0.3.59)
+﻿SOOTGLASS STUDIO (v0.3.60)
 ===========================
 Generate images with the open MOSS-Image model on your own computer - with
 one download, one window, and zero command line.
@@ -164,6 +164,30 @@ ____________________________________________________________________________
  GOOD TO KNOW
 ____________________________________________________________________________
 
+ - v0.3.60: YOU CAN FINALLY ASK FOR 3 IMAGES. The 'Images' list used to hold
+   1, 2, 4, 8, 16, 32, 64... - powers of two only - so 3 (or 5, or 6) could
+   not be picked at all. Every count from 1 to 32 is there now, then 64, 128,
+   256, 512 and 1000.
+ - v0.3.60: WANT THE SAME PICTURE THREE TIMES? Now you can. Settings ->
+   'Batch & seeds' -> tick 'Same seed for every image (identical copies)'.
+   With 'Images' set to 3 the run then produces three IDENTICAL pictures.
+   Without the tick every image of a run gets the NEXT seed (42, 43, 44...)
+   and you get three different variations of the same scene.
+   IMPORTANT, and the reason this is not obvious: a seed only reproduces a
+   picture when the PROMPT, the SEED, the MODEL PAIR, the STEPS and the
+   RENDER SIZE are all the same. The faster modes (~2x, ~4x) render a
+   SMALLER picture - a different latent grid - so the same seed there gives a
+   completely DIFFERENT picture, not a smaller copy of the same one. To
+   compare modes, keep the mode and the resolution fixed.
+   The sidecar (.json) of every image now says the seed that was REALLY
+   used - with the tick on, three images say seed 42, not 42/43/44.
+   Measured on this machine (int8 + Q8 LLM, 1360x768, 24 steps) with the
+   current engine (master-1187):
+     Exact  1360x768   20.2 s sampling   29.1 s total
+     ~2x     944x528   11.6 s sampling   19.6 s total
+     ~4x     672x384    6.7 s sampling   14.8 s total
+   (the totals include the model load; the ~2x/~4x totals do NOT include
+   the ~1.5 s neural enlargement, which happens after the render)
  - v0.3.59: THE FAST MODES NO LONGER LOOK BLURRY. '~2x faster' and '~4x
    faster' render a small draft and then enlarge it. The enlargement used
    to be a plain bicubic stretch, which kept only about HALF of the real

@@ -115,7 +115,7 @@ try {
 # any UI appears), so the password prompt and every window run without a
 # visible console. Startup problems still surface: a top-level try/catch
 # shows a message box and writes a log file.
-$script:AppVersion = '0.3.59'  # v0.3.59: the fast modes enlarge with a neural upscaler (MoSR)
+$script:AppVersion = '0.3.60'  # v0.3.60: 'same seed for every image' - N exact copies in one run
 $script:ConfigDir = Join-Path $script:AppRoot 'config'
 $script:ConfigFile = Join-Path $script:ConfigDir 'settings.json'
 $script:Settings = [ordered]@{ Backend = 'Auto'; BackendSelectionSaved = $false; EnginePath = (Join-Path $script:AppRoot 'bin\sd-cli.exe'); HardwareSetupComplete = $false; ImageStyle = 'Photorealistic'; PreferredGpuIndex = -1; PreferredGpuName = ''; ShowEngineCommandLine = '1'; SafeMode = $false; PowerSaver = 'Off'; KeepRestore = 'Full'; SetupDialogSeen = $false }
@@ -1801,6 +1801,21 @@ function Get-SgModelSignature([string]$DiffusionPath, [string]$LlmPath, [switch]
     $dShort = if ($dLeaf -match '(?i)int8') { 'int8' } elseif ($dLeaf -match '(?i)bf16|fp16|f16') { 'bf16' } elseif ($dLeaf) { [System.IO.Path]::GetFileNameWithoutExtension($dLeaf) } else { '?' }
     $lShort = if ($lLeaf -match '(?i)Q4') { 'Q4' } elseif ($lLeaf -match '(?i)Q8') { 'Q8' } elseif ($lLeaf -match '(?i)BF16|FP16|F16') { 'bf16' } elseif ($lLeaf) { [System.IO.Path]::GetFileNameWithoutExtension($lLeaf) } else { '?' }
     return @{ Key = ((($dLeaf.ToLowerInvariant()) + '|' + ($lLeaf.ToLowerInvariant()))); Short = ($dShort + '+' + $lShort); Model = $dLeaf; Llm = $lLeaf }
+}
+
+# v0.3.60 (user: 'how can you make 3 exactish images?'): by default every
+# image of a run gets the NEXT seed (42, 43, 44...), so the pictures are
+# different variations of one scene. With SameSeedForAll the whole run uses
+# ONE seed, so the run produces N identical copies - the only way to get the
+# same picture more than once.
+# A seed only reproduces a picture when EVERYTHING is the same: the prompt,
+# the seed, the MODEL PAIR, the steps and the RENDER SIZE. The fast modes
+# render a smaller picture (a different latent grid), so the same seed in
+# '~2x faster' gives a DIFFERENT picture, not a smaller copy.
+function Get-SgImageSeed($Job,[int]$Index) {
+    $s=[long]$Job.Seed
+    if([string]$script:Settings.SameSeedForAll -ne '1'){ $s=$s + $Index - 1 }
+    return $s
 }
 
 function Add-SgBenchmarkEntry {
@@ -6891,6 +6906,10 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
     # and was unreadable on the dark background - use the standard muted
     # color ($cMuted) like every other caption, with a little more height.
     $variantDesc=New-Object System.Windows.Forms.Label; $variantDesc.Location=New-Object System.Drawing.Point(306,364); $variantDesc.Size=New-Object System.Drawing.Size(200,48); $variantDesc.ForeColor=$cMuted; $g.Controls.Add($variantDesc)
+    # v0.3.60: the text was clipped ('...up to CUD'). Wrap it at the width of
+    # the gap it lives in and let it grow downward, but never into the row
+    # below (ALSO MAKE AVAILABLE starts at y=414).
+    $variantDesc.MaximumSize=New-Object System.Drawing.Size(208,48)
     # v0.3.56: independent side-by-side engine updater. The primary install
     # button intentionally leaves an already-installed CPU/Vulkan folder alone;
     # this control refreshes the chosen copy only and never changes the active
@@ -6924,9 +6943,9 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
                         $dMaj=0
                         try { $dMaj=[int](([string]$script:SgDlgDriverCuda).Split('.')[0]) } catch { $dMaj=0 }
                         foreach($c in $cands){ $cMaj=0; try { $cMaj=[int]($c.Substring(4).Split('.')[0]) } catch { $cMaj=0 }; if($cMaj -le $dMaj){ $pick=$c; break } }
-                        if($pick){ $detail=('NVIDIA GPU detected - newest CUDA build your driver (up to CUDA '+$script:SgDlgDriverCuda+') supports') }
+                        if($pick){ $detail=('Your driver supports up to CUDA '+$script:SgDlgDriverCuda+', the newest build it can run') }
                     }
-                    if(-not $pick){ $pick=$cands[0]; if(-not $script:SgDlgDriverCuda){ $detail='NVIDIA GPU detected - newest CUDA build in this release (driver capability unreadable)' } }
+                    if(-not $pick){ $pick=$cands[0]; if(-not $script:SgDlgDriverCuda){ $detail='Newest CUDA build in this release (driver capability unreadable)' } }
                     $key=$pick
                 } else { $detail='NVIDIA GPU detected, but this release ships no CUDA build - Vulkan' }
             }
@@ -6941,7 +6960,11 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
         if($primaryNow -eq 'auto'){ $r=& $resolveAuto $script:SgDlgConcrete; $primaryNow=[string]$r[0]; $detailNow=[string]$r[1] }
         $desc=''
         if($vIdxNow -eq 0){
-            $desc=('Auto picks '+(& $variantLabelOf $primaryNow)+' - '+$detailNow+'.')
+            # v0.3.60: one long line was clipped in the narrow gap; two short
+            # lines fit and read better.
+            # (the label helper pads with spaces - trim them before the dot)
+            $desc=('Auto picks '+((& $variantLabelOf $primaryNow).Trim())+'.')
+            if($detailNow){ $desc+=("`r`n"+$detailNow+'.') }
         } elseif($primaryNow -like 'cuda*'){
             $desc=('For NVIDIA cards using CUDA '+$primaryNow.Substring(4)+' - the fastest option.')
             if($script:SgDlgDriverCuda){ $desc+=(' Your driver supports up to CUDA '+$script:SgDlgDriverCuda+' - a higher CUDA build may not start on it.') } else { $desc+=' The driver CUDA version could not be read - if the engine fails to start, pick a lower CUDA version or Vulkan.' }
@@ -8270,7 +8293,12 @@ $status.Text='Pick a release above to read its changelog. The engine is backed u
             }
             $notesLabel.Left = $sgW - 12 - $notesLabel.Width
             $notes.Left = $sgW - 12 - $notes.Width
-            $variantDesc.Left = $sgW - 12 - $variantDesc.Width
+            # v0.3.60 (user: 'some text jump' in the Update engine window):
+            # the variant description used to be pushed to the RIGHT edge on
+            # every resize - after a minimize/restore it landed ON TOP of the
+            # 'UPDATE INSTALLED COPY' combo and the Update button. Its home
+            # is the gap between the ENGINE VARIANT combo (ends at x=292) and
+            # that column (starts at x=520), so it stays where it was put.
             $closeBtn.Left = $sgW - 12 - $closeBtn.Width
             $repairBtn.Left = $sgW - 12 - $repairBtn.Width
         } catch {}
@@ -8386,6 +8414,9 @@ function Show-GeneratorWindow {
         # is installed (neural, much sharper) and fall back to bicubic when
         # it is not; 'none' = always use the built-in bicubic.
         UpscalerModel = 'auto'
+        # v0.3.60: '1' = every image of a run uses the SAME seed (N exact
+        # copies). '0' (default) = each image gets the next seed.
+        SameSeedForAll = '0'
     }
     foreach ($key in $defaults.Keys) { if (-not $script:Settings.Contains($key) -or [string]::IsNullOrWhiteSpace([string]$script:Settings[$key])) { $script:Settings[$key] = $defaults[$key] } }
     # Resolve saved model paths against the portable app folder. If an old
@@ -9364,6 +9395,9 @@ try {
         $tabLora=New-Object System.Windows.Forms.TabPage; $tabLora.Text='LoRA'; $tabLora.BackColor=[System.Drawing.Color]::FromArgb(18,22,31); $tabLora.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $tabLora.AutoScroll=$true; $tabs.TabPages.Add($tabLora)
         $tabSpeed=New-Object System.Windows.Forms.TabPage; $tabSpeed.Text='Speed & memory'; $tabSpeed.BackColor=[System.Drawing.Color]::FromArgb(18,22,31); $tabSpeed.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $tabSpeed.AutoScroll=$true; $tabs.TabPages.Add($tabSpeed)
         $tabTune=New-Object System.Windows.Forms.TabPage; $tabTune.Text='Advanced tuning'; $tabTune.BackColor=[System.Drawing.Color]::FromArgb(18,22,31); $tabTune.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $tabTune.AutoScroll=$true; $tabs.TabPages.Add($tabTune)
+        # v0.3.60: the batch/seeds tab - the one thing that decides whether a
+        # run gives N different variations or N identical copies.
+        $tabBatch=New-Object System.Windows.Forms.TabPage; $tabBatch.Text='Batch & seeds'; $tabBatch.BackColor=[System.Drawing.Color]::FromArgb(18,22,31); $tabBatch.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $tabBatch.AutoScroll=$true; $tabs.TabPages.Add($tabBatch)
         # ---------------- TAB 1: negative prompt + sampler/scheduler -------
         Add-AutoLabel $tabMain 'Negative prompt' 12 8 | Out-Null
         Add-WrapLabel $tabMain 'What the image should NOT contain - e.g. blurry, extra fingers, watermark. Leave it empty for none.' 12 26 576 32 | Out-Null
@@ -9566,6 +9600,23 @@ try {
         Add-WrapLabel $tabSpeed 'These only change HOW the engine runs, never what the prompt asks for. Step cache and SageAttention can slightly change fine detail - benchmark before/after in Benchmarks.' 12 336 576 44 | Out-Null
         $dlgTip.SetToolTip($sageCheck,'Engine flag --sage-attn (NVIDIA CUDA only).')
         $dlgTip.SetToolTip($autoFitCheck,'Keeps the selected backend and moves only model components that do not fit into available memory.')
+        # ---------------- TAB 5: batch & seeds --------------------------------
+        Add-AutoLabel $tabBatch 'Batch & seeds' 12 8 | Out-Null
+        Add-WrapLabel $tabBatch 'How the images of one run differ from each other.' 12 26 576 22 | Out-Null
+        $sameSeedCheck=Add-Check $tabBatch 'Same seed for every image (identical copies)' 12 56 576
+        $sameSeedCheck.AccessibleName='Same seed for every image'; $sameSeedCheck.TabIndex=0   # 0 = first control of its page (the Save button owns 1)
+        $sameSeedCheck.Checked = ([string]$script:Settings.SameSeedForAll -eq '1')
+        # NOTE: the concatenation MUST be parenthesised. Without the brackets
+# PowerShell parses 'a'+'b' in argument mode as THREE arguments and the '+'
+# lands in the next parameter (x) - which crashed the whole app when the
+# dialog was opened (v0.3.60, caught by the live test).
+Add-WrapLabel $tabBatch ('OFF (default): every image of the run gets the next seed (42, 43, 44...), so you get N different variations of the same scene.'+"`r`n"+'ON: the whole run uses ONE seed, so the run produces N identical copies.') 12 84 576 58 | Out-Null
+        # (no pipe to Out-Null here: the label OBJECT is needed for the
+        #  tooltip below - a pipe would swallow it and SetToolTip(null)
+        #  would take the whole app down)
+        $seedNote=Add-WrapLabel $tabBatch 'A seed only reproduces a picture when EVERYTHING is the same: the prompt, the seed, the model pair, the steps AND the render size. The faster modes (~2x, ~4x) render a SMALLER picture - a different latent grid - so the same seed there gives a DIFFERENT picture, not a smaller copy of the same one. For identical copies, keep the mode and the resolution fixed.' 12 148 576 76
+        $dlgTip.SetToolTip($sameSeedCheck,'The same seed for every image = N exact copies. Off = each image gets the next seed.')
+        $dlgTip.SetToolTip($seedNote,'Same prompt + same seed + same model + same steps + same render size = the same picture every time.')
         # ---------------- TAB 4: advanced tuning -----------------------------
         # v0.3.7 Advanced tuning - experiments for the user who likes tuning.
         # Everything here is optional: blank text or 'Default' means the flag
@@ -9608,6 +9659,8 @@ try {
             $script:Settings.SageAttention= if($sageCheck.Checked){'1'}else{'0'}
             $script:Settings.AutoFit= if($autoFitCheck.Checked){'1'}else{'0'}
             $script:Settings.CacheMode= if($cacheCombo.SelectedIndex -eq 1){'easycache'}else{'Off'}
+            # v0.3.60: same seed for every image in a run (N exact copies)
+            $script:Settings.SameSeedForAll= if($sameSeedCheck.Checked){'1'}else{'0'}
             $script:Settings.LivePreview= if($prevCheck.Checked){'1'}else{'0'}
             $script:Settings.PreviewMethod= switch($pvCombo.SelectedIndex){1{'vae'}2{'tae'}3{'none'}default{'proj'}}
             $script:Settings.PreviewInterval= [string]$pvNum.Value
@@ -9703,7 +9756,11 @@ try {
     # dark, pixel-clean. Custom counts still work - a stored value that is
     # not in the list is simply added as an item.
     $countLabel=Add-Label $left 'Images' 202 249 70
-    $count=New-Object System.Windows.Forms.ComboBox; $count.DropDownStyle='DropDownList'; $count.Location=New-Object System.Drawing.Point(202,271); $count.Size=New-Object System.Drawing.Size(75,26); foreach($n in @(1,2,4,8,16,32,64,128,256,512,1000)){[void]$count.Items.Add([string]$n)}
+    $count=New-Object System.Windows.Forms.ComboBox; $count.DropDownStyle='DropDownList'; $count.Location=New-Object System.Drawing.Point(202,271); $count.Size=New-Object System.Drawing.Size(75,26); # v0.3.60 (user: 'how can you make 3 exactish images?' - 'i cant even make 2'):
+    # the list was 1,2,4,8,16,32,64,... - POWERS OF TWO ONLY, so 3 (or 5,
+    # or 6...) could not be picked at all. Now every count up to 32 is there,
+    # with the big ones after it.
+    foreach($n in (@(1..32) + @(64,128,256,512,1000))){[void]$count.Items.Add([string]$n)}
     $storedCount=[string]$script:Settings.ImageCount
     if(-not $count.Items.Contains($storedCount) -and $storedCount -match '^\d+$'){[void]$count.Items.Add($storedCount)}
     try { $count.SelectedItem=$storedCount } catch {}
@@ -11486,7 +11543,9 @@ $fileList.HorizontalScrollbar=$true
         # $st.BatchIndex and the seed is the run's own sequential seed.
         $thisImage = [int]$st.BatchIndex
         $st.CurrentImageIndex = $thisImage
-        $st.CurrentImageSeed = [long]$st.Job.Seed + ($thisImage - 1)
+        # v0.3.60: the per-image seed must come from Get-SgImageSeed (the
+        # ONLY place that knows about the 'same seed for every image' switch).
+        $st.CurrentImageSeed = Get-SgImageSeed $st.Job ([int]$thisImage)
         $imageElapsed = 0.0
         if ($st.ImageStartedAt) { $imageElapsed = [Math]::Max(0, ((Get-Date) - $st.ImageStartedAt).TotalSeconds) }
         $engineProgress = $null
@@ -11525,7 +11584,7 @@ $fileList.HorizontalScrollbar=$true
             if ((Get-SgUpscalerModelPath) -and $st.UpscaleTarget) { $maxDone = 0 }
             for ($ci = 1; $ci -le $maxDone; $ci++) {
                 if ($st.LiveCompletedImages -contains $ci) { continue }
-                $liveSeed = [long]$st.Job.Seed + ($ci - 1)
+                $liveSeed = (Get-SgImageSeed $st.Job ([int]$ci))
                 if (Complete-SgBatchImage -st $st -job $st.Job -i $ci -thisSeed $liveSeed -up $st.UpscaleTarget) { [void]$st.LiveCompletedImages.Add($ci) }
             }
         }
@@ -11726,9 +11785,10 @@ $fileList.HorizontalScrollbar=$true
             # Seed -1 (random) must be resolved ONCE per job so the batch stays
             # sequential like a single-process batch was.
             try { $job.Seed = Get-Random -Minimum 0 -Maximum 2147483647 } catch { $job.Seed = 42 }
-            $log.AppendText(("`r`nRandom seed: this batch uses base seed {0} (images follow as seed+1, seed+2, ...)." -f $job.Seed))
+            $seedTail = if([string]$script:Settings.SameSeedForAll -eq '1'){ " (SAME seed for every image - identical copies)." } else { " (images follow as seed+1, seed+2, ...)." }
+            $log.AppendText(("`r`nRandom seed: this batch uses base seed {0}{1}" -f $job.Seed,$seedTail))
         }
-        $argsList.Add('-s'); $argsList.Add([string]([long]$job.Seed + $st.BatchIndex - 1))
+        $argsList.Add('-s'); $argsList.Add([string](Get-SgImageSeed $job ([int]$st.BatchIndex)))
         $argsList.Add('--batch-count'); $argsList.Add('1')
         $argsList.Add('--output-begin-idx'); $argsList.Add([string]$st.BatchIndex)
         $argsList.Add('--conditioning-cache-size'); $argsList.Add('1')
@@ -12335,13 +12395,13 @@ $speedScale = 0.0
                 } else {
                     $st.Paused = $false; $st.PausedAt = $null
                     $btnPause.Text = '&Pause'
-                    $status.Text = ("Rendering image {0} of {1} (seed {2}){3}..." -f $st.BatchIndex, $job.Count, ([long]$job.Seed + $st.BatchIndex - 1), $passSuffix)
+                    $status.Text = ("Rendering image {0} of {1} (seed {2}){3}..." -f $st.BatchIndex, $job.Count, (Get-SgImageSeed $job ([int]$st.BatchIndex)), $passSuffix)
                     $log.AppendText("`r`nPause could not be maintained after skipping; the next image is running.")
                 }
             } else {
                 $st.Paused = $false; $st.PausedAt = $null
                 $btnPause.Text = '&Pause'
-                $status.Text = ("Rendering image {0} of {1} (seed {2}){3}..." -f $st.BatchIndex, $job.Count, ([long]$job.Seed + $st.BatchIndex - 1), $passSuffix)
+                $status.Text = ("Rendering image {0} of {1} (seed {2}){3}..." -f $st.BatchIndex, $job.Count, (Get-SgImageSeed $job ([int]$st.BatchIndex)), $passSuffix)
                 if ($up) { $status.Text = ("Fast mode: rendering image {0} of {1} small (upscales when done){2}..." -f $st.BatchIndex, $job.Count, $passSuffix) }
             }
         } catch {
@@ -12761,7 +12821,9 @@ $speedScale = 0.0
         # valid finished PNG - complete/register it instead of letting the
         # batch-end loop mislabel it as corrupt.
         if ((-not $imgFailed -or ($job.Pass2Prompt -and $wasPassTwo)) -and -not ($st.SkippedImages -contains $imgIndex) -and -not ($st.LiveCompletedImages -contains $imgIndex)) {
-            $thisSeedNow = [long]$job.Seed + ($imgIndex - 1)
+            # v0.3.60: same as above - with SameSeedForAll the sidecar must
+            # say the seed that was REALLY used (42 for every image), not 42/43/44.
+            $thisSeedNow = Get-SgImageSeed $job ([int]$imgIndex)
             if (Complete-SgBatchImage -st $st -job $job -i $imgIndex -thisSeed $thisSeedNow -up $st.UpscaleTarget) { [void]$st.LiveCompletedImages.Add($imgIndex) }
         }
         if (-not $st.CancelRequested -and $imgIndex -lt [int]$job.Count) {
@@ -12796,7 +12858,7 @@ $speedScale = 0.0
             # they are neither completed nor missing.
             if ($st.SkippedImages -contains $i) { continue }
             $file = $patternBase -f $i
-            $thisSeed = if ($seedMap.ContainsKey($i)) { $seedMap[$i] } else { $job.Seed + ($i - 1) }
+            $thisSeed = if ($seedMap.ContainsKey($i)) { $seedMap[$i] } else { (Get-SgImageSeed $job ([int]$i)) }
             if ($exitCode -eq 0 -and (Test-Path -LiteralPath $file) -and (Test-SgPngValid $file)) {
                 $ok++
                 $upscaledNote = $null
