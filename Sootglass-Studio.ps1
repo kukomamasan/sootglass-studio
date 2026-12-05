@@ -10670,6 +10670,7 @@ try {
     try {
         $buf=New-Object byte[] 1048576
         while(($read=$in.Read($buf,0,$buf.Length)) -gt 0){
+            if($State['CancelRequested']){ throw 'cancelled by the user' }
             $out.Write($buf,0,$read)
             $State['Bytes']=[long]$State['Bytes']+$read
         }
@@ -11304,6 +11305,291 @@ function Get-SgLibraryKeepFile {
     if($leaf -eq 'merges.txt' -or $leaf -eq 'vocab.json'){ return $true }
     return $false
 }
+function Get-SgLibraryLedgerPath {
+    # The list of the files Sootglass downloaded from the library. It is
+    # the only place that knows what belongs to a download - so a download
+    # can be undone exactly, and nothing else is ever touched.
+    return (Join-Path (Join-Path $script:AppRoot 'config') 'library-downloads.json')
+}
+function Read-SgLibraryLedger {
+    $out=@()
+    $p=Get-SgLibraryLedgerPath
+    try {
+        if(-not (Test-Path -LiteralPath $p)){ return @() }
+        $txt=Get-Content -Raw -LiteralPath $p -ErrorAction Stop
+        if(-not $txt){ return @() }
+        $j=$txt | ConvertFrom-Json
+        foreach($s in @($j.sets)){
+            if($null -eq $s){ continue }
+            $files=@()
+            foreach($f in @($s.files)){
+                if($null -eq $f){ continue }
+                if(-not [string]$f.dest){ continue }
+                $files += [pscustomobject]@{
+                    Slot=[string]$f.slot
+                    File=[string]$f.file
+                    Dest=[string]$f.dest
+                    Repo=[string]$f.repo
+                    Rel=[string]$f.rel
+                    Size=[int64]$f.size
+                    Sha256=[string]$f.sha256
+                    Url=[string]$f.url
+                }
+            }
+            if(-not $files.Count){ continue }
+            $out += [pscustomobject]@{ Id=[string]$s.id; Model=[string]$s.model; Doc=[string]$s.doc; When=[string]$s.when; Files=$files }
+        }
+    } catch {}
+    return @($out)
+}
+function Save-SgLibraryLedger([object[]]$Sets) {
+    # The ledger is written atomically: a half written file would lose the
+    # knowledge of what was downloaded - and then nothing could be undone.
+    $p=Get-SgLibraryLedgerPath
+    $dir=Split-Path -Parent $p
+    try { if(-not (Test-Path -LiteralPath $dir)){ New-Item -ItemType Directory -Path $dir -Force | Out-Null } } catch {}
+    $setsOut=@()
+    foreach($s in @($Sets)){
+        if($null -eq $s){ continue }
+        $fs=@()
+        foreach($f in @($s.Files)){
+            $fs += [pscustomobject]@{ slot=[string]$f.Slot; file=[string]$f.File; dest=[string]$f.Dest; repo=[string]$f.Repo; rel=[string]$f.Rel; size=[int64]$f.Size; sha256=[string]$f.Sha256; url=[string]$f.Url }
+        }
+        $setsOut += [pscustomobject]@{ id=[string]$s.Id; model=[string]$s.Model; doc=[string]$s.Doc; when=[string]$s.When; files=$fs }
+    }
+    $json=([pscustomobject]@{ sets=$setsOut } | ConvertTo-Json -Depth 6)
+    $tmp=$p+'.tmp'
+    try {
+        Set-Content -LiteralPath $tmp -Value $json -Encoding UTF8 -ErrorAction Stop
+        Move-Item -LiteralPath $tmp -Destination $p -Force -ErrorAction Stop
+        return $true
+    } catch { return $false }
+}
+function Add-SgLibraryLedgerSet([string]$Model,[string]$Doc,[object[]]$Files) {
+    # Remember a download. The same model downloaded again is one entry
+    # with the newest files - the older ones are removed with it.
+    if(-not $Files -or -not @($Files).Count){ return $null }
+    $sets=@(Read-SgLibraryLedger)
+    $entry=[pscustomobject]@{ Id=(Get-Date).ToString('yyyyMMdd-HHmmss'); Model=$Model; Doc=$Doc; When=(Get-Date).ToString('yyyy-MM-dd HH:mm'); Files=@($Files) }
+    $rest=@($sets | Where-Object { [string]$_.Model -ne $Model })
+    [void](Save-SgLibraryLedger (@($rest)+@($entry)))
+    return $entry
+}
+function Get-SgLibraryInstalledSets {
+    # The downloads whose files are still on the disk. A file that was
+    # removed by hand is not counted - that set is shown as gone.
+    $out=@()
+    foreach($s in @(Read-SgLibraryLedger)){
+        $files=@()
+        $missing=$false
+        foreach($f in @($s.Files)){
+            $full=$null
+            try { $full=Get-AbsoluteAppPath ([string]$f.Dest) } catch {}
+            if($full -and (Test-Path -LiteralPath $full -PathType Leaf)){ $files+=$f } else { $missing=$true }
+        }
+        if(-not $files.Count){ continue }
+        $out += [pscustomobject]@{ Id=[string]$s.Id; Model=[string]$s.Model; Doc=[string]$s.Doc; When=[string]$s.When; Files=$files; Missing=$missing }
+    }
+    return @($out)
+}
+function Get-SgLibrarySlotPlan([object[]]$Files) {
+    # Which file fills which slot of the app? The biggest file of a slot
+    # is the weights; a model that is split into pieces is used as the
+    # WHOLE set (the engine finds the pieces in the folder).
+    $plan=@{}
+    $shards=@{}
+    foreach($t in @($Files)){
+        if($null -eq $t){ continue }
+        $key=([string]$t.Slot) -replace '^[-\-]+',''
+        $key=$key.ToLowerInvariant()
+        $leaf=[string]$t.File
+        $ext=$leaf.ToLowerInvariant()
+        $fits=$false
+        switch -Regex ($key) {
+            '^(diffusion-model|model)$'   { $fits=($ext -match '\.(safetensors|gguf)$') }
+            '^(llm|text_encoder|t5xxl|clip_l|clip_g)$' { $fits=($ext -match '\.(gguf|safetensors)$') }
+            '^vae$'                        { $fits=($ext -match '\.(safetensors|bin)$') }
+            '^tokenizer$'                  { $fits=($ext -match '\.(json|model|txt)$') }
+            default                       { $fits=$false }
+        }
+        if(-not $fits){ continue }
+        $stem=Get-SgSafeStem $leaf
+        if($stem -match '(?i)-\d+-of-\d+$'){
+            $setKey=$key+'|'+(($stem -replace '(?i)-\d+-of-\d+$',''))
+            if(-not $shards.ContainsKey($setKey)){ $shards[$setKey]=@() }
+            $shards[$setKey]+=$t
+            continue
+        }
+        if((-not $plan.ContainsKey($key)) -or ([int64]$t.Size -gt [int64]$plan[$key].Size)){ $plan[$key]=$t }
+    }
+    return [pscustomobject]@{ Single=$plan; Shards=$shards }
+}
+function Set-SgLibraryModelPaths([object[]]$Files) {
+    # Point the app at a set of model files - the switch between models.
+    # The slot of every file says what it is; the app is told about the
+    # weights, the text reader, the decoder and the tokenizer.
+    $map=@{ 'diffusion-model'='DiffusionModelPath'; 'model'='DiffusionModelPath'; 'llm'='LlmPath'; 'text_encoder'='LlmPath'; 'vae'='VaePath'; 'tokenizer'='TokenizerPath'; 't5xxl'='T5xxlPath' }
+    $plan=Get-SgLibrarySlotPlan $Files
+    $changed=@()
+    foreach($key in $plan.Single.Keys){
+        $t=$plan.Single[$key]
+        if(-not $map.ContainsKey($key)){ continue }
+        $script:Settings[$map[$key]]=Get-RelativeAppPath (Get-AbsoluteAppPath ([string]$t.Dest))
+        $changed+=([string]$map[$key])
+    }
+    foreach($setKey in $plan.Shards.Keys){
+        $key=([string]$setKey -split '\|')[0]
+        if(-not $map.ContainsKey($key)){ continue }
+        $set=@($plan.Shards[$setKey])
+        if(-not $set.Count){ continue }
+        $dir=Split-Path -Parent ([string]$set[0].Dest)
+        $names=@($set | ForEach-Object { Get-SgSafeLeaf ([string]$_.Dest) })
+        $script:Settings[$map[$key]]=Get-RelativeAppPath (Get-AbsoluteAppPath ($dir+''+(($names|Sort-Object) -join ',')))
+        $changed+=([string]$map[$key])
+    }
+    if($changed.Count){ try { [void](Save-Settings) } catch {} }
+    return @($changed)
+}
+function Remove-SgLibrarySet {
+    # Delete EXACTLY the files of one download and nothing else. The
+    # folders that become empty are removed too, so nothing of that
+    # download is left behind.
+    param($Set)
+    $removed=@()
+    $kept=@()
+    $root=$null
+    try { $root=[System.IO.Path]::GetFullPath((Join-Path $script:AppRoot 'models')) } catch {}
+    $dirs=@()
+    foreach($f in @($Set.Files)){
+        $dest=[string]$f.Dest
+        $full=$null
+        try { $full=[System.IO.Path]::GetFullPath((Get-AbsoluteAppPath $dest)) } catch {}
+        if(-not $full -or -not $root){ $kept+=$f; continue }
+        # only a file inside the models folder is ever removed
+        if(-not $full.StartsWith($root,[System.StringComparison]::OrdinalIgnoreCase)){ $kept+=$f; continue }
+        $d=Split-Path -Parent $full
+        if($d -and ($dirs -notcontains $d)){ $dirs+=$d }
+        try {
+            if(Test-Path -LiteralPath $full -PathType Leaf){ Remove-Item -LiteralPath $full -Force -ErrorAction Stop }
+            $removed+=$f
+        } catch { $kept+=$f }
+    }
+    # the folders of the download that are empty now are removed
+    foreach($d in $dirs){
+        try {
+            if($d -eq $root){ continue }
+            if(Test-Path -LiteralPath $d){
+                $left=@(Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue)
+                if(-not $left.Count){ Remove-Item -LiteralPath $d -Force -ErrorAction Stop }
+            }
+        } catch {}
+    }
+    return [pscustomobject]@{ Removed=@($removed); Kept=@($kept) }
+}
+function Clear-SgLibraryPathsOf {
+    # The app pointed at a file that is now gone: the setting is cleared,
+    # so the next generation does not fail with a missing file.
+    param([object[]]$Files)
+    $gone=@()
+    foreach($f in @($Files)){
+        try { $gone+=([System.IO.Path]::GetFullPath((Get-AbsoluteAppPath ([string]$f.Dest)))) } catch {}
+    }
+    $cleared=@()
+    foreach($key in @('DiffusionModelPath','LlmPath','VaePath','TokenizerPath','T5xxlPath')){
+        $cur=''
+        try { $cur=[System.IO.Path]::GetFullPath((Get-AbsoluteAppPath ([string]$script:Settings[$key]))) } catch {}
+        if(-not $cur){ continue }
+        foreach($g in $gone){
+            if($cur -eq $g){
+                $script:Settings[$key]=''
+                $cleared+=([string]$key)
+                break
+            }
+        }
+    }
+    if($cleared.Count){ try { [void](Save-Settings) } catch {} }
+    return @($cleared)
+}
+function Show-SgLibraryInstalledDialog([System.Windows.Forms.Form]$Owner=$null) {
+    # The models that were downloaded on this computer: switch to one of
+    # them, or delete exactly the files of one of them.
+    $g=New-Object System.Windows.Forms.Form
+    $g.Text='Downloaded models (on this computer)'
+    $g.ClientSize=New-Object System.Drawing.Size(760,430); $g.StartPosition='CenterParent'; $g.FormBorderStyle='FixedDialog'; $g.MaximizeBox=$false
+    $g.BackColor=[System.Drawing.Color]::FromArgb(25,32,45); $g.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $g.Font=New-Object System.Drawing.Font('Segoe UI',9)
+    $cMuted=[System.Drawing.Color]::FromArgb(145,161,185)
+    $ttl=New-Object System.Windows.Forms.Label; $ttl.Text='THE MODELS ON THIS COMPUTER'; $ttl.Font=New-Object System.Drawing.Font('Segoe UI Semibold',12,[System.Drawing.FontStyle]::Bold); $ttl.AutoSize=$true; $ttl.Location=New-Object System.Drawing.Point(12,10); $g.Controls.Add($ttl)
+    $sub=New-Object System.Windows.Forms.Label; $sub.Text='Switching is instant - the files are already here. Deleting removes EXACTLY the files of that download and leaves everything else alone.'
+    $sub.Location=New-Object System.Drawing.Point(12,36); $sub.Size=New-Object System.Drawing.Size(730,22); $sub.ForeColor=$cMuted; $g.Controls.Add($sub)
+    $list=New-Object System.Windows.Forms.ListBox
+    $list.Location=New-Object System.Drawing.Point(12,64); $list.Size=New-Object System.Drawing.Size(730,250)
+    $list.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $list.ForeColor=[System.Drawing.Color]::FromArgb(220,228,240); $list.BorderStyle='FixedSingle'
+    $g.Controls.Add($list)
+    $status=New-Object System.Windows.Forms.Label; $status.Location=New-Object System.Drawing.Point(12,322); $status.Size=New-Object System.Drawing.Size(730,40); $status.ForeColor=$cMuted; $g.Controls.Add($status)
+    $useBtn=New-Object System.Windows.Forms.Button; $useBtn.Text='Use for Sootglass'; $useBtn.Location=New-Object System.Drawing.Point(12,368); $useBtn.Size=New-Object System.Drawing.Size(160,28)
+    $g.Controls.Add($useBtn)
+    $delBtn=New-Object System.Windows.Forms.Button; $delBtn.Text='Delete these files'; $delBtn.Location=New-Object System.Drawing.Point(182,368); $delBtn.Size=New-Object System.Drawing.Size(160,28)
+    $g.Controls.Add($delBtn)
+    $closeBtn=New-Object System.Windows.Forms.Button; $closeBtn.Text='Close'; $closeBtn.Location=New-Object System.Drawing.Point(646,368); $closeBtn.Size=New-Object System.Drawing.Size(96,28)
+    $g.Controls.Add($closeBtn)
+    $g.AcceptButton=$closeBtn; $g.CancelButton=$closeBtn
+    function Fill-SgInstalledList {
+        $list.Items.Clear()
+        $script:SgInstalledSets=@(Get-SgLibraryInstalledSets)
+        foreach($s in $script:SgInstalledSets){
+            $mb=[int64]0
+            foreach($f in @($s.Files)){ $mb+=[int64]$f.Size }
+            $label=([string]$s.Model)+'   -   '+@($s.Files).Count+' file(s), '+([int64][math]::Floor($mb/1MB)).ToString([System.Globalization.CultureInfo]::InvariantCulture)+' MB   -   '+[string]$s.When
+            if($s.Missing){ $label=$label+'   (a file is missing)' }
+            [void]$list.Items.Add($label)
+        }
+        if(-not $list.Items.Count){ [void]$list.Items.Add('(nothing was downloaded from the model library yet)') }
+        if($list.Items.Count){ $list.SelectedIndex=0 }
+    }
+    Fill-SgInstalledList
+    $list.Add_SelectedIndexChanged({
+        $i=$list.SelectedIndex
+        if($i -lt 0 -or $i -ge @($script:SgInstalledSets).Count){ return }
+        $s=@($script:SgInstalledSets)[$i]
+        $lines=@()
+        foreach($f in @($s.Files)){ $lines+=('  '+[string]$f.File+'   '+([int64][math]::Floor([int64]$f.Size/1MB)).ToString([System.Globalization.CultureInfo]::InvariantCulture)+' MB') }
+        $status.Text=([string]$s.Model+' - these files belong to this download:'+"`r`n"+($lines -join "`r`n"))
+    })
+    $useBtn.Add_Click({
+        $i=$list.SelectedIndex
+        if($i -lt 0 -or $i -ge @($script:SgInstalledSets).Count){ $status.Text='nothing to switch to'; return }
+        $s=@($script:SgInstalledSets)[$i]
+        $changed=@(Set-SgLibraryModelPaths @($s.Files))
+        if(-not $changed.Count){ $status.Text='these files do not fill a model slot of the app'; return }
+        $status.Text=('the app now uses: '+($changed -join ', ')+' - the next generation runs with them')
+    })
+    $delBtn.Add_Click({
+        $i=$list.SelectedIndex
+        if($i -lt 0 -or $i -ge @($script:SgInstalledSets).Count){ $status.Text='nothing to delete'; return }
+        $s=@($script:SgInstalledSets)[$i]
+        $mb=[int64]0
+        $lines=@()
+        foreach($f in @($s.Files)){
+            $mb+=[int64]$f.Size
+            $lines+=('  '+[string]$f.Dest+'   '+([int64][math]::Floor([int64]$f.Size/1MB)).ToString([System.Globalization.CultureInfo]::InvariantCulture)+' MB')
+        }
+        $msg=('Delete the files of '+[string]$s.Model+'?'+"`r`n`r`n"+($lines -join "`r`n")+"`r`n`r`n"+'Only these files are removed - nothing else on the computer is touched. The folders that become empty are removed too.')
+        $ans=[System.Windows.Forms.MessageBox]::Show($g,$msg,'Delete downloaded model files',[System.Windows.Forms.MessageBoxButtons]::OKCancel,[System.Windows.Forms.MessageBoxIcon]::Question)
+        if($ans -ne [System.Windows.Forms.DialogResult]::OK){ return }
+        $res=Remove-SgLibrarySet $s
+        $cleared=@(Clear-SgLibraryPathsOf @($s.Files))
+        $sets=@(Read-SgLibraryLedger)
+        $rest=@($sets | Where-Object { [string]$_.Id -ne [string]$s.Id })
+        [void](Save-SgLibraryLedger $rest)
+        Fill-SgInstalledList
+        $msg2=('deleted '+@($res.Removed).Count+' file(s)')
+        if(@($res.Kept).Count){ $msg2+=' - '+@($res.Kept).Count+' could not be removed' }
+        if($cleared.Count){ $msg2+="`r`n"+'the app used one of these files - that setting is now empty, pick another model' }
+        $status.Text=$msg2
+    })
+    if($Owner){ [void]$g.ShowDialog($Owner) } else { [void]$g.ShowDialog() }
+    try { $g.Dispose() } catch {}
+}
 function Show-SgModelLibraryDialog([System.Windows.Forms.Form]$Owner=$null) {
     $g=New-Object System.Windows.Forms.Form
     $g.Text='Model library (from the engine)'; $g.StartPosition='CenterParent'; $g.FormBorderStyle='FixedDialog'; $g.MaximizeBox=$false
@@ -11326,7 +11612,7 @@ function Show-SgModelLibraryDialog([System.Windows.Forms.Form]$Owner=$null) {
     if($script:SgModelCatalogRef){ $catalogRef=[string]$script:SgModelCatalogRef }
     $hint.Text='The '+@($catalog).Count+' models the installed engine documents (engine '+$catalogRef+') - a shortlist, not all of Hugging Face. Type to search, pick a model, pick what it needs. Nothing is fetched until you press Download.'
 
-    $col1=New-Object System.Windows.Forms.Label; $col1.Text=("MODELS   (picture maker size, "+[char]0x2713+" = fits your card, "+[char]0x26A0+" = too big)"); $col1.ForeColor=[System.Drawing.Color]::FromArgb(150,170,195)
+    $col1=New-Object System.Windows.Forms.Label; $col1.Text=("MODELS   (picture maker size, "+[char]0x2713+" = fits your card, "+[char]0x26A0+" = too big, "+[char]0x25CF+" = on this computer)"); $col1.ForeColor=[System.Drawing.Color]::FromArgb(150,170,195)
     $col1.Location=New-Object System.Drawing.Point(12,50); $col1.Size=New-Object System.Drawing.Size(300,18)
     $g.Controls.Add($col1)
     $col2=New-Object System.Windows.Forms.Label; $col2.Text='WHAT IT NEEDS'; $col2.ForeColor=[System.Drawing.Color]::FromArgb(150,170,195)
@@ -11441,10 +11727,14 @@ function Show-SgModelLibraryDialog([System.Windows.Forms.Form]$Owner=$null) {
     $g.Controls.Add($setBtn)
     $dlBtn=New-Object System.Windows.Forms.Button; $dlBtn.Text='Download ticked'; $dlBtn.Location=New-Object System.Drawing.Point(188,562); $dlBtn.Size=New-Object System.Drawing.Size(130,28); $dlBtn.Enabled=$false
     $g.Controls.Add($dlBtn)
+    $cancelBtn=New-Object System.Windows.Forms.Button; $cancelBtn.Text='Cancel'; $cancelBtn.Location=New-Object System.Drawing.Point(790,562); $cancelBtn.Size=New-Object System.Drawing.Size(112,28); $cancelBtn.Enabled=$false
+    $g.Controls.Add($cancelBtn)
     $useBtn=New-Object System.Windows.Forms.Button; $useBtn.Text='Use for Sootglass'; $useBtn.Location=New-Object System.Drawing.Point(326,562); $useBtn.Size=New-Object System.Drawing.Size(140,28); $useBtn.Enabled=$false
     $g.Controls.Add($useBtn)
     $guideBtn=New-Object System.Windows.Forms.Button; $guideBtn.Text='Open the guide'; $guideBtn.Location=New-Object System.Drawing.Point(474,562); $guideBtn.Size=New-Object System.Drawing.Size(120,28)
     $g.Controls.Add($guideBtn)
+    $instBtn=New-Object System.Windows.Forms.Button; $instBtn.Text='Downloaded models...'; $instBtn.Location=New-Object System.Drawing.Point(602,562); $instBtn.Size=New-Object System.Drawing.Size(176,28)
+    $g.Controls.Add($instBtn)
     $closeBtn=New-Object System.Windows.Forms.Button; $closeBtn.Text='Close'; $closeBtn.Location=New-Object System.Drawing.Point(790,562); $closeBtn.Size=New-Object System.Drawing.Size(112,28)
     $g.Controls.Add($closeBtn)
     $g.ClientSize=New-Object System.Drawing.Size(920,602)
@@ -11634,7 +11924,10 @@ function Show-SgModelLibraryDialog([System.Windows.Forms.Form]$Owner=$null) {
             if($dd -and -not (Test-Path -LiteralPath $dd)){ New-Item -ItemType Directory -Path $dd -Force | Out-Null }
         }
         $done=@()
+        $script:SgLibraryDownloadCancel=$false
+        $cancelBtn.Enabled=$true
         foreach($t in $Targets){
+            if($script:SgLibraryDownloadCancel){ $status.Text='download cancelled'; break }
             $status.Text=('downloading '+[System.IO.Path]::GetFileName([string]$t.File.File)+' ...')
             # The size is known from the catalogue; the SHA-256 is only
             # known for the files that are stored with one. A file without
@@ -11648,17 +11941,59 @@ function Show-SgModelLibraryDialog([System.Windows.Forms.Form]$Owner=$null) {
             }
             $state=Start-SgModelDownload -Url ([string]$t.File.Url) -OutFile ([string]$t.Dest) -ExpectSha $sha -ExpectSize ([int64]$t.File.Size)
             while(-not $state['Done']){
+                if($script:SgLibraryDownloadCancel){
+                    try { $state['CancelRequested']=$true } catch {}
+                    try { $state['Error']='cancelled by the user'; $state['Done']=$true } catch {}
+                    break
+                }
                 Start-Sleep -Milliseconds 300
                 $mbDone=[math]::Round(([double]$state['Bytes'])/1MB,0)
                 $mbAll=[math]::Round(([double]$state['Total'])/1MB,0)
                 $status.Text=('downloading '+[System.IO.Path]::GetFileName([string]$t.File.File)+' ... '+('{0}' -f $mbDone)+' / '+('{0}' -f $mbAll)+' MB')
                 [System.Windows.Forms.Application]::DoEvents()
             }
-            if($state['Ok']){ $done+=$t } else { $status.Text=('failed: '+[string]$state['Error']); break }
+            if($state['Error'] -eq 'cancelled by the user'){ $status.Text='download cancelled'; break }
+            if($state['Ok']){
+                # the hash the file was checked against is remembered - it is
+                # the proof that this file is the one of the download
+                try { $t | Add-Member -NotePropertyName VerifiedSha -NotePropertyValue $sha -Force } catch {}
+                $done+=$t
+            } else { $status.Text=('failed: '+[string]$state['Error']); break }
         }
+        $cancelBtn.Enabled=$false
         if($done.Count){
             $installed=$done
             $useBtn.Enabled=$true
+            # What was downloaded is remembered, so it can be deleted
+            # exactly later - and so the model can be switched to without
+            # asking the server again.
+            $setName=''
+            $setDoc=''
+            try {
+                $mi=$modelList.SelectedIndex
+                if($mi -ge 0 -and $mi -lt @($script:SgLibraryModelRows).Count){
+                    $setName=[string]@($script:SgLibraryModelRows)[$mi].Model.Name
+                    $setDoc=[string]@($script:SgLibraryModelRows)[$mi].Model.Doc
+                }
+            } catch {}
+            if(-not $setName){ $setName='model' }
+            $ledgerFiles=@()
+            foreach($t in $done){
+                $shaOut=[string]$t.File.Sha256
+                try { if($t.PSObject.Properties['VerifiedSha'] -and [string]$t.VerifiedSha){ $shaOut=[string]$t.VerifiedSha } } catch {}
+                $ledgerFiles += [pscustomobject]@{
+                    Slot=([string]$t.File.Option).TrimStart('-')
+                    File=[string]$t.File.File
+                    Dest=[string]$t.Dest
+                    Repo=[string]$t.File.Repo
+                    Rel=[string]$t.File.Rel
+                    Size=[int64]$t.File.Size
+                    Sha256=$shaOut
+                    Url=[string]$t.File.Url
+                }
+            }
+            [void](Add-SgLibraryLedgerSet $setName $setDoc $ledgerFiles)
+            $script:SgLibraryInstalledNames=@((Get-SgLibraryInstalledSets | ForEach-Object { [string]$_.Model }))
             $status.Text=('saved '+@($done).Count+' file(s). Press ''Use for Sootglass'' to point the app at them.')
         }
     }
@@ -11744,55 +12079,50 @@ function Show-SgModelLibraryDialog([System.Windows.Forms.Form]$Owner=$null) {
         if($i -lt 0 -or $i -ge @($script:SgLibraryModelRows).Count){ return }
         try { Start-Process ('https://github.com/leejet/stable-diffusion.cpp/blob/master/docs/models/'+[string]@($script:SgLibraryModelRows)[$i].Model.Doc) } catch {}
     })
+    $instBtn.Add_Click({
+        try { Show-SgLibraryInstalledDialog $g } catch {}
+        $script:SgLibraryInstalledNames=@((Get-SgLibraryInstalledSets | ForEach-Object { [string]$_.Model }))
+        try { Refresh-SgLibraryModels } catch {}
+    })
     $setBtn.Add_Click({ Invoke-SgLibraryDownload (Get-SgLibraryTargets $true) })
+    $cancelBtn.Add_Click({
+        # cancel the running download
+        $script:SgLibraryDownloadCancel=$true
+        if($script:SgModelJobStates){
+            foreach($k in @($script:SgModelJobStates.Keys)){
+                try { $st=$script:SgModelJobStates[$k]; if($st){ $st['CancelRequested']=$true } } catch {}
+            }
+        }
+        $status.Text='cancelling download...'
+        $cancelBtn.Enabled=$false
+    })
     $dlBtn.Add_Click({ Invoke-SgLibraryDownload (Get-SgLibraryTargets $false) })
     $useBtn.Add_Click({
-        $map=@{ 'diffusion-model'='DiffusionModelPath'; 'llm'='LlmPath'; 'vae'='VaePath'; 'tokenizer'='TokenizerPath'; 'text_encoder'='LlmPath' }
-        # A model can offer many files for the same slot (the real weights, a
-        # config json, a sidecar). Only the file that really fits the slot is
-        # used, and the biggest one wins - that is the weights.
-        $best=@{}
-        $shards=@{}
-        foreach($t in $installed){
-            $key=([string]$t.File.Option).TrimStart('-')
-            if(-not $map.ContainsKey($key)){ continue }
-            $ext=([string]$t.File.File).ToLowerInvariant()
-            $fits=$false
-            if($key -eq 'diffusion-model'){ $fits=($ext -match '\.(safetensors|gguf)$') }
-            elseif($key -eq 'llm'){ $fits=($ext -match '\.(gguf)$') }
-            elseif($key -eq 'vae'){ $fits=($ext -match '\.(safetensors|bin)$') }
-            elseif($key -eq 'tokenizer'){ $fits=($ext -match '\.(json|model|txt)$') }
-            if(-not $fits){ continue }
-            # a model that is split into pieces is used as the WHOLE set:
-            # pointing the engine at one piece alone would break the run
-            $stem=Get-SgSafeStem ([string]$t.File.File)
-            if($stem -match '(?i)-(\d+)-of-(\d+)$'){
-                $setKey=$key+'|'+$stem -replace '(?i)-\d+-of-\d+$',''
-                if(-not $shards.ContainsKey($setKey)){ $shards[$setKey]=@() }
-                $shards[$setKey]+=$t
-                continue
+        # The files of this session, or - when nothing was downloaded now -
+        # the files of the model that is already on the disk. Switching
+        # between the models that are here is instant.
+        $files=@()
+        foreach($t in @($installed)){
+            if($null -eq $t){ continue }
+            $files += [pscustomobject]@{
+                Slot=([string]$t.File.Option).TrimStart('-')
+                File=[string]$t.File.File
+                Dest=[string]$t.Dest
+                Size=[int64]$t.File.Size
             }
-            if((-not $best.ContainsKey($key)) -or ([int64]$t.File.Size -gt [int64]$best[$key].File.Size)){ $best[$key]=$t }
         }
-        $changed=@()
-        foreach($key in $best.Keys){
-            $t=$best[$key]
-            $script:Settings[$map[$key]]=Get-RelativeAppPath (Get-AbsoluteAppPath ([string]$t.Dest))
-            $changed+=([string]$map[$key])
+        if(-not $files.Count){
+            $mi=$modelList.SelectedIndex
+            if($mi -ge 0 -and $mi -lt @($script:SgLibraryModelRows).Count){
+                $nm=[string]@($script:SgLibraryModelRows)[$mi].Model.Name
+                foreach($set in @(Get-SgLibraryInstalledSets)){
+                    if([string]$set.Model -eq $nm){ $files=@($set.Files); break }
+                }
+            }
         }
-        # a split model: the settings point at the folder that holds all of
-        # its pieces - the engine finds them there
-        foreach($setKey in $shards.Keys){
-            $key=([string]$setKey -split '\|')[0]
-            $set=@($shards[$setKey])
-            if(-not $set.Count){ continue }
-            $dir=Split-Path -Parent ([string]$set[0].Dest)
-            $names=@($set | ForEach-Object { Get-SgSafeLeaf ([string]$_.Dest) })
-            $script:Settings[$map[$key]]=Get-RelativeAppPath (Get-AbsoluteAppPath ($dir+''+(($names|Sort-Object) -join ',')))
-            $changed+=([string]$map[$key])
-        }
+        if(-not $files.Count){ $status.Text='nothing to use - download the model first'; return }
+        $changed=@(Set-SgLibraryModelPaths $files)
         if(-not $changed.Count){ $status.Text='nothing to apply - the downloaded files do not fill a model slot'; return }
-        [void](Save-Settings)
         $status.Text=('applied: '+($changed -join ', ')+' - these paths are used by the next generation')
     })
     $searchBox.Add_TextChanged({ Refresh-SgLibraryModels })

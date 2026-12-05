@@ -266,6 +266,12 @@ ____________________________________________________________________________
    - When a model is a video model, the task of the file matters: the
      text-to-video checkpoint of the HunyuanVideo is offered, not the
      image-to-video one of the same family.
+   - Every download is remembered in a ledger (config\\library-downloads.json), so a model can be
+     switched to (the app points at its files without asking Hugging Face again) and
+     the files of one download can be deleted exactly - nothing else is touched.
+     A 'Downloaded models...' button in the library window lists the models that are
+     on the disk, with a Use and a Delete option per model. The models on the disk are
+     marked in the model list.
    - A part that is only needed for a special task (the vision encoder for
      picture input, a LoRA, a ControlNet, the small decoder) is shown but
      NOT ticked - the download of 'what it needs' does not grow by 18 GB
