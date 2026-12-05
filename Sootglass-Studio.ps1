@@ -10305,6 +10305,12 @@ function Get-SgModelFiles([string]$Doc,[string]$ModelName) {
                 elseif($stemLower -match '(?i)(^|[_\-.])(transformer|diffusion[_\-]?pytorch|unet)([_\-.]|$)'){ $byName='diffusion-model' }
                 if($stemLower -match '(?i)connector'){ $byName='embeddings-connectors' }
                 if($stemLower -match '(?i)(^|[_\-.])(motion[\-_]?module)([_\-.]|$)'){ $byName='motion-module' }
+                # The text encoder folder holds MANY different encoders (the
+                # main reader, the CLIP-L, the CLIP-G, the T5). When the row
+                # says EXACTLY which one it wants, the row wins - the folder
+                # cannot tell them apart.
+                $optName=([string]$opts[0]) -replace '^-+',''
+                if($optName -and ($optName -in @('clip_l','clip_g','t5xxl','t5','clip','llm_vision'))){ $fileOpt=[string]$opts[0] }
                 if($byName -and -not $dirName){ $fileOpt=$byName }
                 elseif($byName -eq 'vae' -and $fileOpt -eq 'diffusion-model' -and $dirName -eq 'vae'){ $fileOpt='vae' }
                 # The name of the file can name the exact part the row asks
@@ -10441,10 +10447,76 @@ function Get-SgModelFiles([string]$Doc,[string]$ModelName) {
             if(([string]$sp).Contains('..')){ continue }
             $st=Get-SgRawText ('https://raw.githubusercontent.com/leejet/stable-diffusion.cpp/'+$ref+'/docs/dgl/'+[string]$sp)
             if(-not $st){ continue }
+            # The script says which file is which part: the VARIABLE names
+            # carry the meaning (model_path, vae_path, t5_path, vision_path)
+            # and the keyword of the call says what the file is used for.
+            # Without that, the byT5 text encoder of the HunyuanVideo looks
+            # like a second text reader - and it is dropped, although the
+            # engine needs it.
+            $vars=@{}
+            foreach($mv in [regex]::Matches($st,'(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"\.\./models/([^/"]+)/([^"]+)"')){
+                $vars[[string]$mv.Groups[1].Value]=[pscustomobject]@{ Folder=([string]$mv.Groups[2].Value).ToLowerInvariant(); Leaf=[string]$mv.Groups[3].Value }
+            }
+            if($vars.Count){
+                $kwSlot=@{ 't5_path'='t5xxl'; 't5xxl_path'='t5xxl'; 'clip_l_path'='clip_l'; 'clip_g_path'='clip_g'; 'vision_path'='llm-vision'; 'tae_path'='tae'; 'lora_path'='lora' }
+                $opSlot=@{ 'load_dit'='diffusion-model'; 'load_unet'='diffusion-model'; 'load_diffusion_model'='diffusion-model'; 'load_vae'='vae'; 'load_tae'='tae'; 'load_lora'='lora'; 'apply_lora'='lora'; 'load_detector'='detector'; 'load_upscaler'='upscale'; 'load_text_encoder'='llm' }
+                # which file is used by which operation
+                $use=@{}
+                foreach($mc in [regex]::Matches($st,'(?m)\b(load_[a-z_]+)\s*\(([^)]*)\)')){
+                    $op=[string]$mc.Groups[1].Value
+                    if(-not $opSlot.ContainsKey($op)){ continue }
+                    $argText=[string]$mc.Groups[2].Value
+                    # the keyword arguments: the name says what the file is
+                    $kw=@{}
+                    foreach($mk in [regex]::Matches($argText,'([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_]*)')){ $kw[[string]$mk.Groups[1].Value]=[string]$mk.Groups[2].Value }
+                    # the first argument of the call is the file itself
+                    $pos=''
+                    $segs=@($argText -split ',')
+                    if($segs.Count){
+                        $first=([string]$segs[0]).Trim()
+                        if($first -match '^[A-Za-z_][A-Za-z0-9_]*$'){ $pos=$first }
+                    }
+                    $add=@()
+                    foreach($kk in $kw.Keys){
+                        $vv=[string]$kw[$kk]
+                        if(-not $vars.ContainsKey($vv)){ continue }
+                        $slot=''
+                        if($kwSlot.ContainsKey($kk)){ $slot=$kwSlot[$kk] }
+                        elseif($vv -eq $pos){ $slot=$opSlot[$op] }
+                        else { continue }
+                        $add+=,[pscustomobject]@{ Var=$vv; Opt=$slot }
+                    }
+                    if($pos -and $vars.ContainsKey($pos)){
+                        $isKwValue=$false
+                        foreach($vv2 in $kw.Values){ if($vv2 -eq $pos){ $isKwValue=$true } }
+                        if(-not $isKwValue){ $add+=,[pscustomobject]@{ Var=$pos; Opt=$opSlot[$op] } }
+                    }
+                    foreach($a2 in $add){
+                        $v=$vars[[string]$a2.Var]
+                        $key=([string]$v.Leaf).ToLowerInvariant()
+                        if(-not $use.ContainsKey($key)){ $use[$key]=[pscustomobject]@{ Leaf=[string]$v.Leaf; Folder=[string]$v.Folder; Opt=[string]$a2.Opt; Ops=@() } }
+                        $use[$key].Ops+=,[string]$op
+                    }
+                }
+                foreach($k2 in $use.Keys){
+                    $u=$use[$k2]
+                    $opt=[string]$u.Opt
+                    # ONE file that several operations load is the whole model
+                    # in one file (SD 1.5, SD 3.5 large, Z-Image L2P).
+                    if(@($u.Ops | Sort-Object -Unique).Count -gt 1){ $opt='model' }
+                    $want += [pscustomobject]@{ Folder=[string]$u.Folder; Leaf=[string]$u.Leaf; Opt=$opt }
+                }
+            }
+            # a file the variables did not name (a list of paths, a path
+            # that is built at run time) still counts - but never a file
+            # that the variables already named with the right part
+            $named=@{}
+            foreach($w0 in $want){ $named[([string]$w0.Leaf).ToLowerInvariant()]=$true }
             foreach($m in [regex]::Matches($st,'"\.\./models/([^/"]+)/([^"]+)"')){
                 $fo=([string]$m.Groups[1].Value).ToLowerInvariant()
                 $lf=[string]$m.Groups[2].Value
                 if(-not $folderOpt.ContainsKey($fo)){ continue }
+                if($named.ContainsKey($lf.ToLowerInvariant())){ continue }
                 $want += [pscustomobject]@{ Folder=$fo; Leaf=$lf; Opt=$folderOpt[$fo] }
             }
         }
@@ -10540,9 +10612,25 @@ function Get-SgModelFiles([string]$Doc,[string]$ModelName) {
                 foreach($ex in $out){
                     if(([string]$ex.Repo) -eq ([string]$hitRepo.Repo) -and ([string]$ex.Rel) -eq $p){ $dup=$true }
                 }
-                if($dup){ continue }
+                if($dup){
+                    # The file is already in the list - the guide points at
+                    # the whole folder. The script still knows what it is:
+                    # the part is taken from the script and the file is
+                    # marked as the one the engine runs with.
+                    foreach($ex in $out){
+                        if(([string]$ex.Repo) -eq ([string]$hitRepo.Repo) -and ([string]$ex.Rel) -eq $p){
+                            if($ex.PSObject.Properties['FromScript']){ $ex.FromScript=$true }
+                            else { $ex | Add-Member -NotePropertyName FromScript -NotePropertyValue $true }
+                            # the part stays as the guide says it is - the
+                            # guide knows the option better than the script
+                            break
+                        }
+                    }
+                    continue
+                }
                 $out += [pscustomobject]@{
                     Label='script'
+                    FromScript=$true
                     Option=('--'+$scriptOpt)
                     RowOption=('--'+$scriptOpt)
                     Repo=[string]$hitRepo.Repo
@@ -10639,9 +10727,9 @@ function Get-SgLibraryFits([string]$Option,[string]$FileName) {
         '^-{0,2}tae$'               { return ($ext -match '\.(safetensors|bin)$') }
         '^-{0,2}llm$'               { return ($ext -match '\.(gguf)$') }
         '^-{0,2}text_encoder$'      { return ($ext -match '\.(safetensors|gguf)$') }
-        '^-{0,2}clip_l$'            { return ($ext -match '\.(safetensors|bin)$') }
-        '^-{0,2}clip_g$'            { return ($ext -match '\.(safetensors|bin)$') }
-        '^-{0,2}t5xxl$'             { return ($ext -match '\.(safetensors|bin)$') }
+        '^-{0,2}clip_l$'            { return ($ext -match '\.(safetensors|gguf|bin)$') }
+        '^-{0,2}clip_g$'            { return ($ext -match '\.(safetensors|gguf|bin)$') }
+        '^-{0,2}t5xxl$'             { return ($ext -match '\.(safetensors|gguf|bin)$') }
         '^-{0,2}tokenizer$'         { return ($ext -match '\.(json|model|txt)$') }
         default                 { return $true }
     }
@@ -10824,6 +10912,32 @@ function Get-SgLibrarySuggest {
         if(-not $tok.Count){ $tok=@($pool | Where-Object { ([string]$_.File) -match '(?i)tokenizer.*\.json$' }) }
         if($tok.Count){ $pool=$tok }
     }
+    # The engine's own example script names the file the model runs with.
+    # When that file names a TASK (text to video, image to video, ...) and
+    # a resolution, the files of that task and resolution are the ones the
+    # model needs - not another task of the same family (the HunyuanVideo
+    # text-to-video checkpoint, not the image-to-video one). The build rule
+    # below still picks the best build of them, and a script that names no
+    # task changes nothing.
+    $scriptFiles=@($pool | Where-Object { $_.PSObject.Properties['FromScript'] -and $_.FromScript })
+    if($scriptFiles.Count -eq 1){
+        $sf=$scriptFiles[0]
+        $sfSeg=@((Get-SgSafeStem ([string]$sf.File)) -split '[-_.]' | Where-Object { $_ })
+        $task=@($sfSeg | Where-Object { $_ -match '(?i)^(t2v|i2v|v2v|r2v|s2v|ti2v|t2i|flf2v|txt2video|txt2img|img2video|img2img|ref2video|video2video|speech2video|upscale)$' })
+        if($task.Count -eq 1){
+            $tk=[string]$task[0]
+            $sameTask=@($pool | Where-Object { ((Get-SgSafeStem ([string]$_.File)) -split '[-_.]') -contains $tk })
+            if($sameTask.Count){
+                $res=@($sfSeg | Where-Object { $_ -match '^\d+p$' })
+                if($res.Count -eq 1){
+                    $rs=[string]$res[0]
+                    $sameRes=@($sameTask | Where-Object { ((Get-SgSafeStem ([string]$_.File)) -split '[-_.]') -contains $rs })
+                    if($sameRes.Count){ $sameTask=$sameRes }
+                }
+                $pool=$sameTask
+            }
+        }
+    }
     $q4=@($pool | Where-Object { ([string]$_.File) -match '(?i)q4' })
     if($q4.Count){
         # Q4_0 and Q4_K are both exactly 4.5 bits per weight, so they are the
@@ -10846,6 +10960,23 @@ function Get-SgLibrarySuggest {
     $pickSize=[int64]$pick.Size
     if(-not $known.Count -and $fits.Count){ $pickSize=0 }
     return [pscustomobject]@{ IsSet=$false; Files=@($pick); Size=$pickSize }
+}
+function Get-SgLibraryOptionalSlot([string]$Option) {
+    # A part that is only needed for a special task: a vision encoder for
+    # picture input, a LoRA, a ControlNet, a motion module, the small
+    # decoder. It is shown in the library, but it is not part of what the
+    # model needs to run.
+    $optKey=([string]$Option) -replace '^-+',''
+    return ($optKey -in @('llm-vision','llm_vision','clip_vision','audio-encoder','lora','lora-model-dir','ip-adapter','photomaker','pulid','motion-module','controlnet','control-net','detector','tae','upscale','upscaler'))
+}
+function Test-SgLibraryHasRequiredPart([object[]]$Parts) {
+    # Does the model have a part that it really needs? A model that has
+    # nothing else (AnimateDiff is only a motion module) keeps its extra.
+    foreach($p in @($Parts)){
+        if($null -eq $p){ continue }
+        if(-not (Get-SgLibraryOptionalSlot ([string]$p.Key))){ return $true }
+    }
+    return $false
 }
 function Get-SgModelPartNote([string]$Option) {
     switch -Regex ([string]$Option) {
@@ -10940,6 +11071,10 @@ function Get-SgModelHubInfo {
             }
             $total=[int64]0
             foreach($k in $order){
+                # a part that is only needed for a special task (a vision
+                # encoder for picture input, a LoRA, a ControlNet) is shown
+                # but not counted - it is not needed to run the model
+                if((Get-SgLibraryOptionalSlot ([string]$k)) -and (@($order | Where-Object { -not (Get-SgLibraryOptionalSlot ([string]$_)) }).Count)){ continue }
                 $keep=@(Get-SgLibraryDropBase @($groups[$k]))
                 $sug=Get-SgLibrarySuggest $keep $k
                 $total+=[int64]$sug.Size
@@ -11327,6 +11462,12 @@ function Show-SgModelLibraryDialog([System.Windows.Forms.Form]$Owner=$null) {
         $show=@(Get-SgLibraryDropBase $keep)
         $sug=Get-SgLibrarySuggest @($show) ([string]$p.Key) ([string]$p.Model)
         $need=@{}
+        # A part that is only needed for a special task (a vision encoder for
+        # picture input, a LoRA, a ControlNet) is shown but NOT ticked: the
+        # download of 'what it needs' must not grow by 18 GB of extras.
+        if((Get-SgLibraryOptionalSlot ([string]$p.Key)) -and (Test-SgLibraryHasRequiredPart $script:SgLibraryParts)){
+            $sug=[pscustomobject]@{ IsSet=$false; Files=@(); Size=0 }
+        }
         # The key is the whole path, not the name: two files of different
         # repositories can carry the same name, and the tick of one must
         # not tick the other.
@@ -11440,6 +11581,7 @@ function Show-SgModelLibraryDialog([System.Windows.Forms.Form]$Owner=$null) {
         $used=New-Object 'System.Collections.Generic.HashSet[string]'
         if($SuggestedOnly){
             foreach($p in @($script:SgLibraryParts)){
+                if((Get-SgLibraryOptionalSlot ([string]$p.Key)) -and (Test-SgLibraryHasRequiredPart $script:SgLibraryParts)){ continue }
                 $sug=Get-SgLibrarySuggest @(Get-SgLibraryDropBase @($p.Files)) ([string]$p.Key) ([string]$p.Model)
             foreach($f in $sug.Files){
                 $destDir=Join-Path (Join-Path $script:AppRoot 'models') (([string]$f.Option).TrimStart('-'))

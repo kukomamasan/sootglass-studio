@@ -257,6 +257,20 @@ ____________________________________________________________________________
      updated in place and the selection is kept.
    - The file list is read in the background too, so the window stays usable
      while Hugging Face is asked.
+   - The example scripts of the engine say which file is which part, and
+     the app follows them: the byT5 small glyphxl of the HunyuanVideo is
+     listed as its own part (the engine needs it), the CLIP-L, the CLIP-G
+     and the T5 of the Stable Diffusion 3 are three separate parts, and
+     one file that the script loads for the picture maker AND the decoder
+     is the whole model in one file.
+   - When a model is a video model, the task of the file matters: the
+     text-to-video checkpoint of the HunyuanVideo is offered, not the
+     image-to-video one of the same family.
+   - A part that is only needed for a special task (the vision encoder for
+     picture input, a LoRA, a ControlNet, the small decoder) is shown but
+     NOT ticked - the download of 'what it needs' does not grow by 18 GB
+     of extras. A model that is nothing but such a part (AnimateDiff is
+     only a motion module) keeps it.
    The library is grouped by WHAT a model needs, not by file:
    'the picture maker', 'the image decoder', 'the text reader'.
    The files marked * are the ones this model needs - the right
