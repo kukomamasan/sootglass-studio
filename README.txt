@@ -1,4 +1,4 @@
-﻿SOOTGLASS STUDIO (v0.3.61)
+﻿SOOTGLASS STUDIO (v0.3.62)
 ===========================
 Generate images with the open MOSS-Image model on your own computer - with
 one download, one window, and zero command line.
@@ -53,7 +53,8 @@ installing an app - and as private as keeping a diary.
    keeps everything already saved.
 
  * YOUR SPEED, YOUR CALL
-   Exact mode renders at full size and quality. The fast modes (~2x / ~4x)
+   Exact mode renders at full size and quality. The fast modes (~2x / ~4x
+   / ~8x)
    render smaller with full steps and enlarge the finished image - great for
    browsing ideas before committing to an Exact render. Every render is
    benchmarked, so Sootglass can tell you how long the next batch will take
@@ -164,6 +165,124 @@ ____________________________________________________________________________
  GOOD TO KNOW
 ____________________________________________________________________________
 
+ - v0.3.62: THE 8x FAST MODE IS BACK. It was hidden in v0.1.93 because the small
+   draft was blown up by a plain resampler and looked bad. The fast modes now
+   enlarge with the MoSR neural upscaler, so 8x is worth a try again:
+   '~8x faster (35%) - softest' renders 464x256 and enlarges it to the full
+   size. Measured: sampling 3,7 s (Exact 20,2 s), ~132 W (Exact ~196 W),
+   11,5 s per image. The composition, colours and light are right - but the
+   fine texture is gone (water droplets and speckles smooth out), so ~4x is
+   still the best compromise. '~8x' is marked 'softest' in the dropdown.
+ - v0.3.62: A SEED IS ONLY REPEATABLE INSIDE ONE SPEED MODE. The same seed and
+   prompt rendered three times in ~8x gave three BYTE-IDENTICAL pngs, but the
+   same seed at Exact / ~4x / ~8x gives three DIFFERENT pictures (mean pixel
+   difference 55-63 of 255), because every mode renders its own canvas size and
+   a different size means a different latent grid - the picture is redrawn, not
+   just sharpened. So pick the mode first and explore seeds inside it; to make
+   a picture you already like nicer, use VARIATIONS (it redraws that very png).
+ - v0.3.62: THE WORKFLOW FOR A FAST FIND. Find a good picture in a fast mode
+   (~2x / ~4x / ~8x), then pick it, press VARIATIONS and choose 'Exact' there:
+   the picture is re-drawn at its FULL size (1360x768), and the fast modes'
+   upscaler grain is replaced by real detail - on a portrait that looks
+   clearly nicer (clean lashes, natural skin, crisper eyes). Use a strength
+   of 0.20-0.30 to keep the picture, 0.45+ to have it redrawn bolder.
+ - v0.3.62: 2K IS WHERE THE FAST MODES SHINE. The fast modes render a
+   smaller draft and enlarge it with the neural upscaler, and the draft
+   grows with the chosen resolution: at 1360x768 the ~8x draft is only
+   464x256 (soft, and the upscaler invents a grainy sparkle), but at
+   2K (2560x1440) the same ~8x mode drafts at 896x504 - big enough that
+   the upscaled picture keeps its structure and looks clean and detailed
+   (sampling 10 s, whole picture ~22 s). At 4K the ~8x draft is 1344x756,
+   i.e. MORE real pixels than today's 1360x768 'Exact' picture.
+   Rule of thumb: 1360x768 -> use Exact or ~2x for the final picture;
+   2K/4K -> the fast modes are production quality.
+ - v0.3.62: A VARIATION IS CHEAP. The 'strength' slider also decides how
+   much of the work is done: at strength 0.25 the engine runs only 7 of
+   the 24 steps (24 x 0.25), so a 2K re-draw takes ~22 s instead of ~75 s.
+   A variation is a VAE round-trip of the source plus a partial re-draw:
+   it is always calmer and smoother than the source (the VAE encoder
+   smooths away the upscaler's fine grain), never more detailed.
+ - v0.3.62: MODEL LIBRARY (new). 'Options > Model library...' lists every
+   model the installed engine documents. The list is read from the engine's
+   own catalogue at runtime, so a new engine brings its new models here
+   without a new Sootglass release (64 models today, e.g. MOSS-Image,
+   FLUX.1/2/3, Qwen-Image, Z-Image, Nucleus-Image, Wan, LTX2 ...).
+   Pick a model to see its files with the real sizes, tick what you need
+   and press Download. Nothing is fetched until you press the button, the
+   size and the SHA-256 of every file are checked before it is used, and
+   'Use for Sootglass' points the app at the new files.
+   Two quants can have the same size (Q4_0 and Q4_K are both exactly
+   4.5 bits per weight). The k-quant is the better picture, so it is
+   the one marked *, and the status line says when a same-size
+   variant exists - it is a different quantizer, not a copy.
+   When a model has a Base and an SFT version of the same file, only
+   the SFT is shown - same size, better model, so the Base twin would
+   only confuse.
+   The model list is searchable and sortable (name, smallest first,
+   most downloads). Each entry shows the size of its picture maker
+   and a mark: ✓ fits your card, ⚠ too big.
+   The sizes and the download counts are read in the background from
+   Hugging Face, one small request per model.
+   The list itself was rebuilt from the ground up in this release. What the
+   user asked for was simple: no junk, no duplicates, and every file told
+   the truth about what it is. So:
+   - The FOLDER inside a repository decides what a file is (transformer/ is
+     the picture maker, vae/ is the decoder, text_encoder/ is the text
+     reader). The file name is only a fallback - before, a 9 GB transformer
+     was labelled 'the image decoder'.
+   - A row that asks for one part keeps only the files of that part. A link
+     to a whole repository no longer drags in a 61 GB model that does not
+     belong to it.
+   - Junk is gone: config json files, READMEs, licenses, .ckpt/.pth copies,
+     training leftovers.
+   - The many quantizations of one model are ONE line ('... (N builds)'),
+     and a model that is split into pieces is ONE line ('... (N pieces)') -
+     all of its pieces are downloaded together.
+   - A file of another model of the same guide (the FLUX.2 dev weights must
+     never be offered as the decoder of the Klein 4B) is never offered.
+   - Only ONE model is ticked at a time: the Base twin of an SFT model is
+     not ticked next to it.
+   - Q4 is the one that is ticked (Q4_K over Q4_0 at the same size - both
+     are exactly 4.5 bits per weight), not the smallest file.
+   - The name on disk is unique: two files called the same thing from two
+     repositories do not overwrite each other.
+   - The files of a model are read from the engine's own catalogue, the
+     guide of the model and the example scripts of the engine - the script
+     names the exact files the model runs with. A guide that lists its
+     weights in plain sentences instead of a table is read too.
+   - The size and the SHA-256 of every file are taken from the server. A
+     file whose hash the server does not publish is still verified: the app
+     asks the server for the hash of the file it is about to send.
+   - The list never blinks while the background scan runs: the rows are
+     updated in place and the selection is kept.
+   - The file list is read in the background too, so the window stays usable
+     while Hugging Face is asked.
+   The library is grouped by WHAT a model needs, not by file:
+   'the picture maker', 'the image decoder', 'the text reader'.
+   The files marked * are the ones this model needs - the right
+   format for the slot, the Q4 build of the weights, and every shard
+   of a split model. 'Download what it needs' grabs exactly that set.
+   The list follows the INSTALLED engine (its commit is shown in the
+   header), so it shows the models that engine build really knows.
+ - v0.3.61: MEASURED POWER AND TIME PER MODE (RTX 3080 Ti, 1360x768, 24 steps):
+   Exact    - engine renders 1360x768, sampling 20,2 s, GPU ~196 W (peak 307 W),
+              ~29 s per image including the load.
+   ~4x      - engine renders 672x384 and MoSR enlarges it to 1360x768; sampling
+              6,9 s at ~146 W (peak 168 W), plus the upscale pass at ~116 W -
+              ~15 s per image and roughly HALF the energy of Exact.
+   Idle     - the GPU sits at ~41 W when nothing is rendering.
+ - v0.3.61: THE STATUS LINE NOW SHOWS THE REAL NUMBERS. It used to keep the
+   previous run's 'it/s' and 'avg s/image' (a one-image run showed the numbers
+   of the run before it). Every timing is now tied to the run it belongs to.
+ - v0.3.61: THE IMAGE LIST NO LONGER TURNS BLUE. Every new image used to add
+   one more highlighted row (the list allows ctrl/shift multi-select), so after a
+   few runs the whole list was blue. Now only the newest image is highlighted.
+ - v0.3.61: THE VARIATIONS BUTTON MOVED. It now sits under the 'Generated images'
+   list, next to 'Generation log' - with the pictures it works on. You can also
+   right-click an image in the list and pick 'Make variations'.
+ - v0.3.61: THE RENDER SPEED IS REMEMBERED. It always came back as 'Exact' after a
+   restart, so the app did the slow, power-hungry render even when you had picked
+   a faster mode. Now your choice survives a restart.
  - v0.3.61: TRY A NEW VARIATION OF A PICTURE YOU ALREADY MADE. Select an
    image in the 'Generated images' list, then click 'Variations' next to
    'Cut background'. Sootglass redraws that picture from itself: the scene
@@ -172,8 +291,9 @@ ____________________________________________________________________________
    changes the picture more clearly while keeping its style and composition.
    The dialog asks for a strength from 0.05 to 0.95 (default 0.35), the
    number of variations (1 to 32, defaulting to the Images count), and the
-   render speed: 'Exact (full quality)', '~2x faster (70%)' or '~4x faster
-   (50%)'. The fast modes render a smaller draft and enlarge it with the
+   render speed: 'Exact (full quality)', '~2x faster (70%)', '~4x faster
+   (50%)' or '~8x faster (35%) - softest'. The fast modes render a smaller
+   draft and enlarge it with the
    neural upscaler. They use roughly half or a quarter of the GPU work and
    power, but the final details are a little softer.
    'Use the prompt of the source image' is ticked by default. If the prompt
@@ -219,7 +339,8 @@ ____________________________________________________________________________
      Exact  1360x768   20.2 s sampling   29.1 s total
      ~2x     944x528   11.6 s sampling   19.6 s total
      ~4x     672x384    6.7 s sampling   14.8 s total
-   (the totals include the model load; the ~2x/~4x totals do NOT include
+     ~8x     464x256    3.7 s sampling   11.5 s total
+   (the totals include the model load; the ~2x/~4x/~8x totals do NOT include
    the ~1.5 s neural enlargement, which happens after the render)
  - v0.3.59: THE FAST MODES NO LONGER LOOK BLURRY. '~2x faster' and '~4x
    faster' render a small draft and then enlarge it. The enlargement used

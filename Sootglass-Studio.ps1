@@ -115,7 +115,8 @@ try {
 # any UI appears), so the password prompt and every window run without a
 # visible console. Startup problems still surface: a top-level try/catch
 # shows a message box and writes a log file.
-$script:AppVersion = '0.3.61'  # v0.3.61: 'Variations' - redraw a picked image from itself (img2img at low strength)
+$script:AppVersion = '0.3.62'  # v0.3.62: the image list no longer turns blue, the Variations button
+# moved under the image list, the render speed is remembered, and the status line shows the real timings
 $script:ConfigDir = Join-Path $script:AppRoot 'config'
 $script:ConfigFile = Join-Path $script:ConfigDir 'settings.json'
 $script:Settings = [ordered]@{ Backend = 'Auto'; BackendSelectionSaved = $false; EnginePath = (Join-Path $script:AppRoot 'bin\sd-cli.exe'); HardwareSetupComplete = $false; ImageStyle = 'Photorealistic'; PreferredGpuIndex = -1; PreferredGpuName = ''; ShowEngineCommandLine = '1'; SafeMode = $false; PowerSaver = 'Off'; KeepRestore = 'Full'; SetupDialogSeen = $false }
@@ -5920,16 +5921,43 @@ function Format-SgEta([double]$Seconds) {
 # HF LFS publishes the sha256 as X-Linked-ETag on the pre-redirect answer;
 # capture it with a 1-byte range probe (same trick the parallel path uses).
 function Get-SgRemoteSha256([string]$Url,[int]$TimeoutSec){
-    try {
-        $rq=[System.Net.HttpWebRequest]::Create($Url)
-        $rq.Method='GET'; $rq.AllowAutoRedirect=$false; $rq.Timeout=$TimeoutSec*1000; $rq.ReadWriteTimeout=$TimeoutSec*1000
-        $rq.UserAgent='Sootglass-Studio'; $rq.AddRange([int64]0,[int64]0)
-        $rp=$rq.GetResponse()
+    # The SHA-256 the server reports for the file it sends. It sits on the
+    # answer of the hop that points at the file itself - the hops are
+    # followed by hand, because the automatic redirect hides the headers.
+    $cur=$Url
+    for($hop=0;$hop -lt 4;$hop++){
         try {
-            $et=[string]$rp.Headers['X-Linked-ETag']
-            if($et -match '^"?([0-9a-fA-F]{64})"?$'){ return $Matches[1].ToLowerInvariant() }
-        } finally { $rp.Close() }
-    } catch {}
+            $rq=[System.Net.HttpWebRequest]::Create($cur)
+            $rq.Method='GET'; $rq.AllowAutoRedirect=$false; $rq.Timeout=$TimeoutSec*1000; $rq.ReadWriteTimeout=$TimeoutSec*1000
+            $rq.UserAgent='Sootglass-Studio'; $rq.AddRange([int64]0,[int64]0)
+            $rp=$rq.GetResponse()
+            $next=$null
+            try {
+                foreach($hn in @('X-Linked-ETag','ETag')){
+                    $et=[string]$rp.Headers[$hn]
+                    if($et -match '^"?([0-9a-fA-F]{64})"?$'){ return $Matches[1].ToLowerInvariant() }
+                }
+                $loc=[string]$rp.Headers['Location']
+                if($loc){
+                    # the answer may point at the next hop with a relative
+                    # address
+                    try { $next=[string]([Uri]::new([Uri]$cur,$loc).AbsoluteUri) } catch { $next=$loc }
+                }
+            } finally { $rp.Close() }
+            if(-not $next){ break }
+            $cur=$next
+        } catch {
+            # a hop that answers with an error may still carry the hash
+            try {
+                $ex=$_.Exception
+                if($ex -and $ex.Response){
+                    $et=[string]$ex.Response.Headers['X-Linked-ETag']
+                    if($et -match '^"?([0-9a-fA-F]{64})"?$'){ return $Matches[1].ToLowerInvariant() }
+                }
+            } catch {}
+            break
+        }
+    }
     return $null
 }
 function Test-SgFileSha256([string]$Path,[string]$Sha256){
@@ -8665,6 +8693,9 @@ function Show-GeneratorWindow {
     $miModels.ShortcutKeyDisplayString='Ctrl+M'
     $miModels.ToolTipText='Shows and changes the engine and model file paths, and reports whether all five files are found.'
     $miModels.Add_Click({ Show-SgModelFilesDialog })
+    $miLibrary=$sgOptionsMenu.Items.Add('Model &library...')
+    $miLibrary.ToolTipText='Every model the installed engine supports, read from the engine''s own catalogue.'+[char]10+'Nothing is downloaded without your OK.'
+    $miLibrary.Add_Click({ Show-SgModelLibraryDialog })
     $miLora=$sgOptionsMenu.Items.Add('L&oRA models...')
     $miLora.ShortcutKeyDisplayString='Ctrl+L'
     $miLora.ToolTipText='Optional LoRA add-ons: see what is published for Sootglass'+"`r`n"+'and download the ones you want. Nothing is fetched without your OK.'
@@ -9772,13 +9803,31 @@ Add-WrapLabel $tabBatch ('OFF (default): every image of the run gets the next se
     $left.Controls.Add($count); Set-SgComboTheme $count $left
     $seedLabel=Add-Label $left 'Seed (-1 = random)' 284 249 116; $seed=Add-TextBox $left ([string]$script:Settings.Seed) 284 271 90 26
     # Speed modes (v0.1.93): 8x and Fastest REMOVED from the UI - measured,
-    # their drafts (35% / 128-px side) are too soft to be useful. The engine
+    # their drafts (35% / 128-px side) were too soft to be useful. The engine
     # and all internal helpers still SUPPORT '8x'/'Fast' for old benchmark
     # data and old settings.
+    # v0.3.62 (user: 'lets try 8x again'): 8x is BACK in the UI - the old
+    # draft was blown up by a plain resampler, and that was what made it
+    # look bad. Now the fast modes enlarge with the MoSR NEURAL upscaler,
+    # so the 35 % draft goes through a learned upsample instead. Measure it:
+    # render the same prompt in Exact and in 8x and compare.
     # v0.3.11: the speed dropdown had NO caption at all (the user saw a
     # combo box with nothing above it) - it now has one.
     $speedLabel=Add-Label $left 'Render speed' 18 294 100
-    $speedCombo=New-Object System.Windows.Forms.ComboBox; $speedCombo.DropDownStyle='DropDownList'; $speedCombo.Location=New-Object System.Drawing.Point(18,318); $speedCombo.Size=New-Object System.Drawing.Size(220,23); $speedCombo.MaxDropDownItems=3; $speedCombo.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $speedCombo.ForeColor=$cText; foreach($si in @('Exact (full quality)','~2x faster (70%)','~4x faster (50%)')){[void]$speedCombo.Items.Add($si)}; $speedCombo.SelectedIndex=0; $left.Controls.Add($speedCombo); Set-SgComboTheme $speedCombo $left
+    # v0.3.61: the render speed was NOT remembered - every restart came back as
+    # 'Exact (full quality)', so the app quietly did the slow, power-hungry render
+    # even though the user had chosen a fast mode.
+    $speedCombo=New-Object System.Windows.Forms.ComboBox; $speedCombo.DropDownStyle='DropDownList'; $speedCombo.Location=New-Object System.Drawing.Point(18,318); $speedCombo.Size=New-Object System.Drawing.Size(220,23); $speedCombo.MaxDropDownItems=4; $speedCombo.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $speedCombo.ForeColor=$cText; foreach($si in @('Exact (full quality)','~2x faster (70%)','~4x faster (50%)','~8x faster (35%) - softest')){[void]$speedCombo.Items.Add($si)}; $speedCombo.SelectedIndex=0; $storedSpeed=[string]$script:Settings.RenderSpeed
+    if($storedSpeed -and $speedCombo.Items.Contains($storedSpeed)){try{$speedCombo.SelectedItem=$storedSpeed}catch{}}
+    elseif($storedSpeed){
+      # v0.3.62: the 8x entry was renamed ('~8x faster (35%)' -> '... - softest'),
+      # so a value saved by the older build would be lost on the next start.
+      # Match it by the name without the ' - softest' tail and keep the choice.
+      $sgStoredPlain=($storedSpeed -replace '\s*-\s*softest\s*$','')
+      foreach($sgSpd in @($speedCombo.Items)){
+        if(([string]$sgSpd -replace '\s*-\s*softest\s*$','') -eq $sgStoredPlain){ try{$speedCombo.SelectedItem=$sgSpd}catch{}; break }
+      }
+    }; $left.Controls.Add($speedCombo); Set-SgComboTheme $speedCombo $left
     $speedHint=New-Object System.Windows.Forms.Label; $speedHint.Text='Faster modes make smaller drafts, then enlarge.'; $speedHint.Location=New-Object System.Drawing.Point(252,314); $speedHint.Size=New-Object System.Drawing.Size(282,32); $speedHint.ForeColor=[System.Drawing.Color]::FromArgb(110,124,148); $speedHint.TextAlign='MiddleLeft'; $left.Controls.Add($speedHint)
     # v0.3.46: LAYOUT - compose background + subject placement at exact pixel
     # coordinates; the composite becomes the img2img init image. The engine
@@ -9870,7 +9919,1833 @@ Add-WrapLabel $tabBatch ('OFF (default): every image of the run gets the next se
         foreach($k in @('DiffusionModelPath','LlmPath','VaePath','TokenizerPath')){ $check+=(Get-AbsoluteAppPath $modelControls[$k].Text) }
         return @($check | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) }).Count
     }
-    function Show-SgModelFilesDialog {
+    # ---------------------------------------------------------------------------
+# v0.3.62 MODEL LIBRARY (the user's point: the engine keeps gaining new
+# models, and Sootglass must not need a new release to benefit from them).
+# The catalogue is therefore read from the ENGINE's own upstream repository
+# at runtime - raw.githubusercontent.com, no API, no rate limit:
+#   docs/dgl/README.md    -> every model the engine documents (+ its script)
+#   docs/models/<x>.md    -> the components, their CLI option and the link
+#   huggingface.co/api    -> the real files with sizes and SHA-256 (LFS oid)
+# A new engine therefore brings its new models into this list by itself.
+# NOTHING is downloaded until the user ticks the files and presses Download.
+# ---------------------------------------------------------------------------
+function Get-SgRawText([string]$Url) {
+    try {
+        [System.Net.ServicePointManager]::SecurityProtocol=[System.Net.SecurityProtocolType]::Tls12
+        $r=Invoke-WebRequest -UseBasicParsing -Uri $Url -Headers @{'User-Agent'='Sootglass-Studio'} -TimeoutSec 20
+        return [string]$r.Content
+    } catch { return '' }
+}
+function Get-SgModelCatalog {
+    # The model list from the engine's DGL example index, or the string
+    # 'CATALOG-UNREACHABLE' when the index cannot be read.
+    # The index is read at the INSTALLED engine's commit, so the list shows
+    # exactly the models that engine build knows - not the models of a newer
+    # engine the user does not have yet. When that commit is not reachable
+    # (a build that was never published), the newest index is used instead.
+    param([string]$Commit)
+    $ref='master'
+    if($Commit){ $ref=$Commit }
+    $txt=Get-SgRawText ('https://raw.githubusercontent.com/leejet/stable-diffusion.cpp/'+$ref+'/docs/dgl/README.md')
+    if(-not $txt -and $ref -ne 'master'){
+        $txt=Get-SgRawText 'https://raw.githubusercontent.com/leejet/stable-diffusion.cpp/master/docs/dgl/README.md'
+        if($txt){ $ref='master' }
+    }
+    $script:SgModelCatalogRef=$ref
+    if(-not $txt){ return 'CATALOG-UNREACHABLE' }
+    $items=@()
+    foreach($line in ($txt -split "`n")){
+        if($line -notmatch '^\|\s*\[([^\]]+)\]\(\.\./models/([A-Za-z0-9_]+\.md)\)\s*\|'){ continue }
+        $name=$Matches[1]; $doc=$Matches[2]
+        $scripts=@()
+        foreach($m in [regex]::Matches($line,'\]\(([A-Za-z0-9_]+/[A-Za-z0-9_./\-]+\.dgl)\)')){ $scripts+=$m.Groups[1].Value }
+        $items += [pscustomobject]@{ Name=$name; Doc=$doc; Scripts=$scripts }
+    }
+    if(-not $items){ return 'CATALOG-UNREACHABLE' }
+    return $items
+}
+function Get-SgGuideSection {
+    # The part of a guide that belongs to ONE model. A guide can hold
+    # several models (flux2.md holds the dev, the Klein 4B and the Klein
+    # 9B), each under its own heading - the files of one model must not be
+    # offered for another.
+    param([string]$Text,[string]$ModelName)
+    if(-not $Text){ return '' }
+    if(-not $ModelName){ return $Text }
+    $tok=($ModelName.ToLowerInvariant() -replace '[^a-z0-9]','')
+    if(-not $tok){ return $Text }
+    $lines=@($Text -split "`n")
+    $start=-1
+    $level=0
+    for($li=0;$li -lt $lines.Count;$li++){
+        if($lines[$li] -match '^(#{1,6})\s+(.+?)\s*$'){
+            $lv=$Matches[1].Length
+            $hn=(([string]$Matches[2]).ToLowerInvariant() -replace '[^a-z0-9]','')
+            if($start -lt 0){
+                if($hn.Contains($tok)){ $start=$li; $level=$lv }
+            } elseif($lv -le $level){ break }
+        }
+    }
+    if($start -lt 0){ return $Text }
+    $end=$lines.Count
+    for($li=$start+1;$li -lt $lines.Count;$li++){
+        if($lines[$li] -match '^(#{1,6})\s+'){
+            $lv=$Matches[1].Length
+            if($lv -le $level){ $end=$li; break }
+        }
+    }
+    if($end -le $start){ return $Text }
+    return ($lines[$start..($end-1)] -join "`n")
+}
+function Get-SgModelFiles([string]$Doc,[string]$ModelName) {
+    # The model's guide lists the components with the CLI option that loads
+    # them and the place to get them. Every Hugging Face link becomes the
+    # repository path; the HF API then resolves it into the real files
+    # (name, bytes, SHA-256 and the download link).
+    $ref='master'
+    if($script:SgModelCatalogRef){ $ref=[string]$script:SgModelCatalogRef }
+    $txt=Get-SgRawText ('https://raw.githubusercontent.com/leejet/stable-diffusion.cpp/'+$ref+'/docs/models/'+$Doc)
+    if(-not $txt){ return @() }
+    $out=@()
+    # The other models of the same guide. Their files often sit in the same
+    # repository: the FLUX.2 dev weights were listed as the 'decoder' of
+    # the Klein 4B, which is 64 GB of the wrong model. A file whose name
+    # carries the name of another model of this guide is not ours.
+    $others=@()
+    try {
+        foreach($m in @(Get-SgModelCatalogCached $ref)){
+            if([string]$m.Doc -ne $Doc){ continue }
+            $nm=[string]$m.Name
+            if($ModelName -and $nm -eq $ModelName){ continue }
+            # Only the OTHER PICTURE MAKERS are a danger: the FLUX.2 dev
+            # weights (64 GB) sit in the same repository as the Klein ones
+            # and were listed as the 'decoder' of the Klein 4B. The text
+            # readers are shared on purpose - the Klein 4B needs the Qwen3
+            # 4B - so they are never filtered away.
+            $isPicture=([string]$m.Name -match '(?i)(flux|sd3|qwen-image|z-image|ovis|hidream|ernie|ideogram|sana|chroma)')
+            if(-not $isPicture){ continue }
+            $token=($nm.ToLowerInvariant() -replace '[^a-z0-9]','')
+            if($token.Length -ge 4){ $others+=$token }
+        }
+    } catch {}
+    $myToken=''
+    if($ModelName){ $myToken=($ModelName.ToLowerInvariant() -replace '[^a-z0-9]','') }
+    # A guide can cover several models (flux2.md holds dev, Klein 4B and
+    # Klein 9B), each under its own heading. Only the rows of THIS model's
+    # section may be used - otherwise the sizes of all of them are added up.
+    # A guide can cover several models (flux2.md holds dev, Klein 4B and
+    # Klein 9B), each with its own table. The tables are grouped by the
+    # heading above them; only the table of THIS model may be used, or the
+    # sizes of all of them would be added up. A guide with a single table
+    # (the common case) is used as it is.
+    $blocks=@()
+    $curHead=''
+    $curRows=@()
+    foreach($line in ($txt -split "`n")){
+        if($line -match '^#{1,6}\s+(.+?)\s*$'){
+            if($curRows.Count){ $blocks += [pscustomobject]@{ Head=$curHead; Rows=$curRows }; $curRows=@() }
+            $curHead=$Matches[1]
+            continue
+        }
+        if($line -match '^\|'){ $curRows+=$line; continue }
+        # a line that is not a table row ends the table: the next table is a
+        # different one (the 'Recipe' and 'Example' tables were read as
+        # part of the weights table)
+        if($line.Trim() -and $curRows.Count){ $blocks += [pscustomobject]@{ Head=$curHead; Rows=$curRows }; $curRows=@() }
+    }
+    if($curRows.Count){ $blocks += [pscustomobject]@{ Head=$curHead; Rows=$curRows } }
+    $use=@()
+    if($ModelName){
+        $normName=($ModelName.ToLowerInvariant() -replace '[^a-z0-9]','')
+        $hit=@()
+        foreach($b in $blocks){
+            $normHead=(([string]$b.Head).ToLowerInvariant() -replace '[^a-z0-9]','')
+            if($normName -and $normHead.Contains($normName)){ $hit+=$b }
+        }
+        # only use a named block when it really holds a table
+        $hit=@($hit | Where-Object { @($_.Rows).Count -gt 1 })
+        if($hit.Count){ $use=$hit }
+    }
+    if(-not $use.Count){ $use=$blocks }
+    else {
+        # A heading may carry the model name only in part ('Flux Klein 4B'
+        # for 'FLUX.2 Klein 4B'). A block that has no Hugging Face link at
+        # all is not the weights table of the model - the weights table of
+        # the guide is used instead.
+        $anyLink=$false
+        foreach($b in $use){ foreach($r in $b.Rows){ if($r -match 'huggingface\.co/'){ $anyLink=$true } } }
+        if(-not $anyLink){ $use=$blocks }
+    }
+    $wantLines=@()
+    foreach($b in $use){ foreach($r in $b.Rows){ $wantLines+=$r } }
+    # The weights of a guide live in ONE table under '## Model files'. A
+    # model whose name matches a heading of the usage section (Wan 2.1)
+    # would otherwise read that section's table of example scripts - and
+    # find no weights at all. When the chosen table holds no Hugging Face
+    # link, the weights table of the guide is used instead.
+    $hasLink=$false
+    foreach($wl in $wantLines){ if($wl -match 'huggingface\.co/'){ $hasLink=$true; break } }
+    if(-not $hasLink){
+        $fallback=@()
+        foreach($b in $blocks){
+            $fb=@()
+            foreach($r in $b.Rows){ if($r -match 'huggingface\.co/'){ $fb+=$r } }
+            if(@($fb).Count -ge 1){ $fallback=@($fb); break }
+        }
+        if($fallback.Count){ $wantLines=$fallback }
+    }
+    # Some guides name the weights in plain sentences instead of the table
+    # (AnimateDiff lists its motion module under the table). Those links
+    # are read as well, and each of them is matched to the part it is used
+    # for by the name of the file.
+    $prose=@()
+    $seenProse=@{}
+    $sectionText=Get-SgGuideSection $txt $ModelName
+    foreach($pl in ($sectionText -split "`n")){
+        if($pl -notmatch 'huggingface\.co/'){ continue }
+        # a line of the table is already read
+        if($wantLines -contains $pl){ continue }
+        $seenProse[[string]$pl]=$true
+    }
+    foreach($k in $seenProse.Keys){ $prose+=$k }
+    if($prose.Count){ $wantLines=@($wantLines + $prose) }
+    # A guide can hold MANY models in one table: wan.md lists twelve Wan
+    # variants, all with `--diffusion-model`. Without this step the 14B
+    # model is offered the 1.3B weights. For the picture maker only the row
+    # whose name is the picked model may be used; the other slots (decoder,
+    # text reader, tokenizer) are shared by the whole table.
+    $picHit=@()
+    $picTotal=0
+    foreach($line in $wantLines){
+        if($line -notmatch '^\|'){ continue }
+        $cells0=$line -split '\|'
+        if($cells0.Count -lt 4){ continue }
+        $lb0=$cells0[1].Trim()
+        if(-not $lb0 -or $lb0 -eq 'Component' -or $lb0 -match '^-+$'){ continue }
+        $isPicRow=$false
+        foreach($m in [regex]::Matches($cells0[3],'`--([A-Za-z0-9_\-]+)`')){
+            $oo=$m.Groups[1].Value
+            if($oo -eq 'diffusion-model' -or $oo -eq 'model'){ $isPicRow=$true }
+        }
+        if(-not $isPicRow){ continue }
+        $picTotal++
+        if($myToken){
+            $lt=($lb0.ToLowerInvariant() -replace '[^a-z0-9]','')
+            if($lt.Contains($myToken)){ $picHit+=$line }
+        }
+    }
+    if($picHit.Count -and $picHit.Count -lt $picTotal){
+        $newLines=@()
+        foreach($line in $wantLines){
+            $drop=$false
+            if($line -match '^\|'){
+                $cells1=$line -split '\|'
+                if($cells1.Count -ge 4){
+                    foreach($m in [regex]::Matches($cells1[3],'`--([A-Za-z0-9_\-]+)`')){
+                        $oo=$m.Groups[1].Value
+                        if(($oo -eq 'diffusion-model' -or $oo -eq 'model') -and ($picHit -notcontains $line)){ $drop=$true }
+                    }
+                }
+            }
+            if(-not $drop){ $newLines+=$line }
+        }
+        $wantLines=$newLines
+    }
+    foreach($line in $wantLines){
+        $isRow=$false
+        $cells=@()
+        if($line -match '^\|'){
+            $cells=$line -split '\|'
+            if($cells.Count -ge 4){ $isRow=$true }
+        }
+        if($isRow){
+            $label=$cells[1].Trim(); $links=$cells[2]; $optCell=$cells[3]
+            if(-not $label -or $label -eq 'Component' -or $label -match '^-+$'){ continue }
+        } else {
+            # a plain sentence with a link: the file name says what it is
+            $label=''
+            $links=$line
+            $optCell=''
+        }
+        $opts=@()
+        foreach($m in [regex]::Matches($optCell,'`--([A-Za-z0-9_\-]+)`')){ $opts+=$m.Groups[1].Value }
+        if(-not $opts.Count){
+            # Some guides do not name a command-line option but the DGL
+            # operation that loads the file: `load_dit`, `ip_adapter::load`,
+            # `animatediff::load`. Those name the part just as well.
+            foreach($m in [regex]::Matches($line,'`([a-z_]+(?:::[a-z_]+)?)`')){
+                $op=([string]$m.Groups[1].Value).ToLowerInvariant()
+                $slot=''
+                switch($op){
+                    'load_unet'            { $slot='diffusion-model' }
+                    'load_dit'             { $slot='diffusion-model' }
+                    'load_diffusion_model' { $slot='diffusion-model' }
+                    'load_text_encoder'    { $slot='llm' }
+                    'load_vae'             { $slot='vae' }
+                    'load_tae'             { $slot='tae' }
+                    'load_lora'            { $slot='lora' }
+                    'apply_lora'           { $slot='lora' }
+                    'load_vision_encoder'  { $slot='llm-vision' }
+                    'load_detector'        { $slot='detector' }
+                    'load_upscaler'        { $slot='upscale' }
+                    'ip_adapter::load'     { $slot='ip-adapter' }
+                    'photomaker::load'     { $slot='photomaker' }
+                    'pulid::load'          { $slot='pulid' }
+                    'animatediff::load'    { $slot='motion-module' }
+                }
+                if($slot -and ($opts -notcontains $slot)){ $opts+=$slot }
+            }
+        }
+        if(-not $opts.Count -and $label -eq ''){
+            # the name of the file says what it is: a motion module, a LoRA,
+            # a checkpoint of the picture maker
+            foreach($nm3 in [regex]::Matches($links,'([A-Za-z0-9_.\-]+\.(?:safetensors|gguf|ckpt|bin))')){
+                $nm3l=([string]$nm3.Groups[1].Value).ToLowerInvariant()
+                $slot=''
+                if($nm3l -match 'motion'){ $slot='motion-module' }
+                elseif($nm3l -match 'connector'){ $slot='embeddings-connectors' }
+                elseif($nm3l -match 'adapter|lora'){ $slot='lora' }
+                elseif($nm3l -match 'vae|decoder|ae|_ae'){ $slot='vae' }
+                elseif($nm3l -match 'tokenizer'){ $slot='tokenizer' }
+                elseif($nm3l -match 'text[_-]?encoder|clip|t5|qwen|llama|gemma'){ $slot='llm' }
+                elseif($nm3l -match 'unet|transformer|diffusion'){ $slot='diffusion-model' }
+                elseif($nm3l -match 'ckpt|safetensors|gguf|bin'){ $slot='model' }
+                if($slot -and ($opts -notcontains $slot)){ $opts+=$slot }
+            }
+        }
+        if(-not $opts.Count){ continue }
+        foreach($m in [regex]::Matches($links,'https://huggingface\.co/([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+)(?:/(?:tree|blob|resolve)/([A-Za-z0-9_.\-]+)([A-Za-z0-9_./\-]*))?')){
+            $repo=$m.Groups[1].Value
+            # the branch or commit the link points at: 'main', a branch, or
+            # the commit the guide pins the files to
+            $ref2='main'
+            if([string]$m.Groups[2].Value){ $ref2=[string]$m.Groups[2].Value }
+            $rest=[string]$m.Groups[3].Value
+            $rest=$rest.TrimStart('/')
+            # The guide sometimes links to ONE FILE (`.../blob/main/x.safetensors`)
+            # and sometimes to a FOLDER (`.../tree/main/folder`). A link to a
+            # file must not be asked for as a folder - that answer is a 404
+            # and the model looks empty.
+            $restIsFile=$false
+            if($rest -and [System.IO.Path]::GetExtension($rest)){ $restIsFile=$true }
+            $api='https://huggingface.co/api/models/'+$repo+'/tree/'+$ref2
+            if($rest -and -not $restIsFile){ $api+='/'+$rest }
+            $files=@()
+            $rowOut=@()
+            try {
+                # The tree call is the one that gives the size AND the
+                # SHA-256 of every file - the model list is checked against
+                # the SHA-256 before it is used, so the tree is what we need.
+                $raw=Get-SgHfJson ($api+'?recursive=true')
+                $files=@($raw)
+                if($files.Count -ge 1 -and $files[0] -isnot [pscustomobject] -and $files[0] -is [System.Collections.IEnumerable]){
+                    $files=@($files[0] | ForEach-Object { $_ })
+                }
+            } catch { continue }
+            if($restIsFile){
+                # keep only the file the guide points at
+                $one=@($files | Where-Object { [string]$_.path -eq $rest -or [System.IO.Path]::GetFileName([string]$_.path) -eq [System.IO.Path]::GetFileName($rest) })
+                if($one.Count){ $files=@($one) }
+            }
+            # The guide often names THE file to use: (model.safetensors in the
+            # root directory). When it does, only that file is wanted - not
+            # every other file of the repository (an upscaler, a preview).
+            $named=@()
+            foreach($nm2 in [regex]::Matches($links,'`([A-Za-z0-9_.\-]+\.(?:safetensors|gguf|bin|ckpt|pt))`')){ $named+=[string]$nm2.Groups[1].Value }
+            if($named.Count){
+                # the exact path first (the root file), the name second
+                $exact=@($files | Where-Object { $named -contains [string]$_.path })
+                if(-not $exact.Count){ $exact=@($files | Where-Object { $named -contains [System.IO.Path]::GetFileName([string]$_.path) }) }
+                if($exact.Count){ $files=@($exact) }
+            }
+            foreach($fl in $files){
+                $p=[string]$fl.path
+                if(-not $p){ continue }
+                if($fl.type -and ([string]$fl.type) -eq 'directory'){ continue }
+                # A row often points at a whole Diffusers repository, and that
+                # repository holds several components in folders: the picture
+                # maker in transformer/, the text reader in text_encoder/, the
+                # decoder in vae/. Labelling every file with the row's option
+                # called the 9 GB transformer a 'vae' - so the folder decides.
+                $fileOpt=$opts[0]
+                $dirName=''
+                if($p -match '^(?:.*/)?([A-Za-z0-9_\-]+)/[^/]+$'){ $dirName=$Matches[1].ToLowerInvariant() }
+                # a file may sit deeper (vae/sub/weights.safetensors): the
+                # component folder is the first folder of the path that names
+                # a part
+                $parts=@($p -split '/')
+                for($pi=0;$pi -lt @($parts).Count-1;$pi++){
+                    $seg=([string]$parts[$pi]).ToLowerInvariant()
+                    if($seg -match '^(transformer|transformers|diffusion_model|diffusion-models|unet|text_encoder|text-encoder|text_encoders|text_encoder_\d+|vae|vaes|decoder|autoencoder|tae|taes|tokenizer|tokenizers|lora|loras|adapter|adapters|motion_module|motion_modules|embeddings_connectors|embeddings-connectors|connectors)$'){
+                        $dirName=$seg
+                        break
+                    }
+                }
+                switch -Regex ($dirName) {
+                    '^(transformer|transformers|diffusion_model|diffusion-models|diffusion_pytorch_model|unet|model|sd3_medium)$' { $fileOpt='diffusion-model' }
+                    '^(text_encoder|text-encoder|text_encoders|text_encoder_\d+|llm|language_model)$' { $fileOpt='llm' }
+                    '^(vae|vaes|decoder|autoencoder)$' { $fileOpt='vae' }
+                    '^(tae|taes)$' { $fileOpt='tae' }
+                    '^(tokenizer|tokenizers)$' { $fileOpt='tokenizer' }
+                    '^(lora|loras|adapter|adapters)$' { $fileOpt='lora' }
+                    '^(motion_module|motion_modules)$' { $fileOpt='motion-module' }
+                    '^(embeddings_connectors|embeddings-connectors|connectors)$' { $fileOpt='embeddings-connectors' }
+                }
+                # The name of the file also says what it is - but only when
+                # the folder did not already say it. The folder is the
+                # stronger hint: 'vae/diffusion_pytorch_model.safetensors'
+                # is the decoder even though its name says 'diffusion'.
+                $stemLower=(Get-SgSafeStem $p).ToLowerInvariant()
+                $byName=''
+                if($stemLower -match '(?i)(^|[_\-.])(ae|vae|decoder|autoencoder)([_\-.]|$)'){ $byName='vae' }
+                elseif($stemLower -match '(?i)(^|[_\-.])(te|tae)([_\-.]|$)'){ $byName='tae' }
+                elseif($stemLower -match '(?i)(^|[_\-.])(qwen|llama|gemma|text[_\-]?encoder)([_\-.]|$)'){ $byName='llm' }
+                elseif($stemLower -match '(?i)(^|[_\-.])(tokenizer|tokenizer_config)([_\-.]|$)'){ $byName='tokenizer' }
+                elseif($stemLower -match '(?i)(^|[_\-.])(transformer|diffusion[_\-]?pytorch|unet)([_\-.]|$)'){ $byName='diffusion-model' }
+                if($stemLower -match '(?i)connector'){ $byName='embeddings-connectors' }
+                if($stemLower -match '(?i)(^|[_\-.])(motion[\-_]?module)([_\-.]|$)'){ $byName='motion-module' }
+                if($byName -and -not $dirName){ $fileOpt=$byName }
+                elseif($byName -eq 'vae' -and $fileOpt -eq 'diffusion-model' -and $dirName -eq 'vae'){ $fileOpt='vae' }
+                # The name of the file can name the exact part the row asks
+                # for: 'text_encoders/clip_g.safetensors' is the clip_g of the
+                # row that asks for `--clip_g`, not the whole text reader.
+                if($opts[0] -and $opts[0] -ne 'diffusion-model' -and $opts[0] -ne 'model'){
+                    # The name of the file may name the exact part the row
+                    # asks for ('text_encoders/clip_g.safetensors' is the
+                    # clip_g of the row that asks for --clip_g). But the
+                    # FOLDER keeps the stronger word: a file in vae/ stays
+                    # the decoder even when its name contains 'tae'.
+                    $leafBare=($stemLower -replace '[^a-z0-9]','')
+                    $optBare=(([string]$opts[0]) -replace '[^a-z0-9]','')
+                    $folderNamed=($dirName -match '^(transformer|transformers|diffusion_model|diffusion-models|unet|text_encoder|text-encoder|text_encoders|text_encoder_\d+|vae|vaes|decoder|autoencoder|tae|taes|tokenizer|tokenizers|lora|loras|adapter|adapters|motion_module|motion_modules|embeddings_connectors|embeddings-connectors|connectors)$')
+                    if($optBare -and -not $folderNamed -and $leafBare -match [regex]::Escape($optBare)){ $fileOpt=[string]$opts[0] }
+                }
+                # A file that carries the name of another model of this guide
+                # belongs to that model, not to this one.
+                if($others.Count){
+                    $stemToken=($stemLower -replace '[^a-z0-9]','')
+                    # the name of the REPOSITORY can name the model too: the
+                    # decoder of the Klein 9B lives in a repository of its
+                    # own and is not the decoder of the Klein 4B
+                    $repoToken=(([string]$repo).ToLowerInvariant() -replace '[^a-z0-9]','')
+                    foreach($ot in $others){
+                        if($stemToken -match [regex]::Escape($ot)){
+                            if($myToken -and $stemToken -notmatch [regex]::Escape($myToken)){ $fileOpt='__other__' }
+                            break
+                        }
+                        if($repoToken -match [regex]::Escape($ot)){
+                            # only the picture maker is exclusive: the
+                            # decoder and the text reader are shared on
+                            # purpose (the Klein 4B uses the VAE of the
+                            # FLUX.2 dev)
+                            if($fileOpt -eq 'diffusion-model' -or $fileOpt -eq 'model'){
+                                if($myToken -and $repoToken -notmatch [regex]::Escape($myToken)){ $fileOpt='__other__' }
+                            }
+                            break
+                        }
+                    }
+                }
+                if($fileOpt -eq '__other__'){ continue }
+                # Junk that is never needed to run the model.
+                $junkLeaf=[System.IO.Path]::GetFileName($p).ToLowerInvariant()
+                if($junkLeaf -match '\.(dat|jinja|h5|msgpack|pth|pt|ckpt)$'){ continue }
+                if($junkLeaf -in @('params','template','imatrix_unsloth.dat','adapter_config.json')){ continue }
+                # the tokenizer is made of several small files - they are
+                # needed, not junk
+                if($junkLeaf -in @('merges.txt','vocab.json','preprocessor_config.json','special_tokens_map.json')){
+                    if($fileOpt -ne 'tokenizer'){ continue }
+                }
+                $size=0
+                if($fl.lfs -and $fl.lfs.size){ $size=[int64]$fl.lfs.size } elseif($fl.size){ $size=[int64]$fl.size }
+                $sha=''
+                if($fl.lfs -and ([string]$fl.lfs.oid) -match '^[0-9a-fA-F]{64}$'){ $sha=([string]$fl.lfs.oid).ToLowerInvariant() }
+                # Keep only the files a model is actually made of: the repos
+                # also carry README/LICENSE/.gitattributes and the duplicate
+                # framework weights (pytorch_model.bin / tf_model.h5 / ...).
+                $leaf=[System.IO.Path]::GetFileName($p).ToLowerInvariant()
+                # a name that a path cannot hold is not a file the app can
+                # save - it would break every path operation on it
+                if($leaf -match '[<>:"|?*]' -or $leaf -match '[\x00-\x1f]'){ continue }
+                if($leaf -eq '.gitattributes' -or $leaf -like 'readme*' -or $leaf -like 'license*' -or $leaf -eq '.gitignore' -or $leaf -eq '.gitmodules'){ continue }
+                if($leaf -match '\.(md|png|jpg|jpeg|gif|py|yaml|yml|html|patch|diff)$'){ continue }
+                if($leaf -eq 'pytorch_model.bin' -or $leaf -eq 'tf_model.h5' -or $leaf -eq 'flax_model.msgpack'){ continue }
+                if($leaf -eq 'requirements.txt'){ continue }
+                if($p -like 'safety_checker/*'){ continue }
+                # a small configuration file is not a weight: it sits next
+                # to the weights and was listed as if it were a part
+                if($leaf -match '\.json$' -and $leaf -ne 'tokenizer.json' -and $leaf -ne 'model.safetensors.index.json'){ continue }
+                $dl='https://huggingface.co/'+$repo+'/resolve/'+$ref2+'/'+$p
+                # the same file can be named twice in a guide
+                $dupSeen=$false
+                foreach($ex2 in $rowOut){
+                    if(([string]$ex2.Repo) -eq $repo -and ([string]$ex2.Rel) -eq $p -and ([string]$ex2.Option) -eq ('--'+$fileOpt)){ $dupSeen=$true }
+                }
+                if($dupSeen){ continue }
+                $rowOut += [pscustomobject]@{
+                    Label=$label
+                    Option=('--'+$fileOpt)
+                    RowOption=('--'+$opts[0])
+                    Repo=$repo
+                    Rel=$p
+                    File=[System.IO.Path]::GetFileName($p)
+                    Size=[int64]$size
+                    Sha256=$sha
+                    Url=$dl
+                }
+            }
+            # A row often points at a WHOLE model repository and asks for one
+            # part of it: the FLUX.2 decoder is listed as a link to the
+            # FLUX.2-dev repository, which also holds the 61 GB dev model.
+            # Only the files that really are the part of the row are taken;
+            # when nothing matches, the row is taken as it is (better a
+            # wrong list than an empty one).
+            $want=@($rowOut | Where-Object {
+                [string]$_.Option -eq [string]$_.RowOption -or
+                (([string]$_.RowOption) -eq '--model' -and ([string]$_.Option) -eq '--diffusion-model')
+            })
+            if($want.Count){ $rowOut=$want }
+            else {
+                # No file of this row is the part the row asks for. The row
+                # is dropped - keeping it would offer the whole repository,
+                # and with it the 61 GB model of another one.
+                $rowOut=@()
+            }
+            $out+=$rowOut
+        }
+    }
+    # ---- the DGL scripts of the model say exactly which files it needs ----
+    # A guide may point at a whole repository and never name the file, or
+    # name the file in a sentence and not in the table (LLaDA-Image), or
+    # list the weights as plain text under the table (AnimateDiff). The
+    # example scripts of the engine always name the files that the model
+    # runs with - they are the last word on what belongs to the model.
+    try {
+        $entry=@(Get-SgModelCatalogCached $ref | Where-Object { [string]$_.Name -eq $ModelName } | Select-Object -First 1)
+        $folderOpt=@{
+            'diffusion_models'='diffusion-model'; 'diffusion-models'='diffusion-model'
+            'text_encoders'='llm'; 'text_encoder'='llm'; 'llm'='llm'
+            'tokenizers'='tokenizer'; 'tokenizer'='tokenizer'
+            'vae'='vae'; 'vaes'='vae'
+            'motion_modules'='motion-module'
+            'motion_module'='motion-module'
+            'checkpoints'='model'
+            'loras'='lora'
+            'upscalers'='upscale'
+            'embeddings_connectors'='embeddings-connectors'
+            'detectors'='detector'
+        }
+        $want=@()
+        foreach($sp in @($entry.Scripts)){
+            if([string]$sp -notmatch '^[A-Za-z0-9_./\-]+\.dgl$'){ continue }
+            if(([string]$sp).Contains('..')){ continue }
+            $st=Get-SgRawText ('https://raw.githubusercontent.com/leejet/stable-diffusion.cpp/'+$ref+'/docs/dgl/'+[string]$sp)
+            if(-not $st){ continue }
+            foreach($m in [regex]::Matches($st,'"\.\./models/([^/"]+)/([^"]+)"')){
+                $fo=([string]$m.Groups[1].Value).ToLowerInvariant()
+                $lf=[string]$m.Groups[2].Value
+                if(-not $folderOpt.ContainsKey($fo)){ continue }
+                $want += [pscustomobject]@{ Folder=$fo; Leaf=$lf; Opt=$folderOpt[$fo] }
+            }
+        }
+        if($want.Count){
+            # The section of the guide that belongs to THIS model: the
+            # repositories of the other models of the guide must not be
+            # used (the Klein 9B lives in the same guide).
+            $section=Get-SgGuideSection $txt $ModelName
+            # every repository the guide mentions, with the place it is
+            # mentioned at: the file is taken from the repository that is
+            # named closest to it
+            $repos=@()
+            foreach($m in [regex]::Matches($section,'https://huggingface\.co/([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+)(?:/(?:tree|blob|resolve)/([A-Za-z0-9_.\-]+)([A-Za-z0-9_./\-]*))?')){
+                $repos += [pscustomobject]@{ Repo=[string]$m.Groups[1].Value; Ref=([string]$m.Groups[2].Value); Pos=$m.Index }
+            }
+            # an organisation page (https://huggingface.co/SeFi-Image) names
+            # no repository - the repositories of the organisation are asked
+            # for instead
+            foreach($m in [regex]::Matches($txt,'https://huggingface\.co/([A-Za-z0-9_.\-]+)(?![\w.\-]/)')){
+                $org=[string]$m.Groups[1].Value
+                $already=$false
+                foreach($rp in $repos){ if(([string]$rp.Repo).StartsWith($org+'/')){ $already=$true } }
+                if($already){ continue }
+                try {
+                    $lst=Get-SgHfJson ('https://huggingface.co/api/models?author='+$org+'&limit=50')
+                    foreach($lm in @($lst)){
+                        $rid=[string]$lm.id
+                        if(-not $rid){ continue }
+                        $repos += [pscustomobject]@{ Repo=$rid; Ref=''; Pos=$m.Index }
+                    }
+                } catch {}
+            }
+            foreach($w in $want){
+                $leafPos=$section.IndexOf([string]$w.Leaf,[System.StringComparison]::OrdinalIgnoreCase)
+                if($leafPos -lt 0){ $leafPos=$section.IndexOf([string]$w.Folder,[System.StringComparison]::OrdinalIgnoreCase) }
+                $cands=@()
+                foreach($rp in $repos){
+                    $dist=[math]::Abs($rp.Pos-$leafPos)
+                    if($leafPos -ge 0 -and $rp.Pos -gt $leafPos){ $dist+=20000 }
+                    $cands += [pscustomobject]@{ Repo=$rp.Repo; Ref=$rp.Ref; Dist=$dist }
+                }
+                $cands=@($cands | Sort-Object Dist)
+                $hitFile=$null
+                $hitRepo=$null
+                $trees=@()
+                foreach($cd in @($cands | Select-Object -First 6)){
+                    $rf=([string]$cd.Ref); if(-not $rf){ $rf='main' }
+                    $tree=@()
+                    try { $tree=@(Get-SgHfJson ('https://huggingface.co/api/models/'+$cd.Repo+'/tree/'+$rf+'?recursive=true')) } catch { $tree=@() }
+                    if(-not $tree.Count){ continue }
+                    $trees += [pscustomobject]@{ Repo=$cd.Repo; Ref=$rf; Tree=$tree }
+                }
+                # first the file by its exact name - the script names it
+                foreach($tr in $trees){
+                    $one=@($tr.Tree | Where-Object { [System.IO.Path]::GetFileName([string]$_.path) -eq [string]$w.Leaf })
+                    if($one.Count){ $hitFile=$one[0]; $hitRepo=[pscustomobject]@{ Repo=$tr.Repo; Ref=$tr.Ref }; break }
+                }
+                # only when no repository has the file by that name: the file
+                # is stored under a folder of the same name
+                if(-not $hitFile){
+                    foreach($tr in $trees){
+                        $inFolder=@($tr.Tree | Where-Object { ([string]$_.path) -match ('(^|/)'+[regex]::Escape([string]$w.Folder)+'/') -and [string]$_.type -ne 'directory' -and ([string]$_.path) -notmatch '(?i)\.(json|txt|md)$' })
+                        if($inFolder.Count){ $hitFile=$inFolder[0]; $hitRepo=[pscustomobject]@{ Repo=$tr.Repo; Ref=$tr.Ref }; break }
+                    }
+                }
+                if(-not $hitFile -or -not $hitRepo){ continue }
+                $p=[string]$hitFile.path
+                if(-not $p){ continue }
+                if([string]$hitFile.type -eq 'directory'){ continue }
+                $leafLow=[System.IO.Path]::GetFileName($p).ToLowerInvariant()
+                if($leafLow -match '[<>:"|?*]' -or $leafLow -match '[\x00-\x1f]'){ continue }
+                if($leafLow -match '\.(dat|jinja|h5|msgpack|pth|pt|ckpt)$'){ continue }
+                $scriptOpt=[string]$w.Opt
+                if($leafLow -match 'connector'){ $scriptOpt='embeddings-connectors' }
+                if($leafLow -like 'readme*' -or $leafLow -like 'license*'){ continue }
+                if($leafLow -match '\.json$' -and $leafLow -ne 'tokenizer.json' -and $leafLow -ne 'model.safetensors.index.json'){ continue }
+                # a file that carries the name of another model of this guide
+                # belongs to that model, not to this one
+                $stemLow=((Get-SgSafeStem $p).ToLowerInvariant() -replace '[^a-z0-9]','')
+                $skip=$false
+                foreach($ot in $others){
+                    if($stemLow -match [regex]::Escape($ot)){
+                        if($myToken -and $stemLow -notmatch [regex]::Escape($myToken)){ $skip=$true }
+                        break
+                    }
+                }
+                if($skip){ continue }
+                $size=0
+                if($hitFile.lfs -and $hitFile.lfs.size){ $size=[int64]$hitFile.lfs.size } elseif($hitFile.size){ $size=[int64]$hitFile.size }
+                $sha=''
+                if($hitFile.lfs -and ([string]$hitFile.lfs.oid) -match '^[0-9a-fA-F]{64}$'){ $sha=([string]$hitFile.lfs.oid).ToLowerInvariant() }
+                $dup=$false
+                foreach($ex in $out){
+                    if(([string]$ex.Repo) -eq ([string]$hitRepo.Repo) -and ([string]$ex.Rel) -eq $p){ $dup=$true }
+                }
+                if($dup){ continue }
+                $out += [pscustomobject]@{
+                    Label='script'
+                    Option=('--'+$scriptOpt)
+                    RowOption=('--'+$scriptOpt)
+                    Repo=[string]$hitRepo.Repo
+                    Rel=$p
+                    File=[System.IO.Path]::GetFileName($p)
+                    Size=[int64]$size
+                    Sha256=$sha
+                    Url=('https://huggingface.co/'+[string]$hitRepo.Repo+'/resolve/'+[string]$hitRepo.Ref+'/'+$p)
+                }
+            }
+        }
+    } catch {}
+    return $out
+}
+function Start-SgModelDownload {
+    # Background transfer: Sootglass stays responsive and the byte progress is
+    # polled from the shared state table. The file is written to a .part file
+    # and only moved into place after the size (and the SHA-256, when the
+    # catalogue knows one) checked out.
+    param([string]$Url,[string]$OutFile,[string]$ExpectSha,[int64]$ExpectSize)
+    $job=[pscustomobject]@{ Url=$Url; OutFile=$OutFile; ExpectSha=$ExpectSha; ExpectSize=$ExpectSize }
+    $state=[hashtable]@{ Bytes=[int64]0; Total=[int64]$ExpectSize; Done=$false; Ok=$false; Error='' }
+    if(-not $script:SgModelJobStates){ $script:SgModelJobStates=@{} }
+    $script:SgModelJobStates[$OutFile]=$state
+    $code=@'
+param($Job,$State)
+$ErrorActionPreference='Stop'
+try {
+    [System.Net.ServicePointManager]::SecurityProtocol=[System.Net.SecurityProtocolType]::Tls12
+    $part=[string]$Job.OutFile+'.part'
+    $req=[System.Net.HttpWebRequest]::Create([string]$Job.Url)
+    $req.Method='GET'; $req.Timeout=60000; $req.ReadWriteTimeout=180000; $req.UserAgent='Sootglass-Studio'
+    $resp=$req.GetResponse()
+    $total=$resp.ContentLength
+    if($total -gt 0){ $State['Total']=[long]$total }
+    $in=$resp.GetResponseStream(); $out=[System.IO.File]::Create($part)
+    try {
+        $buf=New-Object byte[] 1048576
+        while(($read=$in.Read($buf,0,$buf.Length)) -gt 0){
+            $out.Write($buf,0,$read)
+            $State['Bytes']=[long]$State['Bytes']+$read
+        }
+    } finally { $out.Close(); $in.Close(); $resp.Close() }
+    $len=(New-Object System.IO.FileInfo $part).Length
+    if([int64]$Job.ExpectSize -gt 0 -and $len -ne [int64]$Job.ExpectSize){ throw ('size mismatch: got '+$len+', expected '+$Job.ExpectSize) }
+    if([string]$Job.ExpectSha){
+        $h=(Get-FileHash -LiteralPath $part -Algorithm SHA256).Hash.ToLowerInvariant()
+        if($h -ne ([string]$Job.ExpectSha).ToLowerInvariant()){ throw 'SHA-256 mismatch - the file was not accepted' }
+    }
+    if(Test-Path -LiteralPath $Job.OutFile){ Remove-Item -LiteralPath $Job.OutFile -Force }
+    Move-Item -LiteralPath $part -Destination $Job.OutFile -Force
+    $State['Ok']=$true
+} catch {
+    $State['Error']=$_.Exception.Message
+    try { Remove-Item -LiteralPath ([string]$Job.OutFile+'.part') -Force -ErrorAction SilentlyContinue } catch {}
+}
+$State['Done']=$true
+'@
+    $ps=[scriptblock]::Create($code)
+    $run=[PowerShell]::Create().AddScript($ps).AddArgument($job).AddArgument($state)
+    $run.BeginInvoke() | Out-Null
+    return $state
+}
+function Get-SgModelPartLabel([string]$Option) {
+    # A friendly name for the job a file does. The option names are the
+    # engine's own words - a new user should not have to know that
+    # '--diffusion-model' means 'the model that draws the picture'.
+    switch -Regex ([string]$Option) {
+        '^--diffusion-model$'  { return 'the picture maker' }
+        '^--model$'             { return 'the picture maker (full model)' }
+        '^--vae$'               { return 'the image decoder' }
+        '^--tae$'               { return 'the small image decoder' }
+        '^--llm$'               { return 'the text reader (LLM)' }
+        '^--text_encoder$'      { return 'the text reader' }
+        '^--clip_l$'            { return 'the text reader (CLIP-L)' }
+        '^--clip_g$'            { return 'the text reader (CLIP-G)' }
+        '^--t5xxl$'             { return 'the text reader (T5)' }
+        '^--tokenizer$'         { return 'the text files (tokenizer)' }
+        '^--llm_vision$'        { return 'the picture reader for the text reader' }
+        '^--controlnet$'        { return 'the shape guide (ControlNet)' }
+        '^--lora'               { return 'extra styles (LoRA)' }
+        '^--upscale'            { return 'the enlarger (upscaler)' }
+        default                 { return ([string]$Option).TrimStart('-') }
+    }
+}
+function Get-SgLibraryFits([string]$Option,[string]$FileName) {
+    # Does this file really belong in this slot? A model folder holds config
+    # files next to the weights - a json is not a decoder.
+    $ext=([string]$FileName).ToLowerInvariant()
+    switch -Regex ([string]$Option) {
+        '^-{0,2}diffusion-model$'  { return ($ext -match '\.(safetensors|gguf)$') }
+        '^-{0,2}model$'             { return ($ext -match '\.(safetensors|gguf)$') }
+        '^-{0,2}vae$'               { return ($ext -match '\.(safetensors|bin)$') }
+        '^-{0,2}tae$'               { return ($ext -match '\.(safetensors|bin)$') }
+        '^-{0,2}llm$'               { return ($ext -match '\.(gguf)$') }
+        '^-{0,2}text_encoder$'      { return ($ext -match '\.(safetensors|gguf)$') }
+        '^-{0,2}clip_l$'            { return ($ext -match '\.(safetensors|bin)$') }
+        '^-{0,2}clip_g$'            { return ($ext -match '\.(safetensors|bin)$') }
+        '^-{0,2}t5xxl$'             { return ($ext -match '\.(safetensors|bin)$') }
+        '^-{0,2}tokenizer$'         { return ($ext -match '\.(json|model|txt)$') }
+        default                 { return $true }
+    }
+}
+function Get-SgLibraryDropBase {
+    # A model often ships a Base and an SFT version of the SAME file (same
+    # size, same shape, only the trained weights differ). The SFT one is the
+    # better model, so the Base twin is hidden instead of shown next to it.
+    param([object[]]$Files)
+    $sftNames=@{}
+    foreach($f in $Files){
+        $n=[string]$f.File
+        if($n -match '(?i)(^|[^a-z])sft([^a-z]|$)'){ $sftNames[$n]=$true }
+    }
+    $keep=@()
+    foreach($f in $Files){
+        $n=[string]$f.File
+        if($n -match '(?i)(^|[^a-z])base([^a-z]|$)'){
+            $twin=($n -replace '(?i)base','sft')
+            if($sftNames.ContainsKey($twin)){ continue }
+        }
+        $keep+=$f
+    }
+    if($keep.Count){ return $keep }
+    return $Files
+}
+function Get-SgSafeLeaf {
+    # The name of a file without its folder. A path can hold a character a
+    # file name cannot hold - then the path functions throw, and the window
+    # dies. The name is cleaned instead.
+    param([string]$Path)
+    $t=[string]$Path
+    if(-not $t){ return '' }
+    try { $t=[System.IO.Path]::GetFileName($t) } catch { $t=($t -replace '.*[\/]','') }
+    if(-not $t){ return '' }
+    $t=($t -replace '[<>:"|?*]','_')
+    $t=($t -replace '[\x00-\x1f]','_')
+    return $t
+}
+function Get-SgSafeStem {
+    param([string]$Path)
+    $leaf=Get-SgSafeLeaf $Path
+    if(-not $leaf){ return '' }
+    try { return [System.IO.Path]::GetFileNameWithoutExtension($leaf) } catch { return ($leaf -replace '\.[^.]*$','') }
+}
+function Get-SgLibraryDestName {
+    # Two files of a model can have the same leaf name (a config.json in
+    # several folders). On disk they must not overwrite each other, so the
+    # folder name is added when it is needed - and when even that is not
+    # enough (two repositories with the same folder and the same file name),
+    # the repository name is added too.
+    param($File,$Used)
+    $rel=[string]$File.Rel
+    $leaf=Get-SgSafeLeaf ([string]$File.File)
+    $name=$leaf
+    if($rel -and $rel -ne $leaf){
+        $dir=Get-SgSafeLeaf (([string]$rel -replace '[\/][^\/]+$',''))
+        if($dir -and $dir -ne '' -and $dir -ne $leaf){ $name=($dir+'-'+$leaf) }
+    }
+    if($Used -and $Used.Contains($name)){
+        $repo=[string]$File.Repo
+        $short=''
+        if($repo){ $short=([string]$repo -replace '.*/','') }
+        $short=($short -replace '[^A-Za-z0-9_.\-]','_')
+        if(-not $short){ $short='repo' }
+        $name=$short+'-'+$name
+    }
+    return $name
+}
+function Get-SgLibrarySuggest {
+    # What should the user download for one slot?
+    #  - a slot can be a SET: the weights are split into shards and there is
+    #    an index file. Then all of them are needed, not one.
+    #  - otherwise it is one file. For the picture maker prefer Q4 (the
+    #    sweet spot on a 12 GB card) over Q2, which is the smallest but the
+    #    ugliest.
+    param([object[]]$Files,[string]$Option,[string]$ModelName)
+    # A guide can offer alternatives of the same slot: 'Klein 4B' and
+    # 'Klein Base 4B' are two different models that both fill the picture
+    # maker. Only the one that was picked may be ticked - downloading both
+    # would be twice the size for one picture.
+    if($ModelName){
+        $want=@($Files | Where-Object {
+            $n=([string]$_.File).ToLowerInvariant()
+            $m=([string]$ModelName).ToLowerInvariant()
+            # the model name without the words 'base' and 'sft'
+            $core=($m -replace '(?i)(^|[^a-z])(base|sft)([^a-z]|$)',' ' -replace '[^a-z0-9]','')
+            if(-not $core){ return $true }
+            $stem=(Get-SgSafeStem ([string]$_.File)).ToLowerInvariant() -replace '[^a-z0-9]',''
+            # the file name contains the model name and does not carry the
+            # word 'base' when the picked model is not the base one
+            if($core -match 'klein' -and $stem -match 'klein'){
+                if($m -notmatch '(?i)base' -and $stem -match '(?i)base'){ return $false }
+                if($m -notmatch '(?i)sft' -and $stem -match '(?i)sft'){ return $false }
+            }
+            return $true
+        })
+        if($want.Count){ $Files=$want }
+    }
+    $shards=@($Files | Where-Object { ([string]$_.File) -match '(?i)of-\d+-of-\d+' })
+    if($shards.Count){
+        # A slot can hold SEVERAL split models (two sharded models of
+        # different families). Only the one that is picked is offered - the
+        # pieces of the other one must not be added to it.
+        $pick=$null
+        if($ModelName){
+            $generic=@('model','models','diffusion','picture','image','weights','safetensors','vae','llm','text','encoder','unet','transformer','video','image')
+            foreach($sh in $shards){
+                $stem=(Get-SgSafeStem ([string]$sh.File)).ToLowerInvariant()
+                $bare=($stem -replace '(?i)-\d+-of-\d+$','')
+                $bare=($bare -replace '[^a-z0-9]','')
+                $hit=$false
+                foreach($w in ([string]$ModelName -split '[^A-Za-z0-9]+')){
+                    $ww=($w.ToLowerInvariant() -replace '[^a-z0-9]','')
+                    if(-not $ww -or $ww.Length -lt 3){ continue }
+                    if($generic -contains $ww){ continue }
+                    if($bare.Contains($ww)){ $hit=$true; break }
+                }
+                if($hit){ $pick=$sh; break }
+            }
+        }
+        if(-not $pick){ $pick=$shards[0] }
+        # the pieces of the picked split model, and its own index file
+        $base=(Get-SgSafeStem ([string]$pick.File)) -replace '(?i)-\d+-of-\d+$',''
+        $baseDir=[System.IO.Path]::GetDirectoryName([string]$pick.Rel)
+        $need=@($Files | Where-Object {
+            $leaf=(Get-SgSafeStem ([string]$_.File))
+            $leaf=($leaf -replace '(?i)\.index$','')
+            $leaf=($leaf -replace '(?i)-\d+-of-\d+$','')
+            $sameDir=$true
+            if($baseDir){ $sameDir=(([System.IO.Path]::GetDirectoryName([string]$_.Rel)) -eq $baseDir) }
+            ($leaf -eq $base) -and $sameDir
+        })
+        $need=@($need | Where-Object { ([string]$_.File) -match '(?i)(of-\d+-of-\d+|\.index\.json$)' })
+        $sum=0
+        $unknown=$false
+        foreach($f in $need){
+            $isWeight=([string]$f.File) -match '(?i)(of-\d+-of-\d+|\.safetensors$|\.gguf$|\.bin$)'
+            if($isWeight -and [int64]$f.Size -le 0){ $unknown=$true }
+            $sum+=[int64]$f.Size
+        }
+        if($unknown){ $sum=0 }
+        return [pscustomobject]@{ IsSet=$true; Files=$need; Size=$sum }
+    }
+    $fits=@($Files | Where-Object { Get-SgLibraryFits ([string]$Option) ([string]$_.File) })
+    if(-not $fits.Count){ $fits=@($Files) }
+    # A file whose size we could not resolve must not win over one we know.
+    $known=@($fits | Where-Object { [int64]$_.Size -gt 0 })
+    $pool=if($known.Count){ $known } else { $fits }
+    # One repository can hold the weights of SEVERAL models (the Wan
+    # folder holds the 1.3B and the 14B models). The file whose name carries
+    # the name of the picked model wins over the others - otherwise the
+    # 14B model is handed the 1.3B weights.
+    if($ModelName){
+        $generic=@('wan','flux','image','images','img','model','models','text','to','video','picture','edit','editing','preview','turbo','checkpoint','ckpt','diffusion','sdxl','xl','upscaler','upscale','detailer','real','vace','fun','ref2video','video2video','t2v','i2v','v2v','r2v','s2v','ti2v','t2i','flf2v','generation','anime','portrait','vanilla','dev','base','sft','pro','plus')
+        $sig=@()
+        foreach($w in ([string]$ModelName -split '[^A-Za-z0-9]+')){
+            if(-not $w){ continue }
+            $lw=$w.ToLowerInvariant()
+            if($generic -contains $lw){ continue }
+            if($lw -match '^\d+$'){ continue }
+            $sig+=$lw
+        }
+        if($sig.Count){
+            $hit=@($pool | Where-Object {
+                $fn=([string]$_.File).ToLowerInvariant() -replace '[^a-z0-9]+','-'
+                foreach($sg in $sig){ if($fn -match ('(^|-)'+[regex]::Escape($sg)+'(-|$)')){ return $true } }
+                return $false
+            })
+            if($hit.Count -and $hit.Count -lt $pool.Count){
+                $pool=@($hit | Where-Object { [int64]$_.Size -gt 0 })
+                if(-not $pool.Count){ $pool=$hit }
+            }
+        }
+    }
+    # The tokenizer slot wants the tokenizer itself, not the small config
+    # file that sits next to it.
+    if(([string]$Option) -match '^-{0,2}tokenizer$'){
+        $tok=@($pool | Where-Object { ([string]$_.File) -eq 'tokenizer.json' })
+        if(-not $tok.Count){ $tok=@($pool | Where-Object { ([string]$_.File) -match '(?i)tokenizer.*\.json$' }) }
+        if($tok.Count){ $pool=$tok }
+    }
+    $q4=@($pool | Where-Object { ([string]$_.File) -match '(?i)q4' })
+    if($q4.Count){
+        # Q4_0 and Q4_K are both exactly 4.5 bits per weight, so they are the
+        # same size on disk. Q4_K keeps its scales and mins at 6 bits inside a
+        # 256 value super-block, so at the same size it is the better picture.
+        $q4s=@($q4 | Sort-Object @{Expression={ if(([string]$_.File) -match '(?i)q4_k'){0} else {1} } }, @{Expression={[int64]$_.Size} })
+        $pick=$q4s[0]
+    } else {
+        # The guide lists the alternatives of a slot in the order they
+        # belong: the first row is the right one (the FLUX.2 decoder, not the
+        # 'alternative' small decoder that is only 100 MB smaller).
+        $labels=@()
+        foreach($f in $pool){ $lb=[string]$f.Label; if($labels -notcontains $lb){ $labels+=$lb } }
+        if($labels.Count -gt 1){
+            $first=@($pool | Where-Object { [string]$_.Label -eq $labels[0] })
+            if($first.Count){ $pool=$first }
+        }
+        $pick=@($pool | Sort-Object { [int64]$_.Size } | Select-Object -First 1)[0]
+    }
+    $pickSize=[int64]$pick.Size
+    if(-not $known.Count -and $fits.Count){ $pickSize=0 }
+    return [pscustomobject]@{ IsSet=$false; Files=@($pick); Size=$pickSize }
+}
+function Get-SgModelPartNote([string]$Option) {
+    switch -Regex ([string]$Option) {
+        '^--diffusion-model$'  { return 'This is the model that draws the picture. Pick ONE file.' }
+        '^--model$'             { return 'This is the model that draws the picture (everything in one file). Pick ONE.' }
+        '^--vae$'               { return 'This turns the picture back into pixels. It must match the picture maker.' }
+        '^--tae$'               { return 'A small decoder, used instead of the big one.' }
+        '^--llm$'               { return 'This reads your prompt. Pick ONE file.' }
+        '^--text_encoder$'      { return 'This reads your prompt. Pick ONE file.' }
+        '^--clip_l$'            { return 'This reads your prompt (CLIP-L).' }
+        '^--t5xxl$'             { return 'This reads your prompt (T5).' }
+        '^--tokenizer$'         { return 'Small text files the text reader needs.' }
+        '^--llm_vision$'        { return 'Lets the text reader look at a picture you give it.' }
+        '^--controlnet$'        { return 'Extra: steers the shape of the picture.' }
+        default                { return 'Needed by this model.' }
+    }
+}
+function Get-SgModelCatalogCached {
+    # The list of the models the engine knows. It is read once and kept, so
+    # the parts of one model can be told apart from the parts of another
+    # model that lives in the same guide.
+    param([string]$Commit)
+    if(-not $script:SgModelCatalogCache){ $script:SgModelCatalogCache=@{} }
+    $k=[string]$Commit
+    if($script:SgModelCatalogCache.ContainsKey($k)){ return @($script:SgModelCatalogCache[$k]) }
+    $c=@(Get-SgModelCatalog $Commit)
+    $script:SgModelCatalogCache[$k]=$c
+    return $c
+}
+function Get-SgHfJson {
+    # One call to Hugging Face. The API answers 429 (too many requests) when
+    # a lot of models are read in a row, so the call is repeated a few times
+    # with a growing pause. The answer is cached, so the same repository is
+    # never asked for twice.
+    param([string]$Url)
+    if(-not $script:SgHfCache){ $script:SgHfCache=@{} }
+    if($script:SgHfCache.ContainsKey($Url)){ return $script:SgHfCache[$Url] }
+    $wait=900
+    for($try=1;$try -le 4;$try++){
+        try {
+            $j=Invoke-RestMethod -Uri $Url -Headers @{Accept='application/json';'User-Agent'='Sootglass-Studio'} -TimeoutSec 20
+            $script:SgHfCache[$Url]=$j
+            return $j
+        } catch {
+            $code=0
+            try { $code=[int]$_.Exception.Response.StatusCode } catch {}
+            if($code -ne 429){ break }
+            Start-Sleep -Milliseconds $wait
+            $wait=[int]($wait*2)
+        }
+    }
+    $script:SgHfCache[$Url]=$null
+    return $null
+}
+function Get-SgModelHubInfo {
+    # For one model guide: the total download size of the suggested set and
+    # the popularity of its main repository. Hugging Face counts downloads
+    # and likes, which is the one honest 'how popular is this' signal that
+    # exists for a model - nobody can measure 'which image looks best'.
+    param([string]$Doc,[string]$ModelName)
+    $out=[pscustomobject]@{ Total=[int64]0; Picture=[int64]0; Downloads=[int64]0; Likes=[int64]0; Updated=''; Repo=''; Known=$false; Files=@() }
+    $ref='master'
+    if($script:SgModelCatalogRef){ $ref=[string]$script:SgModelCatalogRef }
+    $txt=Get-SgRawText ('https://raw.githubusercontent.com/leejet/stable-diffusion.cpp/'+$ref+'/docs/models/'+$Doc)
+    if(-not $txt){ return $out }
+    $repos=@()
+    foreach($m in [regex]::Matches($txt,'https://huggingface\.co/([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+)')){
+        $r=$m.Groups[1].Value
+        if($repos -notcontains $r){ $repos+=$r }
+    }
+    if(-not $repos.Count){ return $out }
+    # The first repository of the picture maker is the model itself.
+    $out.Repo=$repos[0]
+    try {
+        $j=Get-SgHfJson ('https://huggingface.co/api/models/'+$out.Repo)
+        if($j){
+            if($null -ne $j.downloads){ $out.Downloads=[int64]$j.downloads }
+            if($null -ne $j.likes){ $out.Likes=[int64]$j.likes }
+            if($j.lastModified){ $out.Updated=[string]$j.lastModified }
+        }
+    } catch {}
+    try {
+        $files=@(Get-SgModelFiles $Doc $ModelName)
+        $out.Files=$files
+        if($files.Count){
+            $groups=@{}
+            $order=@()
+            foreach($f in $files){
+                $k=[string]$f.Option
+                if(-not $groups.ContainsKey($k)){ $groups[$k]=@(); $order+=$k }
+                $groups[$k]+=$f
+            }
+            $total=[int64]0
+            foreach($k in $order){
+                $keep=@(Get-SgLibraryDropBase @($groups[$k]))
+                $sug=Get-SgLibrarySuggest $keep $k
+                $total+=[int64]$sug.Size
+                # The picture maker is the only part that has to sit in the
+                # GPU memory; the text reader and the decoder are streamed
+                # from the disk, so they must NOT count against the VRAM.
+                if(($k -replace '^-+','') -match '^(diffusion-model|model)$'){ $out.Picture=[int64]$sug.Size }
+            }
+            $out.Total=$total
+            $out.Known=$true
+        }
+    } catch {}
+    return $out
+}
+function Get-SgModelVramMb {
+    # The VRAM of the card Sootglass will use, in MB. 0 when unknown.
+    # nvidia-smi is the reliable source (it reports the real card memory);
+    # WMI AdapterRAM is the fallback (it caps at 4 GB on some drivers).
+    $mb=[int64]0
+    try {
+        # the app already resolves the card (and its memory) for the CUDA
+        # device pinning - reuse that instead of asking nvidia-smi again
+        $best=Get-SgFastestCuda
+        if($null -ne $best -and [int64]$best.Mem -gt 0){ $mb=[int64]$best.Mem }
+    } catch {}
+    if($mb -le 0){
+        try {
+            $smi=(Get-Command 'nvidia-smi.exe' -ErrorAction SilentlyContinue).Source
+            if($smi){
+                $out=Start-SgSmiCapture $smi '--query-gpu=memory.total --format=csv,noheader,nounits' 4000
+                foreach($line in (([string]$out.Text) -split "`r?`n")){
+                    $v=0
+                    if([int]::TryParse(([string]$line).Trim(),[ref]$v) -and $v -gt $mb){ $mb=[int64]$v }
+                }
+            }
+        } catch {}
+    }
+    if($mb -le 0){
+        try {
+            foreach($c in @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction Stop)){
+                # AdapterRAM is reported in BYTES
+                $a=[int64]([math]::Floor(([int64]$c.AdapterRAM)/1MB))
+                if($a -gt $mb){ $mb=$a }
+            }
+            if($mb -gt 0 -and $mb -lt 2048){ $mb=4096 }
+        } catch {}
+    }
+    return $mb
+}
+
+function Get-SgModelScoreNote {
+    # A short, honest hint for the model list. Nothing here claims a model
+    # is 'the best' - quality is a matter of taste. What IS knowable: how
+    # big it is, whether it fits the card, and how much the community uses
+    # the repository.
+    param([string]$Name,[int64]$Total,[int64]$Downloads,[int64]$Likes,[int64]$VramMb)
+    $bits=@()
+    if($Total -gt 0){ $bits+=([math]::Round($Total/1MB,0).ToString([System.Globalization.CultureInfo]::InvariantCulture)+' MB') }
+    if($VramMb -gt 0 -and $Total -gt 0){
+        if($Total -le $VramMb){ $bits+='fits your card' } else { $bits+='bigger than your VRAM' }
+    }
+    if($Downloads -gt 0){ $bits+=([string]$Downloads+' downloads') }
+    if($Likes -gt 0){ $bits+=([string]$Likes+' likes') }
+    return ($bits -join '  |  ')
+}
+
+function Get-SgQuantTagPattern {
+    # The build tag of a quantised file: -Q2_K, -Q4_0, -Q4_K_S, -IQ4_XS,
+    # -UD-Q8_K_XL, -BF16, -int8_convrot ...
+    # One pattern for every place that has to recognise a build tag, so the
+    # list groups the files the same way the twin note compares them.
+    return '(?i)[-_](Q\d[_A-Z0-9]*|IQ\d[_A-Z0-9]*|UD-[A-Z0-9_]*|BF16|FP16|FP32|F16|ATN|INT\d[\w]*|T\d+)$'
+}
+function Get-SgLibraryBuildGroup {
+    # A slot can offer the same model in many builds (Q2_K, Q4_K_M, BF16,
+    # shards...). Listing them one by one is noise, so they are collapsed
+    # into one row per model family: 'Qwen3-4B-*.gguf  (24 builds)'.
+    # The recommended build is named in the row.
+    param([object[]]$Files)
+    $groups=@()
+    $index=@{}
+    foreach($f in $Files){
+        $leaf=[string]$f.File
+        $stem=Get-SgSafeStem $leaf
+        $ext=[System.IO.Path]::GetExtension($leaf)
+        # The key is the whole path, not just the name: two repositories can
+        # both hold a file called diffusion_pytorch_model.safetensors and
+        # they are two different files.
+        $key=[string]$f.Repo+'|'+[string]$f.Rel
+        if(-not $key){ $key=$leaf }
+        $dir=[System.IO.Path]::GetDirectoryName([string]$f.Rel)
+        if($dir){ $dir=($dir -replace '[\\/]','/') }
+        # the build tag: -Q4_K_M, -IQ4_XS, -UD-..., -bf16, -int8_convrot ...
+        $base=$stem
+        $base=($base -replace (Get-SgQuantTagPattern),'')
+        # the shards of a split model: -00001-of-00007 ... -00007-of-00007
+        # The shards are ONE model and the single file of the same name is a
+        # different (alternative) model - they must not end up in one row.
+        $isShard=($base -match '(?i)-\d+-of-\d+$')
+        $base=($base -replace '(?i)-\d+-of-\d+$','')
+        $base=$base.TrimEnd('-','_')
+        if(-not $base){ $base=$stem }
+        $isIndex=($base -match '(?i)\.index$')
+        if($isIndex){
+            # 'diffusion_pytorch_model.safetensors.index' belongs to the
+            # shards of 'diffusion_pytorch_model'
+            $base=($base -replace '(?i)\.index$','')
+            $base=($base -replace '(?i)\.safetensors$','')
+            $base=($base -replace '(?i)\.gguf$','')
+        }
+        $kind=''
+        if($isShard){ $kind='#shards' }
+        elseif($isIndex){ $kind='#index' }
+        $key=[string]$f.Repo+'|'+$dir+'/'+$base+$kind
+        if(-not $index.ContainsKey($key)){
+            $index[$key]=@()
+            $groups += [pscustomobject]@{ Key=$key; Ext=$ext; Files=@(); Total=[int64]0 }
+        }
+        $index[$key] += $f
+    }
+    foreach($g in $groups){
+        $g.Files=@($index[[string]$g.Key])
+        $sum=[int64]0
+        foreach($f in $g.Files){ $sum+=[int64]$f.Size }
+        $g.Total=$sum
+    }
+    # The index file of a split model belongs to the shards, not on its own.
+    $shardKeys=@{}
+    foreach($g in $groups){ if(([string]$g.Key) -like '*#shards'){ $shardKeys[[string]$g.Key]=@($g.Files) } }
+    $out=@()
+    foreach($g in $groups){
+        $k=[string]$g.Key
+        if($k -like '*#index'){
+            $stemKey=$k -replace '#index$',''
+            if($shardKeys.ContainsKey($stemKey+'#shards')){
+                # the shards are already a group: the index joins them
+                foreach($sg in $groups){
+                    if(([string]$sg.Key) -eq $stemKey+'#shards'){
+                        $sg.Files=@($sg.Files)+@($g.Files)
+                        $sg.Total=[int64]$sg.Total+[int64]$g.Total
+                    }
+                }
+                continue
+            }
+        }
+        $out+=$g
+    }
+    return $out
+}
+function Get-SgLibraryFilesCached {
+    # Reading the files of a model means asking Hugging Face for the file
+    # list of every repository. That takes a second or two, so the answer is
+    # kept - clicking the same model again is then instant.
+    # The work runs in a background runspace: the dialog must not freeze
+    # while the server is asked.
+    param([string]$Doc,[string]$ModelName)
+    if(-not $script:SgLibraryFileCache){ $script:SgLibraryFileCache=@{} }
+    $key=[string]$Doc+'|'+$ModelName
+    if($script:SgLibraryFileCache.ContainsKey($key)){ return @($script:SgLibraryFileCache[$key]) }
+    # The background scan reads the files of every model anyway. When it has
+    # already read this one, its answer is used - the server is not asked a
+    # second time.
+    $scanFiles=$script:SgLibraryScanFiles
+    if($scanFiles -and $scanFiles.ContainsKey($key)){
+        $files=@($scanFiles[$key])
+        $script:SgLibraryFileCache[$key]=$files
+        return $files
+    }
+    # The read runs while the window keeps answering - and an event that
+    # arrives in that time would start a second read, and a third. One read
+    # at a time.
+    if($script:SgLibraryReading){ return @() }
+    $script:SgLibraryReading=$true
+    $runner=$null
+    try {
+        $runner=[powershell]::Create()
+        $src=Get-Content -Raw (Join-Path $script:AppRoot 'Sootglass-Studio.ps1')
+        # The markers are built from pieces: a literal copy of them in this
+        # file would make every IndexOf of them find THIS line first.
+        $mA='function Get-Sg'+'RawText'
+        $mB='function Show-SgModel'+'LibraryDialog'
+        $i0=$src.IndexOf($mA)
+        $i1=$src.IndexOf($mB)
+        $helpers=$src.Substring($i0,$i1-$i0)
+        $ref=[string]$script:SgModelCatalogRef
+        $full='param($Doc,$ModelName,$Ref)'+[char]10+'$script:SgModelCatalogRef=[string]$Ref'+[char]10+$helpers+[char]10+'Get-SgModelFiles $Doc $ModelName'
+        [void]$runner.AddScript($full)
+        [void]$runner.AddArgument($Doc)
+        [void]$runner.AddArgument($ModelName)
+        [void]$runner.AddArgument($ref)
+        $job=$runner.BeginInvoke()
+        $waited=0
+        while(-not $job.IsCompleted){
+            Start-Sleep -Milliseconds 120
+            $waited+=120
+            [System.Windows.Forms.Application]::DoEvents()
+            if($waited -gt 45000){ break }
+        }
+        if($job.IsCompleted){
+            $res=$runner.EndInvoke($job)
+            $files=@($res)
+        } else {
+            # the server did not answer in time - the window stays usable
+            $files=@()
+            try { $runner.Stop() } catch {}
+        }
+    } catch {
+        $files=@()
+    } finally {
+        if($runner){ try { $runner.Dispose() } catch {} }
+        $script:SgLibraryReading=$false
+    }
+    $script:SgLibraryFileCache[$key]=$files
+    return $files
+}
+function Get-SgLibraryKeepFile {
+    # Which files are worth showing (and downloading)? The weights, the index
+    # of a split model and the tokenizer. The rest - config.json,
+    # scheduler_config.json, special_tokens_map.json - is noise: the engine
+    # reads the weights and the index, not the training config.
+    param($File,[string]$Option)
+    $leaf=[System.IO.Path]::GetFileName([string]$File.File).ToLowerInvariant()
+    $ext=[System.IO.Path]::GetExtension($leaf)
+    if($ext -in @('.safetensors','.gguf','.bin','.ckpt','.pt')){ return $true }
+    if($leaf -like '*.index.json'){ return $true }
+    if($leaf -eq 'tokenizer.json' -or $leaf -eq 'tokenizer_config.json'){ return $true }
+    if($leaf -eq 'merges.txt' -or $leaf -eq 'vocab.json'){ return $true }
+    return $false
+}
+function Show-SgModelLibraryDialog([System.Windows.Forms.Form]$Owner=$null) {
+    $g=New-Object System.Windows.Forms.Form
+    $g.Text='Model library (from the engine)'; $g.StartPosition='CenterParent'; $g.FormBorderStyle='FixedDialog'; $g.MaximizeBox=$false
+    $g.BackColor=[System.Drawing.Color]::FromArgb(18,22,31); $g.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $g.Font=New-Object System.Drawing.Font('Segoe UI',9)
+    $hint=New-Object System.Windows.Forms.Label
+    $hint.Text='Every model the installed engine documents - a new engine brings its new models here without a Sootglass update. Pick a model, then pick what it needs.'
+    $hint.ForeColor=[System.Drawing.Color]::FromArgb(200,212,228); $hint.Location=New-Object System.Drawing.Point(12,8); $hint.Size=New-Object System.Drawing.Size(890,36)
+    $g.Controls.Add($hint)
+    $engineCommit=''
+    # the engine path in the settings is relative to the app folder - it
+    # has to be made absolute, or the commit cannot be read when the app
+    # is started from another folder
+    $enginePath=''
+    try { $enginePath=Get-AbsoluteAppPath ([string]$script:Settings.EnginePath) } catch {}
+    try { $engineCommit=[string](Get-SgEngineCommit $enginePath) } catch {}
+    $catalog=@(Get-SgModelCatalog $engineCommit)
+    $note=''
+    if($catalog.Count -eq 1 -and [string]$catalog[0] -eq 'CATALOG-UNREACHABLE'){ $catalog=@(); $note='could not reach the engine catalogue - check the internet connection' }
+    $catalogRef='master'
+    if($script:SgModelCatalogRef){ $catalogRef=[string]$script:SgModelCatalogRef }
+    $hint.Text='The '+@($catalog).Count+' models the installed engine documents (engine '+$catalogRef+') - a shortlist, not all of Hugging Face. Type to search, pick a model, pick what it needs. Nothing is fetched until you press Download.'
+
+    $col1=New-Object System.Windows.Forms.Label; $col1.Text=("MODELS   (picture maker size, "+[char]0x2713+" = fits your card, "+[char]0x26A0+" = too big)"); $col1.ForeColor=[System.Drawing.Color]::FromArgb(150,170,195)
+    $col1.Location=New-Object System.Drawing.Point(12,50); $col1.Size=New-Object System.Drawing.Size(300,18)
+    $g.Controls.Add($col1)
+    $col2=New-Object System.Windows.Forms.Label; $col2.Text='WHAT IT NEEDS'; $col2.ForeColor=[System.Drawing.Color]::FromArgb(150,170,195)
+    $col2.Location=New-Object System.Drawing.Point(322,50); $col2.Size=New-Object System.Drawing.Size(250,18)
+    $g.Controls.Add($col2)
+    $col3=New-Object System.Windows.Forms.Label; $col3.Text='THE FILES FOR THAT'; $col3.ForeColor=[System.Drawing.Color]::FromArgb(150,170,195)
+    $col3.Location=New-Object System.Drawing.Point(582,50); $col3.Size=New-Object System.Drawing.Size(300,18)
+    $g.Controls.Add($col3)
+    $searchBox=New-Object System.Windows.Forms.TextBox
+    $searchBox.Location=New-Object System.Drawing.Point(12,68); $searchBox.Size=New-Object System.Drawing.Size(300,24)
+    $searchBox.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $searchBox.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245)
+    $searchBox.BorderStyle='FixedSingle'
+    $g.Controls.Add($searchBox)
+    $sortBox=New-Object System.Windows.Forms.ComboBox
+    $sortBox.DropDownStyle='DropDownList'; $sortBox.Location=New-Object System.Drawing.Point(12,94); $sortBox.Size=New-Object System.Drawing.Size(300,24)
+    $sortBox.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245)
+    [void]$sortBox.Items.Add('Name A-Z')
+    [void]$sortBox.Items.Add('Smallest first')
+    [void]$sortBox.Items.Add('Most downloads')
+    $sortBox.SelectedIndex=0
+    $g.Controls.Add($sortBox)
+    $modelList=New-Object System.Windows.Forms.ListBox
+    $modelList.Location=New-Object System.Drawing.Point(12,122); $modelList.Size=New-Object System.Drawing.Size(300,388)
+    $modelList.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $modelList.ForeColor=[System.Drawing.Color]::FromArgb(220,228,240)
+    $modelList.BorderStyle='FixedSingle'
+    $g.Controls.Add($modelList)
+    $modelRows=@()
+    $modelStats=@{}
+    $allModels=@($catalog)
+    $vramMb=[int64](Get-SgModelVramMb)
+    # The engine also needs room for the sampler and the activations, so a
+    # model that fills the card completely does NOT fit - 85% of the card is
+    # the honest limit. The engine's own --max-vram cut keeps it running.
+    $fitMb=[int64]([math]::Floor($vramMb*0.85))
+    function Refresh-SgLibraryModels {
+        $script:SgLibraryFilling=$true
+        try {
+        $q=[string]$searchBox.Text
+        if($q){ $q=$q.Trim() }
+        $sel=$modelList.SelectedIndex
+        $modelList.Items.Clear()
+        $script:SgLibraryModelRows=@()
+        $rows=@()
+        foreach($m in $allModels){
+            $nm=[string]$m.Name
+            if($q -and ($nm -notlike ('*'+$q+'*'))){ continue }
+            $rows += [pscustomobject]@{ Name=$nm; Model=$m }
+        }
+        $mode=0
+        if($sortBox.SelectedIndex -eq 1){ $mode=1 }
+        elseif($sortBox.SelectedIndex -eq 2){ $mode=2 }
+        if($mode -eq 1){
+            $rows=@($rows | Sort-Object @{Expression={ $st=$modelStats[[string]$_.Name]; if($st){ [int64]$st.Total } else { [int64]9223372036854775807 } } }, @{Expression={ [string]$_.Name } })
+        } elseif($mode -eq 2){
+            $rows=@($rows | Sort-Object @{Expression={ $st=$modelStats[[string]$_.Name]; if($st){ -[int64]$st.Downloads } else { 0 } } }, @{Expression={ [string]$_.Name } })
+        } else {
+            $rows=@($rows | Sort-Object @{Expression={ [string]$_.Name } })
+        }
+        foreach($r in $rows){
+            $label=[string]$r.Name
+            $st=$modelStats[[string]$r.Name]
+            if($st){
+                $pic=[int64]$st.Picture
+                if($pic -le 0){ $pic=[int64]$st.Total }
+                if($pic -gt 0){
+                    $label=$label+'  '+([int64][math]::Floor($pic/1MB)).ToString([System.Globalization.CultureInfo]::InvariantCulture)+' MB'
+                    if($vramMb -gt 0){
+                        $picMb=[int64][math]::Floor($pic/1MB)
+                        if($picMb -le $fitMb){ $label=$label+' '+[char]0x2713 } else { $label=$label+' '+[char]0x26A0 }
+                    }
+                }
+            }
+            [void]$modelList.Items.Add($label)
+            $script:SgLibraryModelRows += [pscustomobject]@{ Label=$label; Model=$r.Model }
+        }
+        if(-not $script:SgLibraryModelRows.Count){ [void]$modelList.Items.Add('(no model matches)') }
+        if($sel -ge 0 -and $sel -lt $modelList.Items.Count){ $modelList.SelectedIndex=$sel }
+        } finally { $script:SgLibraryFilling=$false }
+    }
+    Refresh-SgLibraryModels
+    if($catalog.Count -eq 0){ [void]$modelList.Items.Add('(no models listed - '+$note+')') }
+    $partList=New-Object System.Windows.Forms.ListBox
+    $partList.Location=New-Object System.Drawing.Point(322,70); $partList.Size=New-Object System.Drawing.Size(250,440)
+    $partList.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $partList.ForeColor=[System.Drawing.Color]::FromArgb(220,228,240)
+    $partList.BorderStyle='FixedSingle'
+    $g.Controls.Add($partList)
+    $buildBox=New-Object System.Windows.Forms.ComboBox
+    $buildBox.DropDownStyle='DropDownList'; $buildBox.Location=New-Object System.Drawing.Point(582,70); $buildBox.Size=New-Object System.Drawing.Size(326,24)
+    $buildBox.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245)
+    [void]$buildBox.Items.Add('Recommended builds')
+    [void]$buildBox.Items.Add('Every single build')
+    $buildBox.SelectedIndex=0
+    $g.Controls.Add($buildBox)
+    $filesBox=New-Object System.Windows.Forms.CheckedListBox
+    $filesBox.Location=New-Object System.Drawing.Point(582,98); $filesBox.Size=New-Object System.Drawing.Size(326,412)
+    $filesBox.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $filesBox.ForeColor=[System.Drawing.Color]::FromArgb(220,228,240)
+    $filesBox.BorderStyle='FixedSingle'; $filesBox.HorizontalScrollbar=$true
+    $g.Controls.Add($filesBox)
+    # The parts and the files of the picked model are shared with the
+    # event handlers, so they live in the script scope: a handler that
+    # assigns to a local copy would leave the panel empty.
+    $script:SgLibraryParts=@()
+    $script:SgLibraryPartFiles=@()
+    $installed=@()
+    $status=New-Object System.Windows.Forms.Label; $status.Text='Pick a model on the left.'; $status.ForeColor=[System.Drawing.Color]::FromArgb(190,202,220)
+    $status.Location=New-Object System.Drawing.Point(12,516); $status.Size=New-Object System.Drawing.Size(890,20)
+    $g.Controls.Add($status)
+    $scanStatus=New-Object System.Windows.Forms.Label; $scanStatus.Text='reading the models ...'; $scanStatus.ForeColor=[System.Drawing.Color]::FromArgb(140,160,188)
+    $scanStatus.Location=New-Object System.Drawing.Point(12,538); $scanStatus.Size=New-Object System.Drawing.Size(500,18)
+    $g.Controls.Add($scanStatus)
+    $setBtn=New-Object System.Windows.Forms.Button; $setBtn.Text='Download what it needs'; $setBtn.Location=New-Object System.Drawing.Point(12,562); $setBtn.Size=New-Object System.Drawing.Size(168,28); $setBtn.Enabled=$false
+    $g.Controls.Add($setBtn)
+    $dlBtn=New-Object System.Windows.Forms.Button; $dlBtn.Text='Download ticked'; $dlBtn.Location=New-Object System.Drawing.Point(188,562); $dlBtn.Size=New-Object System.Drawing.Size(130,28); $dlBtn.Enabled=$false
+    $g.Controls.Add($dlBtn)
+    $useBtn=New-Object System.Windows.Forms.Button; $useBtn.Text='Use for Sootglass'; $useBtn.Location=New-Object System.Drawing.Point(326,562); $useBtn.Size=New-Object System.Drawing.Size(140,28); $useBtn.Enabled=$false
+    $g.Controls.Add($useBtn)
+    $guideBtn=New-Object System.Windows.Forms.Button; $guideBtn.Text='Open the guide'; $guideBtn.Location=New-Object System.Drawing.Point(474,562); $guideBtn.Size=New-Object System.Drawing.Size(120,28)
+    $g.Controls.Add($guideBtn)
+    $closeBtn=New-Object System.Windows.Forms.Button; $closeBtn.Text='Close'; $closeBtn.Location=New-Object System.Drawing.Point(790,562); $closeBtn.Size=New-Object System.Drawing.Size(112,28)
+    $g.Controls.Add($closeBtn)
+    $g.ClientSize=New-Object System.Drawing.Size(920,602)
+    $g.AcceptButton=$closeBtn; $g.CancelButton=$closeBtn
+
+    function Show-SgLibraryPart {
+        param([int]$Index)
+        $filesBox.Items.Clear()
+        $script:SgLibraryPartFiles=@()
+        if($Index -lt 0 -or $Index -ge @($script:SgLibraryParts).Count){ return }
+        $p=@($script:SgLibraryParts)[$Index]
+        $keep=@()
+        foreach($ff in @($p.Files)){ if(Get-SgLibraryKeepFile $ff ([string]$p.Key)){ $keep+=$ff } }
+        if(-not $keep.Count){ $keep=@($p.Files) }
+        $show=@(Get-SgLibraryDropBase $keep)
+        $sug=Get-SgLibrarySuggest @($show) ([string]$p.Key) ([string]$p.Model)
+        $need=@{}
+        # The key is the whole path, not the name: two files of different
+        # repositories can carry the same name, and the tick of one must
+        # not tick the other.
+        foreach($f in $sug.Files){ $need[([string]$f.Repo+'|'+[string]$f.Rel)]=$true }
+        $every=($buildBox.SelectedIndex -eq 1)
+        $usedNames=New-Object 'System.Collections.Generic.HashSet[string]'
+        if($every){
+            foreach($f in $show){
+                $sizeText=if([int64]$f.Size -gt 0){ ([int64][math]::Floor(([int64]$f.Size)/1MB)).ToString([System.Globalization.CultureInfo]::InvariantCulture)+' MB' } else { '?' }
+                $fKey=([string]$f.Repo+'|'+[string]$f.Rel)
+                $mark=''
+                if($need.ContainsKey($fKey)){ $mark=' *' }
+                $dn=Get-SgLibraryDestName $f $usedNames
+                [void]$usedNames.Add($dn)
+                [void]$filesBox.Items.Add(($dn+'   '+$sizeText+$mark))
+                # one entry per row - the row index and the file list must
+                # line up, or the tick of a row downloads another file
+                $script:SgLibraryPartFiles += ,@($f)
+                if($need.ContainsKey($fKey)){ $filesBox.SetItemChecked($filesBox.Items.Count-1,$true) }
+            }
+            $status.Text=[string]$p.Label+' - '+[string]$p.Note
+            $dlBtn.Enabled=$true
+            return
+        }
+        $groups=@(Get-SgLibraryBuildGroup $show)
+        foreach($grp in $groups){
+            $best=$null
+            foreach($f in $grp.Files){
+                if($need.ContainsKey(([string]$f.Repo+'|'+[string]$f.Rel))){ $best=$f; break }
+            }
+            if($null -eq $best){
+                $known=@($grp.Files | Where-Object { [int64]$_.Size -gt 0 })
+                if($known.Count){ $best=@($known | Sort-Object { [int64]$_.Size } | Select-Object -First 1)[0] }
+                else { $best=$grp.Files[0] }
+            }
+            # A group of several files stands for all of them: the row shows
+            # the size of the WHOLE group (the shards of a split model add
+            # up) and every one of them is downloaded, never only the first.
+            $count=@($grp.Files).Count
+            $sizeText=if([int64]$best.Size -gt 0){ ([int64][math]::Floor(([int64]$best.Size)/1MB)).ToString([System.Globalization.CultureInfo]::InvariantCulture)+' MB' } else { '?' }
+            $groupNeed=@($grp.Files | Where-Object { $need.ContainsKey(([string]$_.Repo+'|'+[string]$_.Rel)) })
+            # Only a set of PIECES adds up (the shards of a split model).
+            # A row of many BUILDS (Q2_K, Q4_K_S, Q8_0...) shows the size of
+            # the build that is ticked - adding them up would claim 55 GB for
+            # a 2 GB model.
+            if($count -gt 1 -and ([string]$grp.Key) -like '*#shards'){
+                $sum=[int64]0
+                $allKnown=$true
+                foreach($gf in $grp.Files){
+                    if([int64]$gf.Size -le 0){ $allKnown=$false }
+                    $sum+=[int64]$gf.Size
+                }
+                if($allKnown -and $sum -gt 0){
+                    $sizeText=([int64][math]::Floor($sum/1MB)).ToString([System.Globalization.CultureInfo]::InvariantCulture)+' MB'
+                }
+            }
+            $mark=''
+            if($groupNeed.Count){ $mark=' *' }
+            $label=[string]$best.File
+            if($count -gt 1){
+                $stem=Get-SgSafeStem ([string]$best.File)
+                $ext=[System.IO.Path]::GetExtension((Get-SgSafeLeaf ([string]$best.File)))
+                $stem=($stem -replace '(?i)-\d+-of-\d+$','')
+                if($stem -ne (Get-SgSafeStem ([string]$best.File))){
+                    # a split model: the row shows the name and how many pieces
+                    $label=$stem+$ext+' ('+$count+' pieces)'
+                } else {
+                    $label=$stem+$ext+' ('+$count+' builds)'
+                }
+            }
+            # The row shows the name of the file on disk, and for a group of
+            # several files it says how many there are.
+            $showName=(Get-SgLibraryDestName $best $usedNames)
+            [void]$usedNames.Add($showName)
+            if($count -gt 1){ $showName=$label }
+            [void]$filesBox.Items.Add(($showName+'   '+$sizeText+$mark))
+            # every row gets exactly one entry: the files it stands for.
+            # A row that is not ticked holds its group without a tick, and a
+            # row of a split model holds all of its pieces.
+            if($groupNeed.Count){
+                $script:SgLibraryPartFiles += ,@($groupNeed)
+                $filesBox.SetItemChecked($filesBox.Items.Count-1,$true)
+            } else {
+                $script:SgLibraryPartFiles += ,@()
+            }
+            $best=$best
+        }
+        $status.Text=[string]$p.Label+' - '+[string]$p.Note
+        # Two files are only 'the same picture in another quantizer' when
+        # their names differ in the BUILD TAG alone. 'klein-4b' and
+        # 'klein-base-4b' have the same size but are two different models.
+        $twin=''
+        foreach($f in $show){
+            if($need.ContainsKey([string]$f.File)){ continue }
+            $fs=((Get-SgSafeStem ([string]$f.File)) -replace (Get-SgQuantTagPattern),'')
+            foreach($n2 in @($need.Keys)){
+                $ns=((Get-SgSafeStem ([string]$n2)) -replace (Get-SgQuantTagPattern),'')
+                # the same model in another quantizer: the same name without
+                # the build tag AND the same size on disk
+                if($fs -eq $ns -and [int64]$f.Size -gt 0 -and [int64]$f.Size -eq [int64](@($show | Where-Object { [string]$_.File -eq [string]$n2 })[0].Size)){ $twin=[string]$f.File }
+            }
+        }
+        if($twin){ $status.Text=$status.Text+'  |  '+$twin+' is the same size - a different quantizer, not a copy.' }
+        $dlBtn.Enabled=$true
+    }
+    function Get-SgLibraryTargets {
+        param([bool]$SuggestedOnly)
+        $targets=@()
+        # every file gets its own name on disk - two repositories can hold
+        # the same file name and the second one must not overwrite the first
+        $used=New-Object 'System.Collections.Generic.HashSet[string]'
+        if($SuggestedOnly){
+            foreach($p in @($script:SgLibraryParts)){
+                $sug=Get-SgLibrarySuggest @(Get-SgLibraryDropBase @($p.Files)) ([string]$p.Key) ([string]$p.Model)
+            foreach($f in $sug.Files){
+                $destDir=Join-Path (Join-Path $script:AppRoot 'models') (([string]$f.Option).TrimStart('-'))
+                $destName=Get-SgLibraryDestName $f $used
+                [void]$used.Add($destName)
+                $targets += [pscustomobject]@{ File=$f; Dest=(Join-Path $destDir $destName) }
+            }
+            }
+            return $targets
+        }
+        for($ix=0;$ix -lt $filesBox.Items.Count;$ix++){
+            if(-not $filesBox.GetItemChecked($ix)){ continue }
+            if($ix -ge @($script:SgLibraryPartFiles).Count){ continue }
+            foreach($f in @(@($script:SgLibraryPartFiles)[$ix])){
+                if($null -eq $f){ continue }
+                $destDir=Join-Path (Join-Path $script:AppRoot 'models') (([string]$f.Option).TrimStart('-'))
+                $destName=Get-SgLibraryDestName $f $used
+                [void]$used.Add($destName)
+                $targets += [pscustomobject]@{ File=$f; Dest=(Join-Path $destDir $destName) }
+            }
+        }
+        return $targets
+    }
+    function Invoke-SgLibraryDownload {
+        param([object[]]$Targets)
+        if(-not $Targets -or -not $Targets.Count){ $status.Text='nothing to download'; return }
+        foreach($t in $Targets){
+            if(-not ([string]$t.File.Url).StartsWith('https://huggingface.co/')){ $status.Text='refused: only huggingface.co links are downloaded'; return }
+            $leaf=Get-SgSafeLeaf ([string]$t.File.File)
+            if(-not $leaf -or $leaf -eq '.' -or $leaf -eq '..'){ $status.Text='refused: unsafe file name'; return }
+            if($leaf -match '[\/]'){ $status.Text='refused: unsafe file name'; return }
+            $t.File.File=$leaf
+            # the file must land inside the models folder - nothing else
+            $full=[System.IO.Path]::GetFullPath([string]$t.Dest)
+            $root=[System.IO.Path]::GetFullPath((Join-Path $script:AppRoot 'models'))
+            if(-not $full.StartsWith($root,[System.StringComparison]::OrdinalIgnoreCase)){ $status.Text='refused: the file would land outside the models folder'; return }
+        }
+        $total=0
+        foreach($t in $Targets){ $total+=[int64]$t.File.Size }
+        $mb=[math]::Round($total/1MB,0).ToString([System.Globalization.CultureInfo]::InvariantCulture)
+        $lines=@()
+        foreach($t in $Targets){ $lines+=('  '+[System.IO.Path]::GetFileName([string]$t.File.File)+'   '+[math]::Round(([int64]$t.File.Size)/1MB,0)+' MB   ->   '+$t.Dest) }
+        $msg=('Download '+@($Targets).Count+' file(s) ('+$mb+' MB) into the Sootglass models folder?'+"`r`n`r`n"+($lines -join "`r`n")+"`r`n`r`n"+'They come from huggingface.co. Nothing else is sent.')
+        $ans=[System.Windows.Forms.MessageBox]::Show($g,$msg,'Download model files',[System.Windows.Forms.MessageBoxButtons]::OKCancel,[System.Windows.Forms.MessageBoxIcon]::Question)
+        if($ans -ne [System.Windows.Forms.DialogResult]::OK){ return }
+        # the folders are made only now - a cancelled download leaves
+        # nothing behind
+        foreach($t in $Targets){
+            $dd=[System.IO.Path]::GetDirectoryName([string]$t.Dest)
+            if($dd -and -not (Test-Path -LiteralPath $dd)){ New-Item -ItemType Directory -Path $dd -Force | Out-Null }
+        }
+        $done=@()
+        foreach($t in $Targets){
+            $status.Text=('downloading '+[System.IO.Path]::GetFileName([string]$t.File.File)+' ...')
+            # The size is known from the catalogue; the SHA-256 is only
+            # known for the files that are stored with one. A file without
+            # it is verified by its size AND by the hash the server
+            # reports for the file it sent.
+            $sha=[string]$t.File.Sha256
+            if(-not $sha){
+                # the catalogue does not know the hash of every file - the
+                # server is asked for it
+                $sha=[string](Get-SgRemoteSha256 ([string]$t.File.Url) 20)
+            }
+            $state=Start-SgModelDownload -Url ([string]$t.File.Url) -OutFile ([string]$t.Dest) -ExpectSha $sha -ExpectSize ([int64]$t.File.Size)
+            while(-not $state['Done']){
+                Start-Sleep -Milliseconds 300
+                $mbDone=[math]::Round(([double]$state['Bytes'])/1MB,0)
+                $mbAll=[math]::Round(([double]$state['Total'])/1MB,0)
+                $status.Text=('downloading '+[System.IO.Path]::GetFileName([string]$t.File.File)+' ... '+('{0}' -f $mbDone)+' / '+('{0}' -f $mbAll)+' MB')
+                [System.Windows.Forms.Application]::DoEvents()
+            }
+            if($state['Ok']){ $done+=$t } else { $status.Text=('failed: '+[string]$state['Error']); break }
+        }
+        if($done.Count){
+            $installed=$done
+            $useBtn.Enabled=$true
+            $status.Text=('saved '+@($done).Count+' file(s). Press ''Use for Sootglass'' to point the app at them.')
+        }
+    }
+    $modelList.Add_SelectedIndexChanged({
+        # the list is being rebuilt by the background scan - the selection
+        # of that rebuild is not a choice of the user
+        if($script:SgLibraryFilling){ return }
+        $partList.Items.Clear(); $script:SgLibraryParts=@(); $script:SgLibraryPartFiles=@(); $setBtn.Enabled=$false; $dlBtn.Enabled=$false
+        $i=$modelList.SelectedIndex
+        if($i -lt 0 -or $i -ge @($script:SgLibraryModelRows).Count){ return }
+        $entry=@($script:SgLibraryModelRows)[$i].Model
+        $status.Text=('reading '+$entry.Name+' ...')
+        $files=@(Get-SgLibraryFilesCached ([string]$entry.Doc) ([string]$entry.Name))
+        if(-not $files.Count){
+            # Some entries of the engine are not a model that can be
+            # downloaded: a detector, an upscaler, a LoRA example - the
+            # guide tells where the file comes from.
+            $status.Text=($entry.Name+': no file to download here - the guide tells where this file comes from. Press ''Guide''.')
+            $guideBtn.Enabled=$true
+            return
+        }
+        $files=@(Get-SgLibraryDropBase $files)
+        $groups=@{}
+        $order=@()
+        foreach($f in $files){
+            $key=[string]$f.Option
+            if(-not $groups.ContainsKey($key)){ $groups[$key]=@(); $order+=$key }
+            $groups[$key]+=$f
+        }
+        foreach($key in $order){
+            $label=Get-SgModelPartLabel $key
+            $note=Get-SgModelPartNote $key
+            $list=@($groups[$key])
+            $sug=Get-SgLibrarySuggest @($list) ([string]$key) ([string]$entry.Name)
+            $sizeText='?'
+            if([int64]$sug.Size -gt 0){ $sizeText=[math]::Round(([int64]$sug.Size)/1MB,0).ToString([System.Globalization.CultureInfo]::InvariantCulture)+' MB' }
+            if($sug.IsSet -and [int64]$sug.Size -le 0){ $sizeText='size unknown' }
+            $script:SgLibraryParts += [pscustomobject]@{ Key=$key; Label=$label; Note=$note; Files=$list; Model=[string]$entry.Name }
+            $word='files'
+            if(@($list).Count -eq 1){ $word='file' }
+            [void]$partList.Items.Add(($label+'  ('+$sizeText+', '+@($list).Count+' '+$word+')'))
+        }
+        $unknown=$false
+        foreach($pp in @($script:SgLibraryParts)){
+            $sg=Get-SgLibrarySuggest @($pp.Files) ([string]$pp.Key) ([string]$pp.Model)
+            if($sg.IsSet -and [int64]$sg.Size -le 0){ $unknown=$true }
+        }
+        $setBtn.Enabled=(-not $unknown)
+        if($unknown){ $status.Text=([string]$entry.Name+': this model is split into many files whose size is not known here - use the guide, or download the files by hand.') }
+        else { $status.Text=([string]$entry.Name+': '+@($script:SgLibraryParts).Count+' parts. The files marked * are what this model needs.') }
+        $st=$modelStats[[string]$entry.Name]
+        if($st){
+            $bits=@()
+            if([int64]$st.Picture -gt 0){ $bits+=('picture maker '+[math]::Round(([int64]$st.Picture)/1MB,0)+' MB') }
+            if([int64]$st.Total -gt 0){ $bits+=('all together '+[math]::Round(([int64]$st.Total)/1MB,0)+' MB') }
+            if($vramMb -gt 0 -and [int64]$st.Picture -gt 0){
+                $picMb=[int64][math]::Floor(([int64]$st.Picture)/1MB)
+                if($picMb -le $fitMb){ $bits+=('fits your card ('+[math]::Round($vramMb/1024,1)+' GB)') }
+                elseif($picMb -le $vramMb){ $bits+=('barely fits your '+[math]::Round($vramMb/1024,1)+' GB card - the engine will offload') }
+                else { $bits+=('does not fit your '+[math]::Round($vramMb/1024,1)+' GB card') }
+            }
+            if([int64]$st.Downloads -gt 0){ $bits+=([string][int64]$st.Downloads+' downloads on Hugging Face') }
+            if([int64]$st.Likes -gt 0){ $bits+=([string][int64]$st.Likes+' likes') }
+            if($bits.Count){ $status.Text=[string]$entry.Name+' - '+($bits -join '  |  ') }
+        }
+        if($partList.Items.Count -gt 0){ $partList.SelectedIndex=0 }
+    })
+    $partList.Add_SelectedIndexChanged({ Show-SgLibraryPart $partList.SelectedIndex })
+    $buildBox.Add_SelectedIndexChanged({
+        $script:SgLibraryShownModel=''
+        Show-SgLibraryPart $partList.SelectedIndex
+    })
+    $filesBox.Add_SelectedIndexChanged({
+        $ix=$filesBox.SelectedIndex
+        if($ix -lt 0 -or $ix -ge @($script:SgLibraryPartFiles).Count){ return }
+        $rowFiles=@(@($script:SgLibraryPartFiles)[$ix])
+        if(-not $rowFiles.Count){ return }
+        $f=$rowFiles[0]
+        $status.Text=([string]$f.Rel+'   ('+[string]$f.Option+')')
+    })
+    $guideBtn.Add_Click({
+        $i=$modelList.SelectedIndex
+        if($i -lt 0 -or $i -ge @($script:SgLibraryModelRows).Count){ return }
+        try { Start-Process ('https://github.com/leejet/stable-diffusion.cpp/blob/master/docs/models/'+[string]@($script:SgLibraryModelRows)[$i].Model.Doc) } catch {}
+    })
+    $setBtn.Add_Click({ Invoke-SgLibraryDownload (Get-SgLibraryTargets $true) })
+    $dlBtn.Add_Click({ Invoke-SgLibraryDownload (Get-SgLibraryTargets $false) })
+    $useBtn.Add_Click({
+        $map=@{ 'diffusion-model'='DiffusionModelPath'; 'llm'='LlmPath'; 'vae'='VaePath'; 'tokenizer'='TokenizerPath'; 'text_encoder'='LlmPath' }
+        # A model can offer many files for the same slot (the real weights, a
+        # config json, a sidecar). Only the file that really fits the slot is
+        # used, and the biggest one wins - that is the weights.
+        $best=@{}
+        $shards=@{}
+        foreach($t in $installed){
+            $key=([string]$t.File.Option).TrimStart('-')
+            if(-not $map.ContainsKey($key)){ continue }
+            $ext=([string]$t.File.File).ToLowerInvariant()
+            $fits=$false
+            if($key -eq 'diffusion-model'){ $fits=($ext -match '\.(safetensors|gguf)$') }
+            elseif($key -eq 'llm'){ $fits=($ext -match '\.(gguf)$') }
+            elseif($key -eq 'vae'){ $fits=($ext -match '\.(safetensors|bin)$') }
+            elseif($key -eq 'tokenizer'){ $fits=($ext -match '\.(json|model|txt)$') }
+            if(-not $fits){ continue }
+            # a model that is split into pieces is used as the WHOLE set:
+            # pointing the engine at one piece alone would break the run
+            $stem=Get-SgSafeStem ([string]$t.File.File)
+            if($stem -match '(?i)-(\d+)-of-(\d+)$'){
+                $setKey=$key+'|'+$stem -replace '(?i)-\d+-of-\d+$',''
+                if(-not $shards.ContainsKey($setKey)){ $shards[$setKey]=@() }
+                $shards[$setKey]+=$t
+                continue
+            }
+            if((-not $best.ContainsKey($key)) -or ([int64]$t.File.Size -gt [int64]$best[$key].File.Size)){ $best[$key]=$t }
+        }
+        $changed=@()
+        foreach($key in $best.Keys){
+            $t=$best[$key]
+            $script:Settings[$map[$key]]=Get-RelativeAppPath (Get-AbsoluteAppPath ([string]$t.Dest))
+            $changed+=([string]$map[$key])
+        }
+        # a split model: the settings point at the folder that holds all of
+        # its pieces - the engine finds them there
+        foreach($setKey in $shards.Keys){
+            $key=([string]$setKey -split '\|')[0]
+            $set=@($shards[$setKey])
+            if(-not $set.Count){ continue }
+            $dir=Split-Path -Parent ([string]$set[0].Dest)
+            $names=@($set | ForEach-Object { Get-SgSafeLeaf ([string]$_.Dest) })
+            $script:Settings[$map[$key]]=Get-RelativeAppPath (Get-AbsoluteAppPath ($dir+''+(($names|Sort-Object) -join ',')))
+            $changed+=([string]$map[$key])
+        }
+        if(-not $changed.Count){ $status.Text='nothing to apply - the downloaded files do not fill a model slot'; return }
+        [void](Save-Settings)
+        $status.Text=('applied: '+($changed -join ', ')+' - these paths are used by the next generation')
+    })
+    $searchBox.Add_TextChanged({ Refresh-SgLibraryModels })
+    $sortBox.Add_SelectedIndexChanged({ Refresh-SgLibraryModels })
+
+    # The sizes and the popularity of the models are fetched in the
+    # background: one small request per model from Hugging Face. Every
+    # answer is written into the shared result table as it arrives, so the
+    # list fills in while you are already looking at it and the window stays
+    # responsive.
+    $scanState=[hashtable]@{ Done=$false; Index=0; Total=[int64]@($allModels).Count; Results=@{}; Files=@{}; Error='' }
+    $scanCode=@'
+$ErrorActionPreference='Continue'
+foreach($pair in $Docs){
+    $d=[string]$pair[0]
+    $nm=[string]$pair[1]
+    $row=$null
+    try { $row=Get-SgModelHubInfo ([string]$d) $nm } catch {}
+    # the files of the model are read for the size anyway - they are handed
+    # to the window, so picking the model asks the server nothing
+    if($row -and @($row.Files).Count){ $State['Files'][[string]$d+'|'+$nm]=@($row.Files) }
+    # a short pause between the models: Hugging Face answers 429 when a
+    # hundred repositories are asked for in a row
+    Start-Sleep -Milliseconds 350
+    if($row){
+        $State['Results'][[string]$d+'|'+$nm]=[pscustomobject]@{ Doc=[string]$d; Name=$nm; Total=[int64]$row.Total; Picture=[int64]$row.Picture; Downloads=[int64]$row.Downloads; Likes=[int64]$row.Likes; Repo=[string]$row.Repo; Known=[bool]$row.Known }
+    }
+    $State['Index']=[int64]$State['Index']+1
+}
+$State['Done']=$true
+'@
+    $scanTimer=New-Object System.Windows.Forms.Timer
+    $scanTimer.Interval=800
+    $scanTimer.Add_Tick({
+        if(-not $script:SgLibraryScanRunner){
+            try {
+                $script:SgLibraryScanRunner=[powershell]::Create()
+                $code=$scanCode
+                $src=Get-Content -Raw (Join-Path $script:AppRoot 'Sootglass-Studio.ps1')
+                $i0=$src.IndexOf('function Get-SgRawText')
+                $i1=$src.IndexOf('function Show-SgModelLibraryDialog')
+                $helpers=$src.Substring($i0,$i1-$i0)
+                # One script, one parameter block: the helpers go after it.
+                # the helpers read $script:SgModelCatalogRef - the runspace
+                # has to be told which engine commit to read the guides at
+                $pin='$script:SgModelCatalogRef=[string]$CatalogRef'
+                $full='param($Docs,$State,$CatalogRef)'+[char]10+$pin+[char]10+$helpers+[char]10+$code
+                [void]$script:SgLibraryScanRunner.AddScript($full)
+                [void]$script:SgLibraryScanRunner.AddArgument(@(@($allModels|ForEach-Object { ,@([string]$_.Doc,[string]$_.Name) })))
+                [void]$script:SgLibraryScanRunner.AddArgument($scanState)
+                [void]$script:SgLibraryScanRunner.AddArgument([string]$catalogRef)
+                $script:SgLibraryScanJob=$script:SgLibraryScanRunner.BeginInvoke()
+                $scanStatus.Text='reading the models ...'
+            } catch {
+                $scanTimer.Stop()
+                $scanStatus.Text='could not read the model details'
+            }
+            return
+        }
+        # the files the scan has already read are kept - picking that
+        # model then costs nothing
+        if(-not $script:SgLibraryScanFiles){ $script:SgLibraryScanFiles=@{} }
+        if(-not $script:SgLibraryFileCache){ $script:SgLibraryFileCache=@{} }
+        foreach($k in @($scanState['Files'].Keys)){
+            if(-not $script:SgLibraryScanFiles.ContainsKey($k)){ $script:SgLibraryScanFiles[$k]=@($scanState['Files'][$k]) }
+            if(-not $script:SgLibraryFileCache.ContainsKey($k)){ $script:SgLibraryFileCache[$k]=@($scanState['Files'][$k]) }
+        }
+        $known=0
+        foreach($k in $scanState['Results'].Keys){
+            $st=$scanState['Results'][$k]
+            if(-not $st.Known){ continue }
+            $known++
+            $modelStats[[string]$st.Name]=$st
+        }
+        if($known -ne $script:SgLibraryModelStatsCount){
+            $script:SgLibraryModelStatsCount=$known
+            Refresh-SgLibraryModels
+        }
+        if([bool]$scanState['Done']){
+            $scanTimer.Stop()
+            try { if($script:SgLibraryScanJob){ $null=$script:SgLibraryScanRunner.EndInvoke($script:SgLibraryScanJob) } } catch {}
+            try { $script:SgLibraryScanRunner.Dispose() } catch {}
+            $script:SgLibraryScanRunner=$null
+            $script:SgLibraryScanJob=$null
+            $scanStatus.Text='sizes and downloads read for '+$known+' of '+@($allModels).Count+' models'
+        } else {
+            $scanStatus.Text='reading the models ... '+[int64]$scanState['Index']+' of '+[int64]$scanState['Total']
+        }
+    })
+    $script:SgLibraryModelStatsCount=0
+    $scanTimer.Start()
+    [void]$g.ShowDialog($Owner)
+}
+
+function Show-SgModelFilesDialog {
         $g=New-Object System.Windows.Forms.Form
         $g.Text='Model files'; $g.ClientSize=New-Object System.Drawing.Size(600,296); $g.StartPosition='CenterParent'; $g.FormBorderStyle='FixedDialog'; $g.MaximizeBox=$false; $g.MinimizeBox=$false; $g.ShowInTaskbar=$false
         $g.BackColor=[System.Drawing.Color]::FromArgb(18,22,31); $g.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $g.Font=New-Object System.Drawing.Font('Segoe UI',9)
@@ -9978,35 +11853,6 @@ Add-WrapLabel $tabBatch ('OFF (default): every image of the run gets the next se
                 $log.AppendText("`r`nResume failed: the engine process could not be resumed.")
             }
         }
-    })
-    # v0.3.61 VARIATIONS: redraw the SELECTED picture from itself. The
-    # button sits under 'Cut background' in the action stack.
-    $varBtn=Add-Button $left 'Variations' 384 170 150 27
-    $varBtn.Add_Click({
-        if(-not $fileList.SelectedItem){
-            [System.Windows.Forms.MessageBox]::Show($f,'Select a generated image in the list first - the variations are made from the selected PNG.','Variations',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null
-            return
-        }
-        $varSrc=[string]$fileList.SelectedItem
-        if(-not (Test-Path -LiteralPath $varSrc -PathType Leaf)){
-            [System.Windows.Forms.MessageBox]::Show($f,('That image is gone from disk:'+[Environment]::NewLine+$varSrc),'Variations',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning)|Out-Null
-            return
-        }
-        if($script:GenState -and $script:GenState.IsRunning){
-            [System.Windows.Forms.MessageBox]::Show($f,'A generation is already running. Wait for it to finish (or cancel it) before making variations.','Variations',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null
-            return
-        }
-        if(-not (Test-SgPngValid $varSrc)){
-            [System.Windows.Forms.MessageBox]::Show($f,'That file is not a complete, readable PNG - it cannot be used as a variation source.','Variations',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning)|Out-Null
-            return
-        }
-        $vinfo=Get-SgVariationSourceInfo $varSrc
-        $defCount=1
-        try { $defCount=[int][Math]::Max(1,[int]$count.Text) } catch { $defCount=1 }
-        $defSpeed=[string]$speedCombo.SelectedItem
-        $vres=Show-SgVariationDialog $varSrc $defCount $vinfo.Prompt $defSpeed
-        if($null -eq $vres){ return }
-        Start-SgVariations $varSrc $vres.Strength $vres.Count $vres.UseSourcePrompt $vres.SpeedMode
     })
     $openOut=Add-Button $left 'Open output' 308 348 92 27
     # v0.3.46 (user: 'transparent background - worth keeping in sg?'): the
@@ -10528,7 +12374,7 @@ Add-WrapLabel $tabBatch ('OFF (default): every image of the run gets the next se
         $refreshEstimate = {
             try {
                 $wi = [int]$wBox.Text; $he = [int]$hBox.Text; $stn = [int]$steps.Text
-                $mode = switch ([string]$speedCombo.SelectedItem) { '~2x faster (70%)' { '2x' } '~4x faster (50%)' { '4x' } default { 'Exact' } }
+                $mode = switch ([string]$speedCombo.SelectedItem) { '~2x faster (70%)' { '2x' } '~4x faster (50%)' { '4x' } '~8x faster (35%) - softest' { '8x' } default { 'Exact' } }
                 $bm = Get-SgBenchmarkEstimate $wi $he $mode $stn $false
                 if ($bm) {
  $estLabel.Text = ('Estimated for your current settings ({0} x {1}, {2}, {3} steps, model {4}): ~{5} per image - ~{6} for a batch of 16.{7}Based on the measured run: {8}.{9}' -f $wi, $he, $mode, $stn, (Get-SgNameTag ([string]$script:Settings.DiffusionModelPath) ([string]$script:Settings.LlmPath)), (Format-SgFixedTime $bm.Sec), (Format-SgFixedTime ($bm.Sec * 16)), [Environment]::NewLine, $bm.Based, $(if ($bm.Cross) { ' No run measured with this exact model pair yet - a pre-0.3.57 row was used, so this is a rough guess.' } else { '' }))
@@ -10741,7 +12587,7 @@ Add-WrapLabel $tabBatch ('OFF (default): every image of the run gets the next se
     $tip.SetToolTip($cancel,'Stops the current generation and its engine processes.')
     $tip.SetToolTip($openOut,'Opens the output folder in Explorer.')
     $tip.SetToolTip($btnSkip,'Stops the image currently being rendered and moves on to the next'+"`r`n"+'one of the batch. Images already saved are kept.')
-    $tip.SetToolTip($speedCombo,'How new images are rendered: Exact (full quality), or a faster draft'+"`r`n"+'mode that renders small and enlarges (70% or 50% of the size).')
+    $tip.SetToolTip($speedCombo,'How new images are rendered: Exact (full quality), or a faster draft'+"`r`n"+'mode that renders small and enlarges it. ~2x = 70% of the size, ~4x = 50%,'+"`r`n"+'~8x = 35% (much faster and much softer - the neural upscaler keeps the'+"`r`n"+'composition and the colours, but fine texture is lost).')
     # v0.3.46 (user): the Layout button now tells the whole story.
     try { $tip.SetToolTip($layoutBtn,'Compose the picture before rendering: background + subject the engine'+"`r`n"+'repaints. Full manual: the ? button in the editor.') } catch {}
     $tip.SetToolTip($alphaCutBtn,'Cut the flat background out of the selected image into a transparent copy.'+"`r`n"+'Needs a plain background; refuses busy scenes.')
@@ -10841,11 +12687,14 @@ Add-WrapLabel $tabBatch ('OFF (default): every image of the run gets the next se
     $fileMenu=New-Object System.Windows.Forms.ContextMenuStrip
     $miInfo=$fileMenu.Items.Add('Show image info (prompt, seed, settings)...')
     $miDelete=$fileMenu.Items.Add('Delete selected file(s)...')
+    $miVariations=$fileMenu.Items.Add('Make variations (redraw this image)...')
     $miDeleteAll=$fileMenu.Items.Add('Delete ALL files...')
     $fileList.ContextMenuStrip=$fileMenu
     $miInfo.Add_Click({ Show-SgImageInfo })
     $miDelete.Add_Click({ Remove-SgSelectedFiles $false })
     $miDeleteAll.Add_Click({ Remove-SgSelectedFiles $true })
+    $miVariations.Add_Click({ Show-SgVariationsForSelection })
+    $miVariations.ToolTipText='Redraw the selected image from itself (image-to-image):'+"`r`n"+'the composition stays, the details are drawn again.'
     $fileMenu.ShowItemToolTips=$true
     Set-SgMenuTipDelay $fileMenu
     $miDelete.ToolTipText='Delete the selected image(s) and their sidecars from disk'+"`r`n"+'(asks first). Ctrl+click or Shift+click selects several.'
@@ -10905,6 +12754,11 @@ Add-WrapLabel $tabBatch ('OFF (default): every image of the run gets the next se
     # The generation log is collapsed by default, like the model files; the
     # freed space goes to the preview and the file list.
     $logToggle=Add-Button $right 'Generation log  [+]' 16 535 150 27
+    # v0.3.61 VARIATIONS: the button lives with the list it works on -
+    # under 'Generated images', next to 'Generation log'. (It used to sit
+    # alone in the middle of the left panel, where it looked lost.)
+    $varBtn=Add-Button $right 'Variations' 176 535 130 27
+    $varBtn.Add_Click({ Show-SgVariationsForSelection })
     $logToggle.Add_Click({
         $script:LogVisible = -not $script:LogVisible
         $logToggle.Text = if ($script:LogVisible) { 'Generation log  [-]' } else { 'Generation log  [+]' }
@@ -10960,6 +12814,10 @@ Add-WrapLabel $tabBatch ('OFF (default): every image of the run gets the next se
         # expanded and showed only the static title label, which had no
         # click handler - the log could not be minimized again.)
         $logToggle.Location = New-Object System.Drawing.Point(16,$logTitleTop)
+        # v0.3.61: the Variations button lives next to the log toggle, so it
+        # must move with it - otherwise a resize (or a log toggle) leaves the
+        # two buttons on different rows.
+        if($varBtn){ $varBtn.Location = New-Object System.Drawing.Point(176,$logTitleTop) }
         $logToggle.Visible = $true
         $log.Visible = $script:LogVisible
         if ($script:LogVisible) {
@@ -11750,9 +13608,10 @@ $fileList.HorizontalScrollbar=$true
         # v0.3.45 (user): the per-image speed used to vanish when the batch
         # ended - keep the average on the status line too.
         try {
-            $genTimingOk=@($script:GenState.ImageTimings.Values | Where-Object { $_.SamplingSec -gt 0 })
+            $genTimingThisRun=@($script:GenState.ImageTimings.Values | Where-Object { $_.RunId -and ($_.RunId -eq $script:GenState.JobStartedAt) })
+            $genTimingOk=@($genTimingThisRun | Where-Object { $_.SamplingSec -gt 0 })
             if($genTimingOk.Count -gt 0){
-                $genAvgWall=($script:GenState.ImageTimings.Values | Measure-Object WallSec -Average).Average
+                $genAvgWall=($genTimingThisRun | Measure-Object WallSec -Average).Average
                 $genAvgIts=($genTimingOk | ForEach-Object { [int]$script:GenState.Job.Steps/[double]$_.SamplingSec } | Measure-Object -Average).Average
                 $status.Text += (' | avg {0}s/image, ~{1} it/s' -f ([math]::Round($genAvgWall,1)),[math]::Round($genAvgIts,2))
             }
@@ -12694,6 +14553,12 @@ $speedScale = 0.0
         $nm=[System.IO.Path]::GetFileName($file)
         [void]$fileList.Items.Insert(0,$file)
         [void]$script:GeneratedFiles.Add($file)
+# v0.3.61 (user: 'so it get more and more blue'): the generated-image
+# list is MultiExtended (ctrl/shift click deletes several), and in
+# that mode setting SelectedIndex ADDS to the selection instead of
+# replacing it - so every new image left one more row highlighted
+# and the list slowly turned all blue. Clear it first, then pick.
+        $fileList.ClearSelected()
         $fileList.SelectedIndex = 0
         return $true
     }
@@ -12770,7 +14635,7 @@ $speedScale = 0.0
  # It runs AFTER the timing bag below is filled so the wall time is known too.
         # v0.3.45: record THIS image's engine timing while its own stdout is
         # still the current one (the tick starts the next run right after).
-        if ($st.ImageStartedAt -and [int]$st.CurrentImageIndex -gt 0 -and -not $st.SkipRequested) {
+        if ($st.ImageStartedAt -and -not $st.SkipRequested) {
             $timingWall=[Math]::Max(0.1,((Get-Date) - $st.ImageStartedAt).TotalSeconds)
             $timingSampling=0.0
             try { $smT=[regex]::Match($stdout,'(?i)sampling completed, taking ([0-9.]+)\s*s'); if($smT.Success){ $timingSampling=[double]$smT.Groups[1].Value } } catch {}
@@ -12781,7 +14646,17 @@ $speedScale = 0.0
                     $timingSampling=[Math]::Max(0.0,($timingSampling+[double]$st.PassOneTiming.SamplingSec))
                 }
             } catch {}
-            try { $st.ImageTimings[[int]$st.CurrentImageIndex]=[pscustomobject]@{ SamplingSec=$timingSampling; WallSec=[Math]::Round($timingWall,1) } } catch {}
+            # v0.3.61 (live: the status line showed the PREVIOUS run's
+            # numbers - '~3,58 it/s' for a render that took 20,19 s): the
+            # first image (index 0) was never recorded, so a one-image run
+            # had no timing of its own and the old run's numbers stayed on
+            # the status line. Record index 0 as well - but only when THIS
+            # run's own output has the sampling line, so the numbers are
+            # measured and never guessed. RunId ties every entry to the run
+            # it belongs to.
+            if ($timingSampling -gt 0 -or [int]$st.CurrentImageIndex -gt 0) {
+                try { $st.ImageTimings[[int]$st.CurrentImageIndex]=[pscustomobject]@{ SamplingSec=$timingSampling; WallSec=[Math]::Round($timingWall,1); RunId=$st.JobStartedAt } } catch {}
+            }
  # v0.3.57: the sidecar of the image that just landed was written BEFORE
  # this stdout existed (the PNG appears while the engine is still exiting),
  # so its timing was null. Fill it in now - same run, and the wall time
@@ -12979,6 +14854,12 @@ $speedScale = 0.0
                 $nm=[System.IO.Path]::GetFileName($file)
                 [void]$fileList.Items.Insert(0,$file)
                 [void]$script:GeneratedFiles.Add($file)
+# v0.3.61 (user: 'so it get more and more blue'): the generated-image
+    # list is MultiExtended (ctrl/shift click deletes several), and in
+    # that mode setting SelectedIndex ADDS to the selection instead of
+    # replacing it - so every new image left one more row highlighted
+    # and the list slowly turned all blue. Clear it first, then pick.
+                    $fileList.ClearSelected()
                 $fileList.SelectedIndex = 0
             } elseif (Test-Path -LiteralPath $file) {
                 $corrupt.Add($file)
@@ -13126,9 +15007,10 @@ ulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model
         # v0.3.45 (user): keep the per-image speed visible after the batch -
         # average wall time per image and the sampling rate in it/s.
         try {
-            $timingOk=@($st.ImageTimings.Values | Where-Object { $_.SamplingSec -gt 0 })
+            $timingThisRun=@($st.ImageTimings.Values | Where-Object { $_.RunId -and ($_.RunId -eq $st.JobStartedAt) })
+        $timingOk=@($timingThisRun | Where-Object { $_.SamplingSec -gt 0 })
             if($timingOk.Count -gt 0){
-                $avgWall=($st.ImageTimings.Values | Measure-Object WallSec -Average).Average
+                $avgWall=($timingThisRun | Measure-Object WallSec -Average).Average
                 $avgIts=($timingOk | ForEach-Object { [int]$job.Steps/[double]$_.SamplingSec } | Measure-Object -Average).Average
                 $batchTimeText += (' | avg {0}s per image, ~{1} it/s sampling' -f ([math]::Round($avgWall,1)),[math]::Round($avgIts,2))
             }
@@ -13694,6 +15576,13 @@ ulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model
         $dlg.Controls.Add((Add-SgVarLabel 'strength - how much may change' 100 94 300 20))
         $dlg.Controls.Add((Add-SgVarLabel '0.25 = almost the same picture, only the details change.' 16 118 508 18))
         $dlg.Controls.Add((Add-SgVarLabel '0.60 = clearly different, same style and composition.' 16 136 508 18))
+        # v0.3.62 (the user's own workflow: find a picture in a FAST mode,
+        # then come back here with Exact to get a clean full-size version.
+        # It works because the fast modes enlarge with the neural upscaler -
+        # the small speckles in an ~8x picture are the upscaler's invention, and
+        # re-drawing the picture at full size replaces them with real detail.
+        # A tooltip, because the dialog has no free room for another line.
+        try { $tip.SetToolTip($spdCombo,'Found it in a fast mode? Pick Exact here for a clean full-size version.') } catch {}
         $cntNum=New-Object System.Windows.Forms.TextBox
         $cntNum.Location=New-Object System.Drawing.Point(16,164); $cntNum.Size=New-Object System.Drawing.Size(74,24)
         if($DefaultCount -lt 1){ $DefaultCount=1 }; if($DefaultCount -gt 32){ $DefaultCount=32 }
@@ -13705,7 +15594,7 @@ ulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model
         $spdCombo=New-Object System.Windows.Forms.ComboBox
         $spdCombo.DropDownStyle='DropDownList'
         $spdCombo.Location=New-Object System.Drawing.Point(100,192); $spdCombo.Size=New-Object System.Drawing.Size(230,24)
-        foreach($spdItem in @('Exact (full quality)','~2x faster (70%)','~4x faster (50%)')){ [void]$spdCombo.Items.Add($spdItem) }
+        foreach($spdItem in @('Exact (full quality)','~2x faster (70%)','~4x faster (50%)','~8x faster (35%) - softest')){ [void]$spdCombo.Items.Add($spdItem) }
         if(-not $spdCombo.Items.Contains($DefaultSpeed)){ $DefaultSpeed='Exact (full quality)' }
         $spdCombo.SelectedItem=$DefaultSpeed
         $dlg.Controls.Add($spdCombo)
@@ -13746,7 +15635,7 @@ ulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model
         $cparsed=0
         if([int]::TryParse($craw,[ref]$cparsed) -and $cparsed -ge 1){ $varCount=$cparsed }
         if($varCount -gt 32){ $varCount=32 }
-        $speedMode=switch([string]$spdCombo.SelectedItem){'~2x faster (70%)'{'2x'} '~4x faster (50%)'{'4x'} default{'Exact'}}
+        $speedMode=switch([string]$spdCombo.SelectedItem){'~2x faster (70%)'{'2x'} '~4x faster (50%)'{'4x'} '~8x faster (35%) - softest'{'8x'} default{'Exact'}}
         return [pscustomobject]@{ Strength=[double]$strength; Count=[int]$varCount; UseSourcePrompt=[bool]$useChk.Checked; SpeedMode=[string]$speedMode }
     }
     function Start-SgVariations([string]$ImagePath,[double]$Strength,[int]$Count,[bool]$UseSourcePrompt,[string]$SpeedMode='Exact') {
@@ -13813,6 +15702,35 @@ ulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model
             }
         }
     }
+    function Show-SgVariationsForSelection {
+        # v0.3.61: make variations of the image the user picked in the
+        # 'Generated images' list. Used by the Variations button AND by the
+        # list's right-click menu.
+        if(-not $fileList.SelectedItem){
+            [System.Windows.Forms.MessageBox]::Show($f,'Select a generated image in the list first - the variations are made from the selected PNG.','Variations',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null
+            return
+        }
+        $varSrc=[string]$fileList.SelectedItem
+        if(-not (Test-Path -LiteralPath $varSrc -PathType Leaf)){
+            [System.Windows.Forms.MessageBox]::Show($f,('That image is gone from disk:'+[Environment]::NewLine+$varSrc),'Variations',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning)|Out-Null
+            return
+        }
+        if(-not (Test-SgPngValid $varSrc)){
+            [System.Windows.Forms.MessageBox]::Show($f,'That file is not a complete, readable PNG - it cannot be used as a variation source.','Variations',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning)|Out-Null
+            return
+        }
+        if($script:GenState -and $script:GenState.IsRunning){
+            [System.Windows.Forms.MessageBox]::Show($f,'A generation is already running. Wait for it to finish (or cancel it) before making variations.','Variations',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null
+            return
+        }
+        $vinfo=Get-SgVariationSourceInfo $varSrc
+        $defCount=1
+        try { $defCount=[int][Math]::Max(1,[int]$count.Text) } catch { $defCount=1 }
+        $defSpeed=[string]$speedCombo.SelectedItem
+        $vres=Show-SgVariationDialog $varSrc $defCount $vinfo.Prompt $defSpeed
+        if($null -eq $vres){ return }
+        Start-SgVariations $varSrc $vres.Strength $vres.Count $vres.UseSourcePrompt $vres.SpeedMode
+    }
     $generate.Add_Click({
         # Prompts are sent to the engine as a single line; pasted multi-line text is
         # flattened so no characters are lost or misinterpreted in process arguments.
@@ -13836,7 +15754,7 @@ ulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model
         # engine's 32-bit seed range even for very large batches.
         $baseSeed=$sd;if($baseSeed -eq -1){$baseSeed=Get-Random -Minimum 1 -Maximum ([Math]::Max(2, 2147483000 - [Math]::Min($n, 2000000000)))}
         if(($wi -ge 2560 -or $he -ge 2560) -and [System.Windows.Forms.MessageBox]::Show("You are about to render at $wi x $he directly. Large renders can use substantial VRAM and RAM and may take a long time. Continue?",'Large image warning',[System.Windows.Forms.MessageBoxButtons]::YesNo,[System.Windows.Forms.MessageBoxIcon]::Warning) -ne 'Yes'){return}
-        $script:Settings.ImageStyle=[string]$style.SelectedItem;$script:Settings.EnginePath=Get-RelativeAppPath $enginePath;$script:Settings.DiffusionModelPath=Get-RelativeAppPath $paths[1];$script:Settings.LlmPath=Get-RelativeAppPath $paths[2];$script:Settings.VaePath=Get-RelativeAppPath $paths[3];$script:Settings.TokenizerPath=Get-RelativeAppPath $paths[4];$script:Settings.OutputPath=Get-RelativeAppPath $outPath;$script:Settings.Steps=$st;$script:Settings.CfgScale=$cf;$script:Settings.Width=$wi;$script:Settings.Height=$he;$script:Settings.ImageCount=$n;$script:Settings.Seed=$sd
+        $script:Settings.ImageStyle=[string]$style.SelectedItem;$script:Settings.RenderSpeed=[string]$speedCombo.SelectedItem;$script:Settings.EnginePath=Get-RelativeAppPath $enginePath;$script:Settings.DiffusionModelPath=Get-RelativeAppPath $paths[1];$script:Settings.LlmPath=Get-RelativeAppPath $paths[2];$script:Settings.VaePath=Get-RelativeAppPath $paths[3];$script:Settings.TokenizerPath=Get-RelativeAppPath $paths[4];$script:Settings.OutputPath=Get-RelativeAppPath $outPath;$script:Settings.Steps=$st;$script:Settings.CfgScale=$cf;$script:Settings.Width=$wi;$script:Settings.Height=$he;$script:Settings.ImageCount=$n;$script:Settings.Seed=$sd
         # v0.3.45 (fix): the write must go through $script:Settings - a local
         # $history write inside this handler dies with the handler's scope,
         # which resurrected a stale prompt snapshot on the next save.
@@ -14013,7 +15931,7 @@ ulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model
             [System.Windows.Forms.MessageBox]::Show("The optional content filter is enabled and matched this prompt. Disable it in Generation settings to allow general adult content.",'Optional content filter',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null;return
         }
         $gpuIndex=-1; if($script:Settings.Contains('PreferredGpuIndex')){ try { $gpuIndex=[int]$script:Settings.PreferredGpuIndex } catch { $gpuIndex=-1 } }
-        $speedMode=switch([string]$speedCombo.SelectedItem){'~2x faster (70%)'{'2x'}'~4x faster (50%)'{'4x'}default{'Exact'}}
+        $speedMode=switch([string]$speedCombo.SelectedItem){'~2x faster (70%)'{'2x'}'~4x faster (50%)'{'4x'}'~8x faster (35%) - softest'{'8x'}default{'Exact'}}
         $negPrompt=[string]$script:Settings.NegativePrompt
         $samplingMethod=$null; if([string]$script:Settings.SamplingMethod -and [string]$script:Settings.SamplingMethod -ne 'Default (model)'){ $samplingMethod=[string]$script:Settings.SamplingMethod }
         $scheduler=$null; if([string]$script:Settings.Scheduler -and [string]$script:Settings.Scheduler -ne 'Default (model)'){ $scheduler=[string]$script:Settings.Scheduler }
@@ -14044,6 +15962,9 @@ ulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model
     $f.Add_FormClosing({
         if($script:SgSelfUpdateBusy){ $_.Cancel=$true; [System.Windows.Forms.MessageBox]::Show('A Sootglass update is downloading. Cancel it in the update window first (or wait for it to finish).','Update in progress',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null; return }
         if($script:GenState.IsRunning){$script:GenState.CancelRequested=$true;Stop-SgGen}; if($f.Tag -ne 'RESETSETTINGS'){try { Save-SgWindowBounds $f } catch {}}
+        # v0.3.61: remember the render speed even when nothing was generated
+        # (the user picked ~2x/~4x and closed the app - it must come back).
+        try { if($speedCombo){ $script:Settings.RenderSpeed=[string]$speedCombo.SelectedItem; Save-Settings } } catch {}
         # v0.3.53 leak sweep: dispose the startup timers with the window.
         foreach($sgT in @($script:GpuPollTimer,$script:StartupDialogTimer)){ if($sgT){ try { $sgT.Stop(); $sgT.Dispose() } catch {} } }})
     # v0.2.3: the window was already shown (frame + panels) before the
