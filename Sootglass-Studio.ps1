@@ -115,8 +115,8 @@ try {
 # any UI appears), so the password prompt and every window run without a
 # visible console. Startup problems still surface: a top-level try/catch
 # shows a message box and writes a log file.
-$script:AppVersion = '0.3.62'  # v0.3.62: the image list no longer turns blue, the Variations button
-# moved under the image list, the render speed is remembered, and the status line shows the real timings
+$script:AppVersion = '0.3.63'  # v0.3.63: the library remembers its downloads (ledger, switch, exact delete),
+# the download can be cancelled, and the model info is cached on disk so the library opens fast
 $script:ConfigDir = Join-Path $script:AppRoot 'config'
 $script:ConfigFile = Join-Path $script:ConfigDir 'settings.json'
 $script:Settings = [ordered]@{ Backend = 'Auto'; BackendSelectionSaved = $false; EnginePath = (Join-Path $script:AppRoot 'bin\sd-cli.exe'); HardwareSetupComplete = $false; ImageStyle = 'Photorealistic'; PreferredGpuIndex = -1; PreferredGpuName = ''; ShowEngineCommandLine = '1'; SafeMode = $false; PowerSaver = 'Off'; KeepRestore = 'Full'; SetupDialogSeen = $false }
@@ -11032,6 +11032,41 @@ function Get-SgHfJson {
     $script:SgHfCache[$Url]=$null
     return $null
 }
+function Get-SgModelInfoCachePath {
+    # The model info of earlier library visits is kept next to the other
+    # config files, so the second open of the library costs no requests.
+    $dir=$script:ConfigDir
+    if(-not $dir){ $dir=Join-Path $script:AppRoot 'config' }
+    return (Join-Path $dir 'model-info-cache.json')
+}
+function Read-SgModelInfoCache {
+    # The cache file, or an empty cache when it is not there (yet) or not
+    # readable. An unreadable cache is never an error - the scan simply
+    # fetches everything again.
+    param([string]$Path)
+    if(-not $Path){ $Path=Get-SgModelInfoCachePath }
+    try {
+        if(Test-Path -LiteralPath $Path){
+            $j=Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+            if($j -and [string]$j.Version -eq '1' -and $j.Models){ return $j }
+        }
+    } catch {}
+    return [pscustomobject]@{ Version='1'; CatalogRef=''; Saved=''; Models=([pscustomobject]@{}) }
+}
+function Save-SgModelInfoCache {
+    # The cache is written in one piece, atomically (a .part file that is
+    # moved into place) - a crash mid-write leaves the old cache intact.
+    param([object]$Cache,[string]$Path)
+    if(-not $Path){ $Path=Get-SgModelInfoCachePath }
+    try {
+        $dir=Split-Path -Parent $Path
+        if($dir -and -not (Test-Path -LiteralPath $dir)){ New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        $tmp=$Path+'.part'
+        $Cache | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $tmp -Encoding UTF8
+        Move-Item -LiteralPath $tmp -Destination $Path -Force
+        return $true
+    } catch { return $false }
+}
 function Get-SgModelHubInfo {
     # For one model guide: the total download size of the suggested set and
     # the popularity of its main repository. Hugging Face counts downloads
@@ -12132,25 +12167,67 @@ function Show-SgModelLibraryDialog([System.Windows.Forms.Form]$Owner=$null) {
     # background: one small request per model from Hugging Face. Every
     # answer is written into the shared result table as it arrives, so the
     # list fills in while you are already looking at it and the window stays
-    # responsive.
-    $scanState=[hashtable]@{ Done=$false; Index=0; Total=[int64]@($allModels).Count; Results=@{}; Files=@{}; Error='' }
+    # responsive. What a previous visit already read is kept in a cache file
+    # (config\model-info-cache.json) and is NOT asked for again - only the
+    # models the cache does not know yet are fetched, so the second open of
+    # the library is fast and costs almost nothing.
+    $scanState=[hashtable]@{ Done=$false; Index=0; Total=[int64]@($allModels).Count; Results=@{}; Files=@{}; Error=''; CachePath=(Get-SgModelInfoCachePath) }
     $scanCode=@'
 $ErrorActionPreference='Continue'
+$cachePath=[string]$State['CachePath']
+$cache=Read-SgModelInfoCache -Path $cachePath
+$cacheModels=@{}
+try {
+    if($cache -and $cache.Models){
+        foreach($prop in $cache.Models.PSObject.Properties){ $cacheModels[$prop.Name]=$prop.Value }
+    }
+} catch {}
+# a new engine can know new models: its commit is the key of the cache -
+# a different commit means every entry is read again once
+$ref=[string]$script:SgModelCatalogRef
+if($ref -and [string]$cache.CatalogRef -ne $ref){ $cacheModels=@{} }
+$changed=$false
 foreach($pair in $Docs){
     $d=[string]$pair[0]
     $nm=[string]$pair[1]
+    $key=$d+'|'+$nm
+    $hit=$cacheModels[$key]
+    $fresh=$false
+    if($hit -and [bool]$hit.Known){
+        # the popularity numbers drift: an entry older than a week is read
+        # again once - everything younger is answered from the disk
+        try {
+            $age=((Get-Date)-[datetime]$hit.Saved).TotalDays
+            if($age -ge 0 -and $age -lt 7){ $fresh=$true }
+        } catch {}
+    }
+    if($fresh){
+        if(@($hit.Files).Count){ $State['Files'][$key]=@($hit.Files) }
+        $State['Results'][$key]=[pscustomobject]@{ Doc=$d; Name=$nm; Total=[int64]$hit.Total; Picture=[int64]$hit.Picture; Downloads=[int64]$hit.Downloads; Likes=[int64]$hit.Likes; Repo=[string]$hit.Repo; Known=[bool]$hit.Known }
+        $State['Index']=[int64]$State['Index']+1
+        continue
+    }
     $row=$null
     try { $row=Get-SgModelHubInfo ([string]$d) $nm } catch {}
     # the files of the model are read for the size anyway - they are handed
     # to the window, so picking the model asks the server nothing
-    if($row -and @($row.Files).Count){ $State['Files'][[string]$d+'|'+$nm]=@($row.Files) }
+    if($row -and @($row.Files).Count){ $State['Files'][$key]=@($row.Files) }
     # a short pause between the models: Hugging Face answers 429 when a
     # hundred repositories are asked for in a row
     Start-Sleep -Milliseconds 350
     if($row){
-        $State['Results'][[string]$d+'|'+$nm]=[pscustomobject]@{ Doc=[string]$d; Name=$nm; Total=[int64]$row.Total; Picture=[int64]$row.Picture; Downloads=[int64]$row.Downloads; Likes=[int64]$row.Likes; Repo=[string]$row.Repo; Known=[bool]$row.Known }
+        $State['Results'][$key]=[pscustomobject]@{ Doc=[string]$d; Name=$nm; Total=[int64]$row.Total; Picture=[int64]$row.Picture; Downloads=[int64]$row.Downloads; Likes=[int64]$row.Likes; Repo=[string]$row.Repo; Known=[bool]$row.Known }
+        if([bool]$row.Known){
+            # what was read is remembered for the next visit
+            $cacheModels[$key]=[pscustomobject]@{ Total=[int64]$row.Total; Picture=[int64]$row.Picture; Downloads=[int64]$row.Downloads; Likes=[int64]$row.Likes; Updated=[string]$row.Updated; Repo=[string]$row.Repo; Known=[bool]$row.Known; Saved=(Get-Date).ToString('o'); Files=@($row.Files) }
+            $changed=$true
+        }
     }
     $State['Index']=[int64]$State['Index']+1
+}
+if($changed){
+    $out=[pscustomobject]@{ Version='1'; CatalogRef=$ref; Saved=(Get-Date).ToString('o'); Models=$cacheModels }
+    [void](Save-SgModelInfoCache $out $cachePath)
 }
 $State['Done']=$true
 '@

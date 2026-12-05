@@ -272,6 +272,12 @@ ____________________________________________________________________________
      A 'Downloaded models...' button in the library window lists the models that are
      on the disk, with a Use and a Delete option per model. The models on the disk are
      marked in the model list.
+   - The model info (sizes, downloads, likes) is remembered in a cache file
+     (config\model-info-cache.json). The second time the library opens, the
+     models the cache already knows are shown at once and Hugging Face is
+     only asked about the models it does not know yet - entries older than
+     a week are refreshed once, and a new engine build (a different commit)
+     rebuilds the cache.
    - A part that is only needed for a special task (the vision encoder for
      picture input, a LoRA, a ControlNet, the small decoder) is shown but
      NOT ticked - the download of 'what it needs' does not grow by 18 GB
