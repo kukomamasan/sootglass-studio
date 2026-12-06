@@ -115,8 +115,11 @@ try {
 # any UI appears), so the password prompt and every window run without a
 # visible console. Startup problems still surface: a top-level try/catch
 # shows a message box and writes a log file.
-$script:AppVersion = '0.3.63'  # v0.3.63: the library remembers its downloads (ledger, switch, exact delete),
-# the download can be cancelled, and the model info is cached on disk so the library opens fast
+$script:AppVersion = '0.3.66'  # v0.3.66: the RAM disk release - the live preview's step pictures can go
+# to a scratch folder (Options > Scratch folder), and the engine can read the
+# model files from a verified copy on it, so the ~9 s model load per image
+# becomes a memory copy. Preview only for engine staging; model downloads
+# deliberately stay in the app's own tmp; every cache miss falls back.
 $script:ConfigDir = Join-Path $script:AppRoot 'config'
 $script:ConfigFile = Join-Path $script:ConfigDir 'settings.json'
 $script:Settings = [ordered]@{ Backend = 'Auto'; BackendSelectionSaved = $false; EnginePath = (Join-Path $script:AppRoot 'bin\sd-cli.exe'); HardwareSetupComplete = $false; ImageStyle = 'Photorealistic'; PreferredGpuIndex = -1; PreferredGpuName = ''; ShowEngineCommandLine = '1'; SafeMode = $false; PowerSaver = 'Off'; KeepRestore = 'Full'; SetupDialogSeen = $false }
@@ -455,7 +458,7 @@ function Protect-SgPayload([string]$Text,[string]$Password) {
     # Cache only the expensive password-derived master key. The distinct
     # per-envelope salt feeds HKDF, so separate payloads never reuse keys.
     $sgSha256 = $true
-    try { $t=[System.Security.Cryptography.Rfc2898DeriveBytes]::new('sg',[byte[]]@(1,2),1000,[System.Security.Cryptography.HashAlgorithmName]::SHA256); $t.Dispose() } catch { $sgSha256 = $false }
+    try { $t=[System.Security.Cryptography.Rfc2898DeriveBytes]::new('sg',[byte[]]@(1,2,3,4,5,6,7,8),1000,[System.Security.Cryptography.HashAlgorithmName]::SHA256); $t.Dispose() } catch { $sgSha256 = $false }
     $cacheKey=('protect-'+$(if($sgSha256){'v3'}else{'v2'})+'|')+[string]$Password
     # v0.3.53: the cache is keyed by the plaintext password - bound its size
     # so a long session with many different codes cannot grow it without end.
@@ -8430,6 +8433,10 @@ function Show-GeneratorWindow {
         # MaxVram = per-device VRAM budget in GiB. EagerLoad / DisablePrefetch
         # = loading behaviour experiments.
         Guidance = ''; Circular = 'off'; SamplerRng = ''; MaxVram = ''; EagerLoad = '0'; DisablePrefetch = '0'
+        # v0.3.62: the main window's position. Saved while you drag and on
+        # close, restored at start - a fresh start no longer drops the
+        # window in the middle of the screen. Blank = centre (first run).
+        WindowX = ''; WindowY = ''
         # v0.3.8 LoRA support (engine 3b12781): LoRAs are selected by PROMPT
         # tags <lora:file_stem:multiplier> resolved against --lora-model-dir;
         # there are no per-LoRA CLI flags. LoraSelection stores checked stems
@@ -8449,6 +8456,20 @@ function Show-GeneratorWindow {
         # v0.3.60: '1' = every image of a run uses the SAME seed (N exact
         # copies). '0' (default) = each image gets the next seed.
         SameSeedForAll = '0'
+        # v0.3.66: where the live preview writes its step pictures while a
+        # render runs. A RAM disk (for example X:\TEMP on a Primo Ramdisk)
+        # takes that churn without touching the render; blank = the app's
+        # own tmp folder. Engine staging and model downloads never follow
+        # this setting - they stay in the app's own tmp on purpose (a 16 GB
+        # ramdisk once refused a 409 MB engine update). If the folder does
+        # not exist at render time (ramdisk not mounted yet), the app falls
+        # back to its own tmp for that run.
+        ScratchDir = ''
+        # v0.3.66: '1' = the engine reads the model files from a COPY on the
+        # scratch disk (the ~9 s model load per image becomes a memory
+        # copy). The files in models\ stay the source of truth - a missing,
+        # stale or no-longer-fitting copy falls back to them, nothing fails.
+        ModelCache = '0'
     }
     foreach ($key in $defaults.Keys) { if (-not $script:Settings.Contains($key) -or [string]::IsNullOrWhiteSpace([string]$script:Settings[$key])) { $script:Settings[$key] = $defaults[$key] } }
     # Resolve saved model paths against the portable app folder. If an old
@@ -8710,6 +8731,9 @@ function Show-GeneratorWindow {
     $miEngine.Add_Click({ Show-SgEngineUpdateDialog $f })
     $miEngine.ToolTipText='Updates the sd-cli engine core files (the renderer in bin):'+"`r`n"+'changelogs and the newest build. Sootglass itself is not changed.'
         [void]$sgOptionsMenu.Items.Add('-')
+    $miScratch=$sgOptionsMenu.Items.Add('Scratch &folder (RAM disk)...')
+    $miScratch.ToolTipText='Where the live preview writes its step pictures while a render runs.'+"`r`n"+'A RAM disk (for example X:\TEMP on a Primo Ramdisk) takes the churn without'+"`r`n"+'touching the render. Empty = the app''s own tmp folder.'
+    $miScratch.Add_Click({ Show-SgScratchDialog })
     $miTex=$sgOptionsMenu.Items.Add('Window &texture...')
     $miTex.ShortcutKeyDisplayString='Ctrl+T'
     # v0.3.46 (user: 'im happy, then arrrghhh'): the keep-face restore is a
@@ -11066,6 +11090,90 @@ function Save-SgModelInfoCache {
         Move-Item -LiteralPath $tmp -Destination $Path -Force
         return $true
     } catch { return $false }
+}
+function Get-SgScratchDir {
+    # v0.3.66: the folder the live preview writes its step pictures into.
+    # ScratchDir in settings.json points at a RAM disk (Primo Ramdisk,
+    # Direct I/O, for example X:\TEMP): the engine writes a small PNG every
+    # few steps, and on a spinning disk that is seeks in the middle of a
+    # render. Deliberately PREVIEW ONLY: engine update staging, model
+    # downloads and backup restores stay in the app's own tmp - they once
+    # correctly refused a 409 MB engine update on a 16 GB ramdisk.
+    # When the configured folder does not exist (the ramdisk is not mounted
+    # yet), the app falls back to its own tmp for that run - nothing fails.
+    param([switch]$Create,[switch]$NoFallback)
+    $d=[string]$script:Settings.ScratchDir
+    if($d -and (Test-Path -LiteralPath $d -PathType Container)){ return $d }
+    if($d -and $Create){
+        try {
+            New-Item -ItemType Directory -Path $d -Force -ErrorAction Stop | Out-Null
+            if(Test-Path -LiteralPath $d -PathType Container){ return $d }
+        } catch {}
+    }
+    # -NoFallback: for the MODEL CACHE. It must only ever use the folder the
+    # user pointed at - when that does not exist (ramdisk not mounted), the
+    # answer is 'no scratch', never the app's own tmp: caching 15 GB of
+    # models into the app folder would fill the real disk.
+    if($NoFallback){ return '' }
+    return (Join-Path $script:AppRoot 'tmp')
+}
+function Show-SgScratchDialog {
+    # v0.3.66: 'Options > Scratch folder (RAM disk)...' - pick where the
+    # live preview's step pictures go. Blank = the app's own tmp.
+    $d=New-Object System.Windows.Forms.Form
+    $d.Text='Scratch folder (RAM disk)'; $d.ClientSize=New-Object System.Drawing.Size(520,258)
+    $d.Font=New-Object System.Drawing.Font('Segoe UI',9); $d.BackColor=[System.Drawing.Color]::FromArgb(18,22,31); $d.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245)
+    $d.StartPosition='CenterParent'; $d.FormBorderStyle='FixedDialog'; $d.MaximizeBox=$false; $d.MinimizeBox=$false
+    $info=New-Object System.Windows.Forms.Label
+    $info.Text=('While a render runs, the live preview writes a small picture every few steps.'+"`r`n"+'A RAM disk takes that churn without touching the render - on a hard disk it is seeks in the middle of the job.'+"`r`n"+"`r`n"+'Engine updates and model downloads ALWAYS stay in the app''s own tmp folder, whatever you pick here. If the folder below does not exist when a render starts (a RAM disk that is not mounted yet), the preview falls back to the app''s own tmp for that run.')
+    $info.Location=New-Object System.Drawing.Point(12,10); $info.Size=New-Object System.Drawing.Size(496,72); $d.Controls.Add($info)
+    $mcCheck=New-Object System.Windows.Forms.CheckBox
+    $mcCheck.Text='Also keep a copy of the model files here (faster start of every render)'
+    $mcCheck.Location=New-Object System.Drawing.Point(12,88); $mcCheck.Size=New-Object System.Drawing.Size(496,20)
+    $mcCheck.Checked=([string]$script:Settings.ModelCache -eq '1'); $d.Controls.Add($mcCheck)
+    $mcNote=New-Object System.Windows.Forms.Label; $mcNote.Location=New-Object System.Drawing.Point(12,108); $mcNote.Size=New-Object System.Drawing.Size(496,32); $mcNote.ForeColor=[System.Drawing.Color]::FromArgb(150,200,150)
+    $mcCheck.Add_Click({
+        if($mcCheck.Checked){ $mcNote.Text='The current model set needs about 16 GB here - the first render copies it once, and a stale copy is refreshed automatically.' }
+        else { $mcNote.Text='' }
+    })
+    $lbl=New-Object System.Windows.Forms.Label; $lbl.Text='Scratch folder:'; $lbl.Location=New-Object System.Drawing.Point(12,146); $lbl.AutoSize=$true; $d.Controls.Add($lbl)
+    $box=New-Object System.Windows.Forms.TextBox; $box.Location=New-Object System.Drawing.Point(12,166); $box.Size=New-Object System.Drawing.Size(386,23); $box.Text=[string]$script:Settings.ScratchDir; $d.Controls.Add($box)
+    $note=New-Object System.Windows.Forms.Label; $note.Location=New-Object System.Drawing.Point(12,194); $note.Size=New-Object System.Drawing.Size(496,20); $note.ForeColor=[System.Drawing.Color]::FromArgb(150,200,150); $d.Controls.Add($note)
+    $sgUpdateScratchNote={
+        $t=$box.Text.Trim()
+        if(-not $t){ $note.Text='Empty = the app''s own tmp folder (the default).' }
+        elseif(Test-Path -LiteralPath $t -PathType Container){
+            $free=0; $drvName=''
+            try { $drv=New-Object System.IO.DriveInfo(([System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($t)))); if($drv.IsReady){ $free=$drv.AvailableFreeSpace/1GB; $drvName=$drv.Name } } catch {}
+            $note.Text=('Exists'+$(if($free -gt 0){(' - '+[math]::Round($free,1)+' GB free on '+$drvName)}else{''}))
+        }
+        else { $note.Text='Does not exist yet - fine for a RAM disk that mounts later; the app falls back until then.' }
+    }
+    $box.Add_TextChanged($sgUpdateScratchNote)
+    $browse=New-Object System.Windows.Forms.Button; $browse.Text='Browse...'; $browse.Location=New-Object System.Drawing.Point(408,111); $browse.Size=New-Object System.Drawing.Size(100,25); $browse.FlatStyle='Flat'; $browse.BackColor=[System.Drawing.Color]::FromArgb(39,51,69); $d.Controls.Add($browse)
+    $browse.Add_Click({
+        $fb=New-Object System.Windows.Forms.FolderBrowserDialog
+        $fb.Description='Pick the scratch folder (a RAM disk such as X:\TEMP)'
+        if($box.Text.Trim() -and (Test-Path -LiteralPath $box.Text.Trim())){ $fb.SelectedPath=$box.Text.Trim() }
+        if($fb.ShowDialog($d) -eq [System.Windows.Forms.DialogResult]::OK){ $box.Text=$fb.SelectedPath }
+    })
+    $ok=New-Object System.Windows.Forms.Button; $ok.Text='OK'; $ok.Location=New-Object System.Drawing.Point(322,222); $ok.Size=New-Object System.Drawing.Size(88,26); $ok.FlatStyle='Flat'; $ok.BackColor=[System.Drawing.Color]::FromArgb(39,51,69); $d.AcceptButton=$ok; $d.Controls.Add($ok)
+    $cancel=New-Object System.Windows.Forms.Button; $cancel.Text='Cancel'; $cancel.Location=New-Object System.Drawing.Point(420,222); $cancel.Size=New-Object System.Drawing.Size(88,26); $cancel.FlatStyle='Flat'; $cancel.BackColor=[System.Drawing.Color]::FromArgb(39,51,69); $d.CancelButton=$cancel; $d.Controls.Add($cancel)
+    $ok.Add_Click({
+        # Normalise: trim, drop a trailing backslash unless it IS the root.
+        $t=$box.Text.Trim()
+        if($t){
+            try { $t=[System.IO.Path]::GetFullPath($t) } catch {}
+            if($t.Length -gt 3 -and $t.EndsWith('\')){ $t=$t.TrimEnd('\') }
+        }
+        $script:Settings.ScratchDir=$t
+        $script:Settings.ModelCache= if($mcCheck.Checked){'1'}else{'0'}
+        try { [void](Save-Settings) } catch {}
+        $d.Close()
+    })
+    $cancel.Add_Click({ $d.Close() })
+    & $sgUpdateScratchNote
+    $d.ShowDialog() | Out-Null
 }
 function Get-SgModelHubInfo {
     # For one model guide: the total download size of the suggested set and
@@ -14189,6 +14297,74 @@ $fileList.HorizontalScrollbar=$true
         }
     }
 
+    function Copy-SgScratchFilePulsed([string]$From,[string]$To,[string]$Label,[long]$TotalBytes){
+        # v0.3.66: chunked copy with a status pulse every 256 MB - the window
+        # stays alive during a multi-GB copy the same way it does during a
+        # model download.
+        $buf=New-Object byte[] (16MB)
+        $reader=[System.IO.File]::OpenRead($From)
+        try {
+            $writer=[System.IO.File]::Open($To,[System.IO.FileMode]::Create,[System.IO.FileAccess]::Write,[System.IO.FileShare]::None)
+            try {
+                $done=[long]0; $nextPulse=[long]0
+                while(($n=$reader.Read($buf,0,$buf.Length)) -gt 0){
+                    $writer.Write($buf,0,$n); $done+=$n
+                    if($done -ge $nextPulse){
+                        $nextPulse=$done+256MB
+                        try { $status.Text=('Caching '+$Label+' on the scratch disk: '+[math]::Round($done/1GB,1)+' of '+[math]::Round($TotalBytes/1GB,1)+' GB...'); $status.Refresh() } catch {}
+                        [System.Windows.Forms.Application]::DoEvents()
+                    }
+                }
+                $writer.Flush()
+            } finally { $writer.Dispose() }
+        } finally { $reader.Dispose() }
+    }
+    function Get-SgEngineModelPath([string]$Path,[string]$Label){
+        # v0.3.66: when a scratch RAM disk is configured AND the model cache
+        # is on, the engine reads the model from a copy on the scratch disk -
+        # the ~9 s disk read that every image pays becomes a memory copy.
+        # The files in models\ stay the source of truth: a stale copy is
+        # refreshed once, a missing or no-longer-fitting copy falls back to
+        # the original path. A failed cache NEVER fails a render - it only
+        # costs the usual disk read.
+        $p=[string]$Path
+        try {
+            if([string]$script:Settings.ModelCache -ne '1'){ return $p }
+            $scratch=Get-SgScratchDir -NoFallback
+            if(-not $scratch){ return $p }
+            $src=Get-AbsoluteAppPath $p
+            if(-not $src -or -not (Test-Path -LiteralPath $src -PathType Leaf)){ return $p }
+            $cacheDir=Join-Path $scratch 'sg-model-cache'
+            $dst=Join-Path $cacheDir ([System.IO.Path]::GetFileName($src))
+            $si=Get-Item -LiteralPath $src
+            if(Test-Path -LiteralPath $dst -PathType Leaf){
+                $di=Get-Item -LiteralPath $dst
+                if($di.Length -eq $si.Length -and $di.LastWriteTimeUtc -ge $si.LastWriteTimeUtc){ return $dst }
+            }
+            if(-not (Test-Path -LiteralPath $cacheDir -PathType Container)){ New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null }
+            $free=[long]0
+            try { $drv=New-Object System.IO.DriveInfo(([System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($cacheDir)))); if($drv.IsReady){ $free=$drv.AvailableFreeSpace } } catch {}
+            if($free -gt 0 -and $free -lt ($si.Length+1GB)){
+                [void](Write-SgErrorLog 'Model cache skipped - the scratch disk does not have room' ($Label+' needs '+[math]::Round($si.Length/1GB,1)+' GB, '+[math]::Round($free/1GB,1)+' GB free - reading from the original file'))
+                return $p
+            }
+            try { $status.Text=('Caching '+$Label+' on the scratch disk (first render after a change): '+[math]::Round($si.Length/1GB,1)+' GB...'); $status.Refresh() } catch {}
+            $part=$dst+'.part'
+            try { if(Test-Path -LiteralPath $part){ Remove-Item -LiteralPath $part -Force } } catch {}
+            Copy-SgScratchFilePulsed -From $src -To $part -Label $Label -TotalBytes $si.Length
+            $ci=Get-Item -LiteralPath $part
+            if($ci.Length -ne $si.Length){
+                try { Remove-Item -LiteralPath $part -Force } catch {}
+                [void](Write-SgErrorLog 'Model cache copy failed the size check - reading from the original file' ($Label+': '+[math]::Round($ci.Length,0)+' of '+[string]$si.Length+' bytes'))
+                return $p
+            }
+            Move-Item -LiteralPath $part -Destination $dst -Force
+            return $dst
+        } catch {
+            try { [void](Write-SgErrorLog 'Model cache copy failed - reading from the original file' ($Label+': '+$_.Exception.Message)) } catch {}
+            return $p
+        }
+    }
     function Start-SgBatchEngine {
         param([switch]$SameImage)
         # v0.3.9: ONE engine process per IMAGE (called again for each image of
@@ -14209,11 +14385,26 @@ $fileList.HorizontalScrollbar=$true
         if(-not $SameImage){ $st.BatchIndex++; $st.PassOneWall = $null; $st.PassOneTiming = $null }
         $st.CurrentFile = [string]$st.OutputPattern
 
+        # v0.3.66: sweep cache files no current model uses (an old precision,
+        # an abandoned .part) - the scratch disk must not fill with files
+        # nothing reads any more. Only with the cache on, only in the folder
+        # the user pointed at.
+        try {
+            if([string]$script:Settings.ModelCache -eq '1'){
+                $sgCacheRoot=Get-SgScratchDir -NoFallback
+                if($sgCacheRoot -and (Test-Path -LiteralPath (Join-Path $sgCacheRoot 'sg-model-cache') -PathType Container)){
+                    $sgCacheKeep=@($job.Diffusion,$job.Llm,$job.Vae,$job.Tokenizer | ForEach-Object { [System.IO.Path]::GetFileName((Get-AbsoluteAppPath ([string]$_))) })
+                    foreach($sgCacheFile in @(Get-ChildItem -LiteralPath (Join-Path $sgCacheRoot 'sg-model-cache') -File -ErrorAction SilentlyContinue)){
+                        if($sgCacheKeep -notcontains $sgCacheFile.Name){ try { Remove-Item -LiteralPath $sgCacheFile.FullName -Force -ErrorAction SilentlyContinue } catch {} }
+                    }
+                }
+            }
+        } catch {}
         $argsList = New-Object System.Collections.Generic.List[string]
-        $argsList.Add('--diffusion-model'); $argsList.Add((Quote-ProcessArgument $job.Diffusion))
-        $argsList.Add('--llm'); $argsList.Add((Quote-ProcessArgument $job.Llm))
-        $argsList.Add('--vae'); $argsList.Add((Quote-ProcessArgument $job.Vae))
-        $argsList.Add('--tokenizer'); $argsList.Add((Quote-ProcessArgument $job.Tokenizer))
+        $argsList.Add('--diffusion-model'); $argsList.Add((Quote-ProcessArgument (Get-SgEngineModelPath $job.Diffusion 'the picture maker')))
+        $argsList.Add('--llm'); $argsList.Add((Quote-ProcessArgument (Get-SgEngineModelPath $job.Llm 'the text reader')))
+        $argsList.Add('--vae'); $argsList.Add((Quote-ProcessArgument (Get-SgEngineModelPath $job.Vae 'the image decoder')))
+        $argsList.Add('--tokenizer'); $argsList.Add((Quote-ProcessArgument (Get-SgEngineModelPath $job.Tokenizer 'the tokenizer')))
         $argsList.Add('--cfg-scale'); $argsList.Add((ConvertFrom-SgDouble ([double]$job.Cfg)))
         $argsList.Add('--steps'); $argsList.Add([string]$job.Steps)
         $renderW = [int]$job.Width; $renderH = [int]$job.Height
@@ -14678,9 +14869,14 @@ $speedScale = 0.0
         # swept first so the temp area never grows unbounded.
         if ([string]$script:Settings.LivePreview -eq '1' -and [string]$script:Settings.PreviewMethod -ne 'none') {
             try {
-                Get-ChildItem ([System.IO.Path]::GetTempPath()) -Filter 'sg-preview-*' -Directory -ErrorAction SilentlyContinue |
-                    Where-Object { $_.FullName -ne [string]$st.PreviewDir } |
-                    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+                # v0.3.66: the preview folders are swept in BOTH roots - the
+                # app's own tmp and the configured scratch folder (a RAM disk
+                # that may have been remounted since) - so neither grows.
+                foreach($sweepRoot in @([System.IO.Path]::GetTempPath(),(Get-SgScratchDir)) | Select-Object -Unique){
+                    Get-ChildItem $sweepRoot -Filter 'sg-preview-*' -Directory -ErrorAction SilentlyContinue |
+                        Where-Object { $_.FullName -ne [string]$st.PreviewDir } |
+                        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+                }
                 # v0.3.45: also sweep pre-rename leftovers (moss-preview-*, old
                 # MOSS-Model-Download folders) that the renamed sweep no longer matched.
                 foreach($sweepPat in @('moss-preview-*','Sootglass-Model-Download-*','MOSS-Model-Download-*','Sootglass-Engine-Update-*','Sootglass-Update-*','Sootglass-Backup-Restore-*')){
@@ -14699,7 +14895,7 @@ $speedScale = 0.0
                         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
                 }
             } catch {}
-            $st.PreviewDir = Join-Path ([System.IO.Path]::GetTempPath()) ('sg-preview-' + [System.IO.Path]::GetRandomFileName())
+            $st.PreviewDir = Join-Path (Get-SgScratchDir -Create) ('sg-preview-' + [System.IO.Path]::GetRandomFileName())
             [void][System.IO.Directory]::CreateDirectory($st.PreviewDir)
             $st.PreviewLast = $null
             # v0.3.9 preview decoder + update frequency (Generation dialog).
@@ -15433,7 +15629,69 @@ $speedScale = 0.0
         $finalMsg = $null
         if ($exitCode -ne 0) {
             $sgAccessViolation = ($exitCode -eq -1073741819 -or $exitCode -eq 3221225477)
-            if ($sgAccessViolation) {
+            $sgDllMissing = ($exitCode -eq -1073741515 -or $exitCode -eq 3221225781)
+            if ($sgDllMissing) {
+                # 0xC0000135 STATUS_DLL_NOT_FOUND: the engine died before it
+                # printed anything. On a fresh Windows the cause is nearly
+                # always the missing VC++ runtime - name it, do not show a
+                # bare exit code.
+                $vcMissing = -not (Test-SgVcRuntime)
+                if ($vcMissing) {
+                    $outputText = "ERROR: Windows is missing the Microsoft Visual C++ runtime (msvcp140.dll / vcruntime140.dll), so the graphics engine could not even start. Install the Microsoft Visual C++ 2015-2022 Redistributable for x64 (free, from microsoft.com - search 'visual c++ redistributable latest'). It used to be installed together with the full NVIDIA driver; the smaller Windows-Update driver does not include it.`r`n" + $outputText
+                    [void](Write-SgErrorLog ("Sootglass cannot start the engine - Microsoft Visual C++ runtime missing (0xC0000135)") $outputText)
+                    $finalMsg = if ($ok -gt 0) { "Partially completed - $ok of $($job.Count) image(s) generated; the engine then could not start" } else { "Generation failed - Windows is missing the Microsoft Visual C++ runtime (see the error report)" }
+                    # The fix is always the same download from the same stable
+                    # microsoft.com address - so offer it right here. Sootglass
+                    # downloads it; the installer itself runs with Windows' own
+                    # permission prompt, nothing silent.
+                    $vcMsg=[System.Windows.Forms.MessageBox]::Show("Windows is missing the Microsoft Visual C++ runtime, so the graphics engine cannot start.`r`n`r`nDownload it now? (~25 MB, direct from microsoft.com)","Sootglass - missing component",[System.Windows.Forms.MessageBoxButtons]::YesNo,[System.Windows.Forms.MessageBoxIcon]::Question)
+                    if($vcMsg -eq [System.Windows.Forms.DialogResult]::Yes){
+                        # v0.3.66: the shortlink must be the REAL one. 'aka.ms/vc_redist.x64'
+                        # does not exist - aka.ms answers unknown aliases with the Bing
+                        # start page, and the app happily saved 218 KB of Bing HTML as
+                        # 'vc_redist.x64.exe' (found in the live test 2026-12-06: the user
+                        # clicked Yes and then NOTHING happened - no message, no installer).
+                        # The real link is the versioned one below, and the result is
+                        # checked as a Windows program file before anything is offered.
+                        try {
+                            $vcFile=Join-Path $env:TEMP 'vc_redist.x64.exe'
+                            $vcState=Start-SgModelDownload -Url 'https://aka.ms/vs/17/release/vc_redist.x64.exe' -OutFile $vcFile -ExpectSha '' -ExpectSize 0
+                            while(-not $vcState['Done']){
+                                Start-Sleep -Milliseconds 300
+                                [System.Windows.Forms.Application]::DoEvents()
+                            }
+                            # An installer is a Windows PE file ('MZ' first two bytes) and
+                            # ~25 MB. Anything else (a Bing page, a captive portal, an error
+                            # page) is a FAILED download - never a candidate for Execute.
+                            $vcOk=$false
+                            if($vcState['Ok'] -and (Test-Path -LiteralPath $vcFile)){
+                                $vcInfo=Get-Item -LiteralPath $vcFile
+                                if($vcInfo.Length -gt 10MB){
+                                    $vcFs=[System.IO.File]::OpenRead($vcFile)
+                                    try { $vcB0=$vcFs.ReadByte(); $vcB1=$vcFs.ReadByte() } finally { $vcFs.Dispose() }
+                                    if($vcB0 -eq 0x4D -and $vcB1 -eq 0x5A){ $vcOk=$true }
+                                }
+                            }
+                            if($vcOk){
+                                $vcRun=[System.Windows.Forms.MessageBox]::Show("The runtime was downloaded and checked (it is a real Microsoft program file).`r`n`r`nStart the installer now? Windows will ask for your permission.","Sootglass - install runtime",[System.Windows.Forms.MessageBoxButtons]::YesNo,[System.Windows.Forms.MessageBoxIcon]::Question)
+                                if($vcRun -eq [System.Windows.Forms.DialogResult]::Yes){
+                                    try { Start-Process -FilePath $vcFile; [void](Write-SgErrorLog 'Sootglass downloaded and started the Visual C++ installer' ('installer: '+$vcFile)) } catch { [void](Write-SgErrorLog 'Sootglass could not start the Visual C++ installer' ([string]$_.Exception.Message)) }
+                                }
+                            } else {
+                                [void](Write-SgErrorLog 'Sootglass could not download the Visual C++ runtime' ('error: '+[string]$vcState['Error']))
+                                [System.Windows.Forms.MessageBox]::Show("The download did not arrive as a real installer file - it was refused, nothing runs from it.`r`n`r`nYou can install it yourself: search 'visual c++ redistributable latest' on microsoft.com,`r`nor open this address in a browser:`r`nhttps://aka.ms/vs/17/release/vc_redist.x64.exe","Sootglass - download failed",[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+                            }
+                        } catch {
+                            [void](Write-SgErrorLog 'Sootglass could not download the Visual C++ runtime' ([string]$_.Exception.Message))
+                            [System.Windows.Forms.MessageBox]::Show(("The download failed: "+[string]$_.Exception.Message+"`r`n`r`nYou can install it yourself: search 'visual c++ redistributable latest' on microsoft.com,`r`nor open this address in a browser:`r`nhttps://aka.ms/vs/17/release/vc_redist.x64.exe"),"Sootglass - download failed",[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+                        }
+                    }
+                } else {
+                    $outputText = "ERROR: The graphics engine could not start - Windows reports a missing program library (0xC0000135). The engine's own folder and the driver installation may be incomplete; reinstalling the NVIDIA driver and the engine usually fixes this.`r`n" + $outputText
+                    [void](Write-SgErrorLog ("Sootglass cannot start the engine - DLL missing (0xC0000135)") $outputText)
+                    $finalMsg = if ($ok -gt 0) { "Partially completed - $ok of $($job.Count) image(s) generated; the engine then could not start" } else { "Generation failed - a program library is missing (see the error report)" }
+                }
+            } elseif ($sgAccessViolation) {
                 $outputText = "ERROR: The graphics engine crashed with a Windows access violation (0xC0000005). This usually means the render exceeded the available VRAM/workspace and the graphics driver terminated the engine.`r`n" + $outputText
                 [void](Write-SgErrorLog ("Sootglass graphics-engine crash - batch of {0} image(s) (0xC0000005)" -f $job.Count) $outputText)
                 $finalMsg = if ($ok -gt 0) { "Partially completed - $ok of $($job.Count) image(s) generated; the graphics engine then crashed" } else { "Generation failed - the graphics engine ran out of usable VRAM/workspace" }
@@ -15840,6 +16098,22 @@ ulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model
     }
 
 
+    function Test-SgVcRuntime {
+        # The engine is built with Visual Studio and needs the VC++ 2015-2022
+        # runtime (msvcp140.dll, vcruntime140.dll). It is NOT part of Windows
+        # - it used to arrive with the NVIDIA driver's installer, but the
+        # smaller Windows-Update NVIDIA driver does not install it. On a
+        # fresh Windows the engine then dies with 0xC0000135 (STATUS_DLL_NOT_
+        # FOUND) before it prints anything.
+        $sysd=Join-Path $env:WINDIR 'System32'
+        foreach($dll in @('msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll')){
+            if(-not (Test-Path -LiteralPath (Join-Path $sysd $dll))){
+                try { $bin=Join-Path (Split-Path -Parent ([string]$script:Settings.EnginePath)) $dll; if(Test-Path -LiteralPath $bin){ continue } } catch {}
+                return $false
+            }
+        }
+        return $true
+    }
     function Get-SgSchedulerReject([string]$EngineOutput) {
         # The engine REJECTS an unsupported scheduler with an [E] line and
         # then CONTINUES RENDERING - the result can be a blank white image
@@ -16642,6 +16916,30 @@ ulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model
     # the post-paint GPU name refresh. This must run BEFORE the message loop:
     # the winforms timer that drives it only ticks while the loop runs.
     try { & $script:StartWindowWork } catch { try { [void](Write-SgErrorLog 'Startup work failed' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+"`r`n"+$_.Exception.GetType().FullName+': '+$_.Exception.Message+"`r`n"+$_.ScriptStackTrace)) } catch {} }
+    # Restore the window where the user last put it (v0.3.62). Only a
+    # position that is still on a connected screen is used - a monitor
+    # that went away must not lose the window off-screen.
+    try {
+        $sx=0; $sy=0
+        if([int]::TryParse([string]$script:Settings.WindowX,[ref]$sx) -and [int]::TryParse([string]$script:Settings.WindowY,[ref]$sy)){
+            $vs=[System.Windows.Forms.SystemInformation]::VirtualScreen
+            if($sx -ge $vs.X -and $sy -ge $vs.Y -and $sx -lt ($vs.X+$vs.Width) -and $sy -lt ($vs.Y+$vs.Height)){
+                $f.StartPosition='Manual'
+                $f.DesktopLocation=New-Object System.Drawing.Point($sx,$sy)
+            }
+        }
+    } catch {}
+    $sgSaveWinPos={
+        # Skip maximized/minimized (Windows parks minimized windows at
+        # -32000 - saving that would lose the window).
+        try { if($f.WindowState -eq [System.Windows.Forms.FormWindowState]::Normal){
+            $script:Settings.WindowX=[string]$f.DesktopLocation.X
+            $script:Settings.WindowY=[string]$f.DesktopLocation.Y
+            try { [void](Save-Settings) } catch {}
+        } } catch {}
+    }
+    $f.Add_ResizeEnd($sgSaveWinPos)
+    $f.Add_FormClosed($sgSaveWinPos)
     [System.Windows.Forms.Application]::Run($f)
     if($preview.Image){$preview.Image.Dispose()}
     if($f.Tag -eq 'SETUP'){

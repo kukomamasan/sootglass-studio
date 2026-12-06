@@ -1,4 +1,4 @@
-﻿SOOTGLASS STUDIO (v0.3.62)
+﻿SOOTGLASS STUDIO (v0.3.66)
 ===========================
 Generate images with the open MOSS-Image model on your own computer - with
 one download, one window, and zero command line.
@@ -164,6 +164,42 @@ ____________________________________________________________________________
 
  GOOD TO KNOW
 ____________________________________________________________________________
+
+ - v0.3.66: THE RAM DISK RELEASE. Options > 'Scratch folder (RAM disk)...'
+   picks where the preview's step pictures are written while a render runs
+   - on a hard disk that is a seek every few steps, on a RAM disk it is
+   free. The same dialog can also keep a verified COPY of the model files
+   on the scratch disk: the engine then reads its ~15 GB from memory speed
+   instead of the disk, which cuts roughly 6-7 s off every image. The
+   files in models\ stay the source of truth - a stale copy is refreshed
+   once, a missing or no-longer-fitting copy falls back to the original,
+   and a failed copy never fails a render. Engine updates and model
+   downloads stay in the app's own tmp folder on purpose (a 16 GB ramdisk
+   once refused a 409 MB engine update). If the scratch folder does not
+   exist at render time, everything falls back to the app's own tmp.
+
+ - v0.3.65: THE TWO LINES ARE ONE AGAIN. The work had drifted into two
+   copies of the folder; this release merges them. From one line comes the
+   model-info cache and the PBKDF2-SHA256 envelopes (see v0.3.64 below);
+   from the other two new things:
+   - The main window comes back where you put it. The position is saved
+     while you drag and on close, and restored at start - but only when it
+     still sits on a connected screen, so a monitor that went away can
+     never park the window where you cannot reach it.
+   - A fresh Windows without the Microsoft Visual C++ runtime used to kill
+     the engine with a bare exit code (0xC0000135). Sootglass now names the
+     cause, checks for msvcp140.dll / vcruntime140.dll, and offers to
+     download the official redistributable (~25 MB, direct from
+     microsoft.com) and start its installer - with Windows' own permission
+     prompt, nothing silent.
+
+ - v0.3.64: NEW SAVED PROMPTS USE PBKDF2-SHA256. The v0.3.53 upgrade was
+   supposed to switch the key derivation from SHA-1 to SHA-256, but the
+   check that decides this used a 2-byte salt, and PBKDF2 refuses anything
+   under 8 bytes - so it always failed and every envelope silently fell
+   back to SHA-1. It now detects SHA-256 correctly and writes v3 envelopes.
+   Everything saved before this version is v2 and still opens: nothing to
+   migrate, and your existing history code keeps working.
 
  - v0.3.62: THE 8x FAST MODE IS BACK. It was hidden in v0.1.93 because the small
    draft was blown up by a plain resampler and looked bad. The fast modes now
