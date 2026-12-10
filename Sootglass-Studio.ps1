@@ -1,4 +1,5 @@
 ﻿# Sootglass Studio - portable hardware setup foundation
+# Dev note 2026-12-06: shot.ps1 (local capture tool) lives next to this script - never published. AV: Bitdefender.
 # Windows PowerShell 5.1 | All paths are resolved relative to this script.
 [CmdletBinding()]
 param([switch]$SetupOnly,[switch]$ReturnToGenerator,[switch]$SgHiddenConsole)
@@ -115,7 +116,7 @@ try {
 # any UI appears), so the password prompt and every window run without a
 # visible console. Startup problems still surface: a top-level try/catch
 # shows a message box and writes a log file.
-$script:AppVersion = '0.3.66'  # v0.3.66: the RAM disk release - the live preview's step pictures can go
+$script:AppVersion = '0.3.69'  # v0.3.69: fast batch - all images in ONE engine run, models stay loaded, live preview keeps streaming
 # to a scratch folder (Options > Scratch folder), and the engine can read the
 # model files from a verified copy on it, so the ~9 s model load per image
 # becomes a memory copy. Preview only for engine staging; model downloads
@@ -2320,10 +2321,24 @@ function Write-SgErrorLog([string]$Title,[string]$Body) {
 # on-disk file-size estimate (convrot/int8 conversion, skipped tensors and
 # LoRA patches change what really lands in VRAM). Oldest run logs are pruned
 # to keep the folder bounded.
-function Write-SgRunLog([string]$Stdout,[string]$Stderr,[string]$CommandLine='') {
+function Write-SgRunLog([string]$Stdout,[string]$Stderr,[string]$CommandLine='',[string[]]$RedactTerms=@()) {
     # v0.3.46: failures used to be SILENT (catch -> $null) - run logs stopped
     # appearing after 2026-11-26 20:25 with no trace, which blinded every
     # engine-args diagnosis after that. Failures now write an error log.
+    # v0.3.68 (user bug hunt 2026-12-10): the COMMAND LINE section carried the
+    # prompt and negative prompt VERBATIM - in plaintext on disk, whether or
+    # not the history code was set, while stdout/stderr and the error report
+    # already redacted the same texts. The exact prompt strings are replaced
+    # with '[prompt redacted]' in every section before the file is written;
+    # all other flags (models, size, steps, seed, sampler) stay readable for
+    # engine-args diagnosis.
+    foreach($rt in @($RedactTerms)){
+        if(-not [string]::IsNullOrEmpty($rt)){
+            try { $CommandLine=[string]$CommandLine.Replace([string]$rt,'[prompt redacted]') } catch {}
+            try { $Stdout=[string]$Stdout.Replace([string]$rt,'[prompt redacted]') } catch {}
+            try { $Stderr=[string]$Stderr.Replace([string]$rt,'[prompt redacted]') } catch {}
+        }
+    }
     $logDir = Join-Path $script:AppRoot 'logs'
     try {
         if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
@@ -3424,7 +3439,14 @@ function Get-SgEngineVersionOutput([string]$enginePath) {
         $psiV.CreateNoWindow=$true; $psiV.RedirectStandardOutput=$true; $psiV.RedirectStandardError=$true
         $pV=[System.Diagnostics.Process]::Start($psiV)
         $outV=$pV.StandardOutput.ReadToEndAsync(); $errV=$pV.StandardError.ReadToEndAsync()
-        if(-not $pV.WaitForExit(15000)){ try { $pV.Kill() } catch {}; try { $pV.WaitForExit(3000) } catch {} }
+        # v0.3.66 fix (engine-update log 20261206_223557): WaitForExit(int)
+        # RETURNS A BOOL - unvoided, it leaked into this function's output
+        # stream whenever the probe hit the timeout, and the caller then saw
+        # 'True' instead of the version banner (the update was recorded as
+        # 'Done. Engine now: True' and installed-build.txt stayed stale).
+        # The timeout also doubles 15s -> 30s: a fresh engine start can take
+        # 5-11 s and went over 15 s under the updater's own load.
+        if(-not $pV.WaitForExit(30000)){ try { $pV.Kill() } catch {}; try { [void]$pV.WaitForExit(3000) } catch {} }
         # v0.3.52 (audit HIGH): a Kill() (or a grandchild that inherited the
         # pipe handles) can leave the ReadToEndAsync tasks UNFINISHED forever -
         # reading .Result on them blocked the UI thread indefinitely. The
@@ -3437,7 +3459,7 @@ function Get-SgEngineVersionOutput([string]$enginePath) {
         $outV2=($outT+' '+$errT).Trim()
         try { $pV.Dispose() } catch {}
         if ([string]::IsNullOrWhiteSpace($outV2)) { return '' }
-        return $outV2
+        return [string]$outV2
     } catch { return '' }
 }
 function Test-SgZipDigest([string]$zipPath,$asset,[switch]$RequireDigest) {
@@ -3492,8 +3514,63 @@ function Get-SgEngineCacheInfo([string]$engineBin) {
 # (master-1148-58d1126). The updater shows that ONE name for a build
 # everywhere - the installed engine, the release list and the rollback
 # targets must not use different names for the same thing.
+function Get-SgEngineFeedCache {
+    # v0.3.66: disk cache for the updater's GitHub feed reads
+    # (config\engine-update-cache.json). Opening the update dialog used to
+    # make 1-2 synchronous api.github.com calls (0.9-1.3 s each, TLS
+    # handshake included) BEFORE the window could paint. The feed is now
+    # cached for 30 minutes: the first open pays the network, the rest are
+    # instant. Returns $null when the cache is missing or too old.
+    try {
+        $f=Join-Path $script:ConfigDir 'engine-update-cache.json'
+        if(Test-Path -LiteralPath $f -PathType Leaf){
+            $c=Get-Content -LiteralPath $f -Raw | ConvertFrom-Json
+            # v0.3.66 fix: PowerShell's [datetime]'...Z' cast CONVERTS to local
+            # time (a UTC write read back as local made the age -60 min on a
+            # UTC+1 machine and the cache never hit). Parse as an explicit
+            # offset instead - [datetimeoffset] keeps 'Z' at zero.
+            $age=[double]([datetimeoffset]::UtcNow - [datetimeoffset]::Parse([string]$c.SavedUtc)).TotalMinutes
+            if($age -ge 0 -and $age -lt 30){ return $c }
+        }
+    } catch {}
+    return $null
+}
+function Save-SgEngineFeedCache {
+    # Merges: existing cache entries are kept unless overwritten by the
+    # parameters. $Feed10 = the parsed releases array (10 newest),
+    # $Tags100 = plain tag-name strings for the commit->tag map.
+    param($Feed10,$Tags100)
+    try {
+        $f=Join-Path $script:ConfigDir 'engine-update-cache.json'
+        $p=$null
+        try { if(Test-Path -LiteralPath $f -PathType Leaf){ $p=Get-Content -LiteralPath $f -Raw | ConvertFrom-Json } } catch {}
+        if(-not $p){ $p=New-Object PSObject }
+        $out=@{ Version='1'; SavedUtc=(Get-Date).ToUniversalTime().ToString('o') }
+        if($p.PSObject.Properties['Feed10'] -and $p.Feed10){ $out.Feed10=@($p.Feed10) }
+        if($p.PSObject.Properties['Tags100'] -and $p.Tags100){ $out.Tags100=@($p.Tags100) }
+        if($Feed10){ $out.Feed10=@($Feed10) }
+        if($Tags100){ $out.Tags100=@($Tags100) }
+        New-Item -ItemType Directory -Path $script:ConfigDir -Force | Out-Null
+        Set-Content -LiteralPath $f -Value ($out | ConvertTo-Json -Depth 8 -Compress) -Encoding UTF8
+    } catch {}
+}
 function Get-SgEngineTagMap() {
     if($script:SgEngineTagMapDone){ return $script:SgEngineTagMap }
+    # v0.3.66: the 100-release tag map is derived from the disk cache when it
+    # is fresh - no api.github.com call at all.
+    $cachedMap=Get-SgEngineFeedCache
+    if($cachedMap -and @($cachedMap.Tags100).Count -gt 0){
+        $map=@{}
+        foreach($nm0 in @($cachedMap.Tags100)){
+            $sh0=Get-SgEngineCommitFromTag ([string]$nm0)
+            if($nm0 -and $sh0){ $map[$sh0.ToLowerInvariant()]=[string]$nm0 }
+        }
+        if($map.Count -gt 0){
+            $script:SgEngineTagMapDone=$true
+            $script:SgEngineTagMap=$map
+            return $map
+        }
+    }
     $script:SgEngineTagMapDone=$true
     $map=@{}
     try {
@@ -3510,6 +3587,8 @@ function Get-SgEngineTagMap() {
         }
     } catch { }
     $script:SgEngineTagMap=$map
+    # v0.3.66: remember the tag names on disk so the next dialog open is free
+    try { Save-SgEngineFeedCache -Tags100 @($rels | ForEach-Object { [string]$_.tag_name }) } catch {}
     return $map
 }
 function Get-SgEngineTagForCommit([string]$Sha,[hashtable]$Map) {
@@ -6620,17 +6699,49 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
         $enginePath=Join-Path $script:AppRoot 'bin\sd-cli.exe'
     }
     $engineBin=[System.IO.Path]::GetDirectoryName($enginePath)
-    $installedCommit=Get-SgEngineCommit $enginePath
+    # v0.3.67 (user report 2026-12-10: 'froze for nearly 30 s, could not move
+    # the window, thought it was broken'): the version probe (sd-cli --version)
+    # used to run SYNCHRONOUSLY here - before the window existed - with an up
+    # to 30 s timeout (v0.3.66 doubled 15 -> 30 s because a fresh engine start
+    # can be slow). A slow or hung probe froze everything for that whole time.
+    # The probe now starts here and runs WHILE the dialog builds and paints;
+    # a timer below applies the answer (version label, list markers, repair
+    # offer) once it arrives. Nothing below blocks on the engine.
+    # v0.3.67: the probe result MUST live in $script:-scoped variables. The
+    # answer is applied from a timer tick, and PS event handlers run in their
+    # own child scope - a plain write there is lost to every other handler
+    # (measured live with a scope test before touching this). The dialog
+    # already publishes state this way ($script:SgDlgRepair, $script:SgDlgModels).
+    $script:SgDlgInstalledCommit=''
+    $script:SgDlgInstalledTag=''
+    $probe=[pscustomobject]@{ Proc=$null; OutT=$null; ErrT=$null; StartedUtc=[DateTime]::UtcNow; Done=$false; TimedOut=$false }
+    try {
+        $psiP=New-Object System.Diagnostics.ProcessStartInfo
+        $psiP.FileName=$enginePath; $psiP.Arguments='--version'; $psiP.UseShellExecute=$false
+        $psiP.CreateNoWindow=$true; $psiP.RedirectStandardOutput=$true; $psiP.RedirectStandardError=$true
+        $probe.Proc=[System.Diagnostics.Process]::Start($psiP)
+        $probe.OutT=$probe.Proc.StandardOutput.ReadToEndAsync()
+        $probe.ErrT=$probe.Proc.StandardError.ReadToEndAsync()
+    } catch { $probe.Done=$true; $probe.TimedOut=$true }
     $stamp=Get-Date -Format 'yyyyMMdd_HHmmss'
     $log=New-Object System.Collections.ArrayList
     [void]$log.Add(('Engine update started '+(Get-Date -Format 'u')))
     [void]$log.Add(('Engine path: '+$enginePath))
-    [void]$log.Add(('Installed build: '+$(if($installedCommit){$installedCommit}else{'unknown'})))
+    [void]$log.Add('Installed build: checking (the version probe answers while the window opens)')
     # v0.3.5 BUGFIX: PowerShell 5.1's .NET HTTP stack intermittently receives
     # HTTP 504 from the GitHub API (legacy TLS/HTTP2 negotiation), while the
     # bundled curl.exe gets through. Try Invoke-RestMethod twice, then fall
     # back to curl.exe before declaring the feed unreadable.
     $rawReleases=$null
+    # v0.3.66: a fresh disk cache answers before the network is touched -
+    # the dialog paints with no api.github.com roundtrip at all.
+    $cachedFeed=Get-SgEngineFeedCache
+    if($cachedFeed -and @($cachedFeed.Feed10).Count -gt 0){
+        $rawReleases=@($cachedFeed.Feed10)
+        $sgFeedFromCache=$true
+        [void]$log.Add(('Release feed read from the disk cache (saved '+[string]$cachedFeed.SavedUtc+')'))
+    }
+    if(-not $rawReleases){
     foreach($att in @(1,2)){
         try {
             [System.Net.ServicePointManager]::SecurityProtocol=[System.Net.SecurityProtocolType]::Tls12
@@ -6670,7 +6781,13 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
             }
         } catch { [void]$log.Add(('curl.exe fallback failed: '+$_.Exception.Message)) }
     }
+    }
     $releases=@($rawReleases)
+    # v0.3.66: a FRESH network read refreshes the disk cache. A cache hit
+    # must NOT re-save (that would extend the TTL forever without network).
+    if(-not $sgFeedFromCache -and $releases.Count -gt 0){
+        try { Save-SgEngineFeedCache -Feed10 $releases } catch {}
+    }
     # Windows PowerShell 5.1 can deliver a JSON array as one nested array
     # object; unwrap it so $releases holds one PSCustomObject per release.
     if($releases.Count -ge 1 -and $releases[0] -isnot [pscustomobject] -and $releases[0] -is [System.Collections.IEnumerable]){
@@ -6693,8 +6810,8 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
     $latest=$releases[0]
     $latestTag=[string]$latest.tag_name
     [void]$log.Add(('Latest release: '+$latestTag))
-    $upToDate=($installedCommit -ne '' -and $latestTag -match [regex]::Escape($installedCommit))
-    if($upToDate){ [void]$log.Add('The installed engine matches the latest release (up to date) - the dialog also offers changelogs and backup restore') }
+    $script:SgDlgUpToDate=($script:SgDlgInstalledCommit -ne '' -and $latestTag -match [regex]::Escape($script:SgDlgInstalledCommit))
+    if($script:SgDlgUpToDate){ [void]$log.Add('The installed engine matches the latest release (up to date) - the dialog also offers changelogs and backup restore') }
     # Check the model sources at the same time (metadata only - no multi-GB
     # downloads): remote LFS size vs local file size per known source.
     $modelInfos=@(Get-SgModelUpdateInfo)
@@ -6737,21 +6854,16 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
         $rc0=[string](Get-SgEngineCommitFromTag ([string]$rel0.tag_name))
         if($rc0){ $tagMap[$rc0.ToLowerInvariant()]=[string]$rel0.tag_name }
     }
-    $installedTag=Get-SgEngineTagForCommit $installedCommit $tagMap
-    if(-not $installedTag){
-        # The installed build is older than the release list - read the last
-        # 100 release names once so it can be named the same way.
-        $apiMap=Get-SgEngineTagMap
-        foreach($k0 in @($apiMap.Keys)){ if(-not $tagMap.ContainsKey($k0)){ $tagMap[$k0]=[string]$apiMap[$k0] } }
-        $installedTag=Get-SgEngineTagForCommit $installedCommit $tagMap
-    }
-    if(-not $installedTag){ $installedTag=Get-SgInstalledBuildTag $engineBin $installedCommit }
-    $installedText=$(if($installedTag){$installedTag}elseif($installedCommit){[string]$installedCommit}else{'version could not be read'})
+    # v0.3.67: the tag lookup runs once the async probe has answered (see the
+    # timer near the end of this function). While the probe runs the panel
+    # says so - and the 100-release tag map (a possible network call) is only
+    # worth its round trip once there IS an installed commit to name.
+    $installedText='checking installed version...'
     $verPanel=New-Object System.Windows.Forms.Panel; $verPanel.Location=New-Object System.Drawing.Point(12,88); $verPanel.Size=New-Object System.Drawing.Size(690,46); $verPanel.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $g.Controls.Add($verPanel)
     $vin=New-Object System.Windows.Forms.Label; $vin.Text='INSTALLED'; $vin.Location=New-Object System.Drawing.Point(10,4); $vin.Size=New-Object System.Drawing.Size(340,15); $vin.Font=New-Object System.Drawing.Font('Segoe UI',8); $vin.ForeColor=[System.Drawing.Color]::FromArgb(110,124,148); $verPanel.Controls.Add($vin)
     $vinv=New-Object System.Windows.Forms.Label; $vinv.Text=$installedText; $vinv.Location=New-Object System.Drawing.Point(10,20); $vinv.Size=New-Object System.Drawing.Size(340,20); $vinv.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $verPanel.Controls.Add($vinv)
     $vla=New-Object System.Windows.Forms.Label; $vla.Text='LATEST RELEASE'; $vla.Location=New-Object System.Drawing.Point(370,4); $vla.Size=New-Object System.Drawing.Size(310,15); $vla.Font=New-Object System.Drawing.Font('Segoe UI',8); $vla.ForeColor=[System.Drawing.Color]::FromArgb(110,124,148); $verPanel.Controls.Add($vla)
-    $vlav=New-Object System.Windows.Forms.Label; $vlav.Text=($(if($upToDate){$latestTag+'   -  UP TO DATE'}else{$latestTag})); $vlav.Location=New-Object System.Drawing.Point(370,20); $vlav.Size=New-Object System.Drawing.Size(310,20); $vlav.ForeColor=($(if($upToDate){[System.Drawing.Color]::FromArgb(125,205,164)}else{[System.Drawing.Color]::FromArgb(125,205,164)})); if(-not $upToDate){$vlav.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245)}; $verPanel.Controls.Add($vlav)
+    $vlav=New-Object System.Windows.Forms.Label; $vlav.Text=($(if($script:SgDlgUpToDate){$latestTag+'   -  UP TO DATE'}else{$latestTag})); $vlav.Location=New-Object System.Drawing.Point(370,20); $vlav.Size=New-Object System.Drawing.Size(310,20); $vlav.ForeColor=($(if($script:SgDlgUpToDate){[System.Drawing.Color]::FromArgb(125,205,164)}else{[System.Drawing.Color]::FromArgb(125,205,164)})); if(-not $script:SgDlgUpToDate){$vlav.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245)}; $verPanel.Controls.Add($vlav)
     $listLabel=New-Object System.Windows.Forms.Label; $listLabel.Text='RECENT RELEASES - newest first (select one)'; $listLabel.Location=New-Object System.Drawing.Point(12,140); $listLabel.Size=New-Object System.Drawing.Size(330,20); $listLabel.ForeColor=$cMuted; $g.Controls.Add($listLabel)
     $releaseList=New-Object System.Windows.Forms.ListBox; $releaseList.Location=New-Object System.Drawing.Point(12,162); $releaseList.Size=New-Object System.Drawing.Size(330,176); $releaseList.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $releaseList.ForeColor=$cText; $releaseList.BorderStyle='FixedSingle'; $g.Controls.Add($releaseList)
     $notesLabel=New-Object System.Windows.Forms.Label; $notesLabel.Text='RELEASE NOTES / CHANGELOG'; $notesLabel.Location=New-Object System.Drawing.Point(356,140); $notesLabel.Size=New-Object System.Drawing.Size(330,20); $notesLabel.ForeColor=$cMuted; $g.Controls.Add($notesLabel)
@@ -6859,7 +6971,7 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
             if($rc){
                 $rcl=$rc.ToLowerInvariant()
                 $isLocalCopy=$localCaches.ContainsKey($rcl)
-                $isInstalled=($installedCommit -and ([string]$installedCommit).ToLowerInvariant() -eq $rcl)
+                $isInstalled=($script:SgDlgInstalledCommit -and ([string]$script:SgDlgInstalledCommit).ToLowerInvariant() -eq $rcl)
                 if($isInstalled -and $isLocalCopy){ $mark='   (installed, local)' }
                 elseif($isInstalled){ $mark='   (installed)' }
                 elseif($isLocalCopy){ $mark='   (local, offline)' }
@@ -6885,7 +6997,7 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
             # INSTALLED commit and this release (new features, fixes, and the
             # engine files that were added or removed).
             $relCommit=Get-SgEngineCommitFromTag ([string]$rel.tag_name)
-            $summary=Get-SgEngineChangeSummary $installedCommit $relCommit '' '' $installedTag ([string]$rel.tag_name)
+            $summary=Get-SgEngineChangeSummary $script:SgDlgInstalledCommit $relCommit '' '' $script:SgDlgInstalledTag ([string]$rel.tag_name)
             if(-not [string]::IsNullOrWhiteSpace($summary)){ $body=$summary }
             else { $body=('(This release was published without notes, and GitHub did not answer the change list.)'+"`r`n"+'Open the releases page in a browser to read it - the button below does that.') }
         }
@@ -6903,7 +7015,7 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
         }
         if($isLocalSel){
             $relLabelL=$(if([string]$rel.BuildTag){[string]$rel.BuildTag}else{Get-SgEngineTagForCommit ([string]$rel.Sha) $tagMap})
-            $sumL=Get-SgEngineChangeSummary ([string]$rel.Sha) $installedCommit ('Rolling back to this build gives up the following changes ('+$relLabelL+' -> '+$installedTag+')') 'CHANGES YOU WOULD GIVE UP' $relLabelL $installedTag
+            $sumL=Get-SgEngineChangeSummary ([string]$rel.Sha) $script:SgDlgInstalledCommit ('Rolling back to this build gives up the following changes ('+$relLabelL+' -> '+$script:SgDlgInstalledTag+')') 'CHANGES YOU WOULD GIVE UP' $relLabelL $script:SgDlgInstalledTag
             if(-not [string]::IsNullOrWhiteSpace($sumL)){
                 [void]$sb.Append("`r`n`r`n")
                 [void]$sb.Append($sumL)
@@ -7083,7 +7195,7 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
         # v0.3.50 visibility split: the NVIDIA-only toggle ALWAYS shows (it
         # scopes the primary download, relevant even on a fresh install);
         # the extra-variant checkboxes hide until an engine is installed.
-        $sgExtrasRelevant = ($installedCommit -ne '')
+        $sgExtrasRelevant = ($script:SgDlgInstalledCommit -ne '')
         # v0.3.5: NVIDIA-only option - an AMD ROCm engine can never run on an
         # NVIDIA card, so with this on the AMD packages are not even offered
         # (nothing downloads that the user has no reason to want). Default ON
@@ -7124,7 +7236,7 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
     }
     $modelsList.Visible=($script:SgDlgModels.Count -gt 0)
     $g.Controls.Add($modelsList)
-    $modelBackupCheck=New-Object System.Windows.Forms.CheckBox; $modelBackupCheck.Text='Back up the old model files first (renamed to <name>.old-<time> - instant; the newest 3 backups are kept)'; $modelBackupCheck.Location=New-Object System.Drawing.Point(12,590); $modelBackupCheck.Size=New-Object System.Drawing.Size(690,22); $modelBackupCheck.ForeColor=$cMuted; $modelBackupCheck.Visible=(($script:SgDlgModels.Count -gt 0) -and -not [string]::IsNullOrEmpty([string]$installedCommit)); $g.Controls.Add($modelBackupCheck)
+    $modelBackupCheck=New-Object System.Windows.Forms.CheckBox; $modelBackupCheck.Text='Back up the old model files first (renamed to <name>.old-<time> - instant; the newest 3 backups are kept)'; $modelBackupCheck.Location=New-Object System.Drawing.Point(12,590); $modelBackupCheck.Size=New-Object System.Drawing.Size(690,22); $modelBackupCheck.ForeColor=$cMuted; $modelBackupCheck.Visible=(($script:SgDlgModels.Count -gt 0) -and -not [string]::IsNullOrEmpty([string]$script:SgDlgInstalledCommit)); $g.Controls.Add($modelBackupCheck)
     # v0.3.50 (user): the backup checkbox must not be pre-checked blindly.
     # When Sootglass finds NO old model files (fresh install, or a precision
     # whose files were never downloaded) there is nothing to back up - the
@@ -7158,7 +7270,7 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
     # 'Download models only...' makes no sense before one is installed, so
     # the button stays hidden until an engine exists (it re-appears right
     # after an in-dialog engine install succeeded).
-    $modelsOnlyBtn=Add-Button $g 'Download models only...' 492 556 210 28; $modelsOnlyBtn.AccessibleName='Download only the selected precision model files'; $modelsOnlyBtn.Enabled=($script:SgDlgModels.Count -gt 0); $modelsOnlyBtn.Visible=(-not [string]::IsNullOrEmpty([string]$installedCommit))
+    $modelsOnlyBtn=Add-Button $g 'Download models only...' 492 556 210 28; $modelsOnlyBtn.AccessibleName='Download only the selected precision model files'; $modelsOnlyBtn.Enabled=($script:SgDlgModels.Count -gt 0); $modelsOnlyBtn.Visible=(-not [string]::IsNullOrEmpty([string]$script:SgDlgInstalledCommit))
     $tip.SetToolTip($modelsOnlyBtn,'Downloads only checked missing or updated model files.'+"`r`n"+'The installed engine runtime is never touched.')
     $modelsOnlyBtn.Add_Click({
         $selectedVariant=[string]$script:SgDlgVariant
@@ -7206,7 +7318,7 @@ Switching downloads only the files that are not already on disk and updates the 
             # 'Download models only...' button. And the pre-check follows the
             # old-files rule: checked only when a selected model has a local
             # file of this precision to back up.
-            $modelBackupCheck.Visible=(($script:SgDlgModels.Count -gt 0) -and -not [string]::IsNullOrEmpty([string]$installedCommit))
+            $modelBackupCheck.Visible=(($script:SgDlgModels.Count -gt 0) -and -not [string]::IsNullOrEmpty([string]$script:SgDlgInstalledCommit))
             $sgAnyOldModel=$false
             foreach($miB in @($script:SgDlgModels)){ try { if([int64]$miB.LocalSize -gt 0){ $sgAnyOldModel=$true; break } } catch {} }
             $modelBackupCheck.Checked=$sgAnyOldModel
@@ -7241,14 +7353,23 @@ $status.Text='Pick a release above to read its changelog. The engine is backed u
     $utip.SetToolTip($precHelp,'Explains the numeric precision choices (full 16-bit BF16 vs quantized'+"`r`n"+'q8/q4: speed and VRAM vs quality).')
     $utip.SetToolTip($installBtn,'Download the selected release and install it. Only engine files are touched'+"`r`n"+'- your models, prompts, outputs and settings stay.')
     $utip.SetToolTip($pageBtn,'Open the releases page in your browser.')
-    $utip.SetToolTip($repairBtn,'Verify the installed engine files and re-download anything damaged or missing.'); $repairBtn.FlatStyle='Flat'; $repairBtn.BackColor=[System.Drawing.Color]::FromArgb(39,51,69); $repairBtn.ForeColor=$cText; $repairBtn.Visible=($null -ne $script:SgDlgRepair -and [string]$script:SgDlgRepair.Commit -eq [string]$installedCommit); $g.Controls.Add($repairBtn)
-    if($script:SgDlgRepair){
-        $repInfo=$script:SgDlgRepair
-        if([string]$repInfo.Commit -eq [string]$installedCommit){
-            $status.Text=('SMART REPAIR AVAILABLE: '+$repInfo.Missing.Count+' engine file(s) missing ('+(($repInfo.Missing | Select-Object -First 3) -join ', ')+$(if($repInfo.Missing.Count -gt 3){', ...'}else{''})+') and the local cache zip for build '+$repInfo.Commit+' has them. Use Repair files... - no download needed.')
-        } else {
-            $status.Text=('Some engine file(s) are missing, but the local cache zip is for build '+$repInfo.Commit+' while build '+$installedCommit+' is installed - repairing from it would mix versions, so Repair files... is hidden. Use Download and install... instead.')
-        }
+    $utip.SetToolTip($repairBtn,'Verify the installed engine files and re-download anything damaged or missing.'); $repairBtn.FlatStyle='Flat'; $repairBtn.BackColor=[System.Drawing.Color]::FromArgb(39,51,69); $repairBtn.ForeColor=$cText; $repairBtn.Visible=$false; $g.Controls.Add($repairBtn)
+    # v0.3.67: the smart-repair verdict NAMES the installed build, so both the
+    # button visibility and the status message are decided when the async
+    # version probe answers (the $applyRepairStatus block is called from
+    # there). Until then the neutral help text stays.
+    $applyRepairStatus={
+        try {
+            $repairBtn.Visible=($null -ne $script:SgDlgRepair -and [string]$script:SgDlgRepair.Commit -eq [string]$script:SgDlgInstalledCommit)
+            if($script:SgDlgRepair){
+                $repInfo=$script:SgDlgRepair
+                if([string]$repInfo.Commit -eq [string]$script:SgDlgInstalledCommit){
+                    $status.Text=('SMART REPAIR AVAILABLE: '+$repInfo.Missing.Count+' engine file(s) missing ('+(($repInfo.Missing | Select-Object -First 3) -join ', ')+$(if($repInfo.Missing.Count -gt 3){', ...'}else{''})+') and the local cache zip for build '+$repInfo.Commit+' has them. Use Repair files... - no download needed.')
+                } else {
+                    $status.Text=('Some engine file(s) are missing, but the local cache zip is for build '+$repInfo.Commit+' while build '+$script:SgDlgInstalledCommit+' is installed - repairing from it would mix versions, so Repair files... is hidden. Use Download and install... instead.')
+                }
+            }
+        } catch {}
     }
     $pageBtn.Add_Click({ try { Start-Process 'https://github.com/leejet/stable-diffusion.cpp/releases' } catch { [System.Windows.Forms.MessageBox]::Show($g,'The releases page could not be opened. Visit github.com/leejet/stable-diffusion.cpp and open Releases.','Engine update')|Out-Null } })
     $copyUpdateBtn.Add_Click({
@@ -7349,8 +7470,8 @@ $status.Text='Pick a release above to read its changelog. The engine is backed u
         # v0.3.46: remember what was installed BEFORE this run - the panel
         # refresh below overwrites those variables, and the closing message
         # must still name the PREVIOUS build.
-        $prevInstalledTag=$installedTag
-        $prevInstalledCommit=$installedCommit
+        $prevInstalledTag=$script:SgDlgInstalledTag
+        $prevInstalledCommit=$script:SgDlgInstalledCommit
         if($releaseList.SelectedIndex -lt 0){ [System.Windows.Forms.MessageBox]::Show($g,'Select a release first.','Engine update')|Out-Null; return }
         $rel=$listEntries[$releaseList.SelectedIndex]; $relTag=[string]$rel.tag_name
         $isLocalEntry=($null -ne $rel.PSObject.Properties['LocalOnly'])
@@ -7638,10 +7759,10 @@ $status.Text='Pick a release above to read its changelog. The engine is backed u
         # no model update is selected, installing would just re-download the
         # same files (user: do not waste time and bandwidth by accident). Ask
         # for a deliberate confirmation instead, with the download size shown.
-        if($upToDate -and $modelPlan.Count -eq 0){
+        if($script:SgDlgUpToDate -and $modelPlan.Count -eq 0){
             $extrasNote=''
             if(@($plan | Where-Object { -not $_.IsPrimary }).Count -gt 0){ $extrasNote=' Only the extra engine variants would be newly installed; the main engine files would be downloaded again.' }
-            $dupName=$(if($installedTag){$installedTag}else{$installedCommit})
+            $dupName=$(if($script:SgDlgInstalledTag){$script:SgDlgInstalledTag}else{$script:SgDlgInstalledCommit})
             $dupQuestion=$(if($useLocal){'Reinstall it from the local copy (no download)?'}else{('Download about '+[math]::Round($totalDl/1MB)+' MB again anyway?')})
             $dupText=('Everything is already up to date (engine '+$dupName+' is in release '+$relTag+').'+$extrasNote+"`r`n`r`n"+$dupQuestion)
             $dupAnswer=[System.Windows.Forms.MessageBox]::Show($g,$dupText,'Already up to date',[System.Windows.Forms.MessageBoxButtons]::YesNo,[System.Windows.Forms.MessageBoxIcon]::Question)
@@ -8214,18 +8335,21 @@ $status.Text='Pick a release above to read its changelog. The engine is backed u
             $switchHint=''
             if(@($plan | Where-Object { -not $_.IsPrimary }).Count -gt 0){ $switchHint="`r`n`r`nExtra engines are switchable at any time: Hardware / Setup -> pick the matching backend -> Save (the engine switches automatically)." }
             $sameNote=''
-            if($newCommit -and $installedCommit -and ($newCommit -eq $installedCommit)){
+            if($newCommit -and $script:SgDlgInstalledCommit -and ($newCommit -eq $script:SgDlgInstalledCommit)){
                 $sameNote="`r`nNote: this is the same commit as before - you reinstalled the current version (useful as a repair)."
                 [void]$log.Add('Note: the installed commit is unchanged (reinstall)')
             }
             $status.Text=('Done. Engine now: '+$(if($newTag){$newTag}elseif($newCommit){[string]$newCommit}else{$newOut})+'   -   details in logs\engine-update-'+$stamp+'.txt')
             # v0.3.46: the installed build changed - the panel and the list
             # markers must show the new state, not the one from before.
-            $installedCommit=$newCommit
-            if($newTag){ $installedTag=$newTag }
-            $upToDate=($installedCommit -ne '' -and $latestTag -match [regex]::Escape($installedCommit))
-            try { $vinv.Text=$(if($installedTag){$installedTag}elseif($installedCommit){[string]$installedCommit}else{'version could not be read'}) } catch {}
-            try { $vlav.Text=$(if($upToDate){$latestTag+'   -  UP TO DATE'}else{$latestTag}); if(-not $upToDate){ $vlav.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245) } } catch {}
+            # v0.3.67: the new build is published in the same $script: state
+            # the async probe uses - a plain write here would be handler-local
+            # and invisible to other handlers (scope rules measured live).
+            $script:SgDlgInstalledCommit=$newCommit
+            if($newTag){ $script:SgDlgInstalledTag=$newTag }
+            $script:SgDlgUpToDate=($script:SgDlgInstalledCommit -ne '' -and $latestTag -match [regex]::Escape($script:SgDlgInstalledCommit))
+            try { $vinv.Text=$(if($script:SgDlgInstalledTag){$script:SgDlgInstalledTag}elseif($script:SgDlgInstalledCommit){[string]$script:SgDlgInstalledCommit}else{'version could not be read'}) } catch {}
+            try { $vlav.Text=$(if($script:SgDlgUpToDate){$latestTag+'   -  UP TO DATE'}else{$latestTag}); if(-not $script:SgDlgUpToDate){ $vlav.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245) } } catch {}
             try { & $fillReleaseList } catch {}
             [System.Windows.Forms.MessageBox]::Show($g,("The update was completed.`r`n`r`nEngine - previous: {0}, now: {1}{2}{3}{4}{5}`r`n`r`nIf anything behaves strangely, you can restore the previous engine files from the compressed backup:`r`n{6}" -f $(if($prevInstalledTag){$prevInstalledTag}elseif($prevInstalledCommit){[string]$prevInstalledCommit}else{'unknown'}),$(if($newTag){$newTag}elseif($newCommit){[string]$newCommit}else{$newOut}),$sameNote,$extraLines,$modelLines,$switchHint,$backupZip),'Engine & models updated',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null
         } catch {
@@ -8309,7 +8433,7 @@ $status.Text='Pick a release above to read its changelog. The engine is backed u
             # v0.3.50: sizing is unlocked again only after the install ends
             # (this finally also runs on cancel and failure).
             try { $g.FormBorderStyle='Sizable'; $g.MinimumSize=New-Object System.Drawing.Size(770,748); $g.MaximumSize=New-Object System.Drawing.Size(16384,768) } catch {}
-            $restoreBtn.Enabled=$true; $repairBtn.Enabled=($null -ne $script:SgDlgRepair -and [string]$script:SgDlgRepair.Commit -eq [string]$installedCommit); $releaseList.Enabled=$true; $variant.Enabled=$true; $modelBackupCheck.Enabled=$true; $modelsOnlyBtn.Enabled=($script:SgDlgModels.Count -gt 0); $modelsOnlyBtn.Visible=$true; $modelBackupCheck.Visible=($script:SgDlgModels.Count -gt 0); $precCombo.Enabled=$true; $modelsList.Enabled=$true
+            $restoreBtn.Enabled=$true; $repairBtn.Enabled=($null -ne $script:SgDlgRepair -and [string]$script:SgDlgRepair.Commit -eq [string]$script:SgDlgInstalledCommit); $releaseList.Enabled=$true; $variant.Enabled=$true; $modelBackupCheck.Enabled=$true; $modelsOnlyBtn.Enabled=($script:SgDlgModels.Count -gt 0); $modelsOnlyBtn.Visible=$true; $modelBackupCheck.Visible=($script:SgDlgModels.Count -gt 0); $precCombo.Enabled=$true; $modelsList.Enabled=$true
             foreach($kX in @($script:SgDlgConcrete)){ $cbX=$script:SgDlgExtras[$kX]; if($cbX){ $cbX.Enabled=$true } }
             try { $logDir=Join-Path $script:AppRoot 'logs'; if(-not(Test-Path -LiteralPath $logDir)){New-Item -ItemType Directory -Path $logDir -Force|Out-Null}; ($log -join "`r`n") | Set-Content -LiteralPath (Join-Path $logDir ('engine-update-'+$stamp+'.txt')) -Encoding UTF8 } catch {}
             Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
@@ -8338,8 +8462,77 @@ $status.Text='Pick a release above to read its changelog. The engine is backed u
             $repairBtn.Left = $sgW - 12 - $repairBtn.Width
         } catch {}
     })
+    # v0.3.67: apply the async version probe's answer. This runs from a 200 ms
+    # timer AFTER the dialog is visible, so the window NEVER freezes - the
+    # tick only does non-blocking property reads (HasExited / IsCompleted).
+    # Everything that names the installed build is refreshed here: the version
+    # panel, the UP TO DATE state, the (installed) list markers, the
+    # changelog summary, the extra-variant visibility, the model options and
+    # the smart-repair offer.
+    $applyInstalledVersion={
+        try {
+            $textP=''
+            if(-not $probe.TimedOut -and $null -ne $probe.OutT -and $probe.OutT.IsCompleted -and $null -ne $probe.ErrT -and $probe.ErrT.IsCompleted){
+                $textP=([string]$probe.OutT.Result+' '+[string]$probe.ErrT.Result).Trim()
+            }
+            $commitP=''
+            if($textP -match 'commit\s+([0-9a-fA-F]{6,40})'){ $commitP=$Matches[1].ToLowerInvariant() }
+            $script:SgDlgInstalledCommit=$commitP
+            $tagP=Get-SgEngineTagForCommit $commitP $tagMap
+            if(-not $tagP -and $commitP){
+                # The installed build is older than the release list - read
+                # the last 100 release names once so it can be named the same way.
+                $apiMap=Get-SgEngineTagMap
+                foreach($k0 in @($apiMap.Keys)){ if(-not $tagMap.ContainsKey($k0)){ $tagMap[$k0]=[string]$apiMap[$k0] } }
+                $tagP=Get-SgEngineTagForCommit $commitP $tagMap
+            }
+            if(-not $tagP){ $tagP=Get-SgInstalledBuildTag $engineBin $commitP }
+            $script:SgDlgInstalledTag=$tagP
+            $installedText=$(if($tagP){$tagP}elseif($commitP){[string]$commitP}else{'version could not be read'})
+            $script:SgDlgUpToDate=($commitP -ne '' -and $latestTag -match [regex]::Escape($commitP))
+            $probeSec=[math]::Round((([DateTime]::UtcNow)-$probe.StartedUtc).TotalSeconds,1)
+            if($commitP){ [void]$log.Add(('Installed build: '+$commitP+' (probe answered in '+$probeSec+' s)')) }
+            else { $probeWhy=$(if($probe.TimedOut){'timeout'}else{'no output'}); [void]$log.Add(('Installed build: not readable ('+$probeWhy+' after '+$probeSec+' s)')) }
+            if($script:SgDlgUpToDate){ [void]$log.Add('The installed engine matches the latest release (up to date) - the dialog also offers changelogs and backup restore') }
+            try { $vinv.Text=$installedText } catch {}
+            try { $vlav.Text=$(if($script:SgDlgUpToDate){$latestTag+'   -  UP TO DATE'}else{$latestTag}); if(-not $script:SgDlgUpToDate){ $vlav.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245) } } catch {}
+            & $fillReleaseList   # refreshes the (installed) markers, keeps the selection
+            & $showNotes         # changelog for the (possibly new) selection
+            & $syncVariantCombo  # the extra-variant checkboxes show once an engine exists
+            try { $modelBackupCheck.Visible=(($script:SgDlgModels.Count -gt 0) -and -not [string]::IsNullOrEmpty([string]$script:SgDlgInstalledCommit)) } catch {}
+            try { $modelsOnlyBtn.Visible=(-not [string]::IsNullOrEmpty([string]$script:SgDlgInstalledCommit)) } catch {}
+            & $applyRepairStatus
+        } catch {
+            try { [void]$log.Add(('ERROR applying the version probe result: '+$_)) } catch {}
+        }
+    }
+    $probeTimer=New-Object System.Windows.Forms.Timer
+    $probeTimer.Interval=200
+    $probeTimer.Add_Tick({
+        try {
+            if($probe.Done){ $probeTimer.Stop(); return }
+            $procP=$probe.Proc
+            $elapsedMs=[int]((([DateTime]::UtcNow)-$probe.StartedUtc).TotalMilliseconds)
+            $outputsDone=($null -ne $probe.OutT -and $probe.OutT.IsCompleted -and $null -ne $probe.ErrT -and $probe.ErrT.IsCompleted)
+            if($procP -and $procP.HasExited -and $outputsDone){
+                $probe.Done=$true; $probeTimer.Stop()
+                & $applyInstalledVersion
+            } elseif($elapsedMs -gt 30000){
+                # Same budget the synchronous probe had (30 s) - but the
+                # window moved and painted the whole time, and the only cost
+                # of the timeout now is 'version could not be read'.
+                $probe.Done=$true; $probe.TimedOut=$true; $probeTimer.Stop()
+                try { $procP.Kill() } catch {}
+                & $applyInstalledVersion
+            }
+        } catch { try { $probeTimer.Stop() } catch {} }
+    })
+    if($probe.Done){ & $applyInstalledVersion } else { $probeTimer.Start() }
     Enable-SgKeyToggle $g 0x55  # v0.3.57: Ctrl+U closes too
     [void]$g.ShowDialog($Owner)
+    try { $probeTimer.Stop() } catch {}
+    try { if($probe.Proc -and -not $probe.Proc.HasExited){ try { $probe.Proc.Kill() } catch {} } } catch {}
+    try { $probe.Proc.Dispose() } catch {}
     $g.Dispose()
 }
 function Start-SgCaptureReaders($Process,$Capture) {
@@ -8432,7 +8625,7 @@ function Show-GeneratorWindow {
         # Circular = tileable output padding. SamplerRng = sampler RNG mode.
         # MaxVram = per-device VRAM budget in GiB. EagerLoad / DisablePrefetch
         # = loading behaviour experiments.
-        Guidance = ''; Circular = 'off'; SamplerRng = ''; MaxVram = ''; EagerLoad = '0'; DisablePrefetch = '0'
+        Guidance = ''; Circular = 'off'; SamplerRng = ''; MaxVram = ''; EagerLoad = '0'; DisablePrefetch = '0'; FastBatch = '0'
         # v0.3.62: the main window's position. Saved while you drag and on
         # close, restored at start - a fresh start no longer drops the
         # window in the middle of the screen. Blank = centre (first run).
@@ -9693,9 +9886,18 @@ Add-WrapLabel $tabBatch ('OFF (default): every image of the run gets the next se
         $eagerCheck.Checked = ([string]$script:Settings.EagerLoad -eq '1')
         $prefCheck=Add-Check $tabTune 'Disable weight prefetch (troubleshooting)' 12 196 576
         $prefCheck.Checked = ([string]$script:Settings.DisablePrefetch -eq '1')
-        Add-WrapLabel $tabTune 'These are experiments: benchmark before/after in Benchmarks to see what each change is worth on this computer. Invalid numbers are ignored (the flag is simply omitted).' 12 226 576 44 | Out-Null
+        # v0.3.69 (user: 'when making batch, we can't see preview if the engine is set to not
+        # throw away the models after each generation' - 'it only outputs all the files in one
+        # go'): the ONE-run batch mode with the models kept loaded. The preview STREAMS from
+        # the engine regardless of the deferred saves, so it can work here too.
+        $fastBatchCheck=Add-Check $tabTune 'Fast batch - all images in ONE engine run (models stay loaded)' 12 226 576
+        $fastBatchCheck.Checked = ([string]$script:Settings.FastBatch -eq '1')
+        Add-WrapLabel $tabTune 'These are experiments: benchmark before/after in Benchmarks to see what each change is worth on this computer. Invalid numbers are ignored (the flag is simply omitted).' 12 256 576 44 | Out-Null
         $dlgTip.SetToolTip($eagerCheck,'Engine flag --eager-load: faster first image, slower start.')
         $dlgTip.SetToolTip($prefCheck,'Engine flag --disable-prefetch.')
+        # v0.3.69: fast-batch tooltip - honest about the trade-offs (each
+        # line stays under the 100-char tooltip-segment limit).
+        $dlgTip.SetToolTip($fastBatchCheck,'Renders a multi-image batch as ONE engine run: the models load once' + "`r`n" + 'and stay in memory (each image no longer pays the model load). The live' + "`r`n" + 'preview keeps working during the run. The trade-off: images are written' + "`r`n" + 'when the whole batch is done, Skip is unavailable, and Cancel discards' + "`r`n" + 'the whole batch. Two-pass layouts and same-seed-for-every-image run per image.')
         # ---------------- buttons --------------------------------------------
         $negOk=Add-Button $g 'Save' 424 518 96 32
         $negOk.AccessibleName='Save generation options'; $negOk.TabIndex=1
@@ -9739,6 +9941,7 @@ Add-WrapLabel $tabBatch ('OFF (default): every image of the run gets the next se
             if([double]::TryParse(([string]$vramBox.Text).Trim(),[System.Globalization.NumberStyles]::Float,[System.Globalization.CultureInfo]::InvariantCulture,[ref]$vi) -and $vi -ge 0 -and -not [double]::IsInfinity($vi) -and -not [double]::IsNaN($vi)){ $script:Settings.MaxVram=(ConvertFrom-SgDouble $vi) }else{ $script:Settings.MaxVram='' }
             $script:Settings.EagerLoad= if($eagerCheck.Checked){'1'}else{'0'}
             $script:Settings.DisablePrefetch= if($prefCheck.Checked){'1'}else{'0'}
+            $script:Settings.FastBatch= if($fastBatchCheck.Checked){'1'}else{'0'}
             # PERSIST IMMEDIATELY (v0.1.89): Options changes used to be written
             # to disk only at the NEXT generate - deleting the negative prompt
             # and restarting Sootglass brought the old text back (user report), and
@@ -11120,25 +11323,68 @@ function Get-SgScratchDir {
 function Show-SgScratchDialog {
     # v0.3.66: 'Options > Scratch folder (RAM disk)...' - pick where the
     # live preview's step pictures go. Blank = the app's own tmp.
+    # v0.3.66 (user: 'its always overlapping things - where do you get your
+    # measurements from?'): from REAL measurement now. Every text block is
+    # sized with TextRenderer.MeasureText at exactly the width it renders
+    # at, and the dialog is stacked top-down from those measured heights -
+    # nothing is placed by guessed pixel arithmetic any more, so the layout
+    # holds on every font size and DPI setting.
     $d=New-Object System.Windows.Forms.Form
-    $d.Text='Scratch folder (RAM disk)'; $d.ClientSize=New-Object System.Drawing.Size(520,258)
+    $d.Text='Scratch folder (RAM disk)'
     $d.Font=New-Object System.Drawing.Font('Segoe UI',9); $d.BackColor=[System.Drawing.Color]::FromArgb(18,22,31); $d.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245)
     $d.StartPosition='CenterParent'; $d.FormBorderStyle='FixedDialog'; $d.MaximizeBox=$false; $d.MinimizeBox=$false
-    $info=New-Object System.Windows.Forms.Label
-    $info.Text=('While a render runs, the live preview writes a small picture every few steps.'+"`r`n"+'A RAM disk takes that churn without touching the render - on a hard disk it is seeks in the middle of the job.'+"`r`n"+"`r`n"+'Engine updates and model downloads ALWAYS stay in the app''s own tmp folder, whatever you pick here. If the folder below does not exist when a render starts (a RAM disk that is not mounted yet), the preview falls back to the app''s own tmp for that run.')
-    $info.Location=New-Object System.Drawing.Point(12,10); $info.Size=New-Object System.Drawing.Size(496,72); $d.Controls.Add($info)
+    $w=524; $pad=12; $tw=($w-2*$pad)
+    $L=@{ Y=0 }
+    $addText={
+        # one measured text block: the label's height is the REAL rendered
+        # height of its text at the dialog's width, not a guess
+        param([string]$text,[System.Drawing.Color]$fore)
+        $lbl=New-Object System.Windows.Forms.Label
+        $lbl.Text=$text; $lbl.ForeColor=$fore
+        $h=[System.Windows.Forms.TextRenderer]::MeasureText($text,$d.Font,[System.Drawing.Size]::new($tw,10000),[System.Windows.Forms.TextFormatFlags]::WordBreak).Height
+        $lbl.Location=New-Object System.Drawing.Point($pad,$L.Y)
+        $lbl.Size=New-Object System.Drawing.Size($tw,($h+2))
+        $d.Controls.Add($lbl)
+        $L.Y=$L.Y+$h+8
+        return $lbl
+    }
+    $cMuted=[System.Drawing.Color]::FromArgb(145,161,185)
+    $cGood=[System.Drawing.Color]::FromArgb(150,200,150)
+    $cBtn=[System.Drawing.Color]::FromArgb(39,51,69)
+    [void](& $addText ('While a render runs, the live preview writes a small picture every few steps - on a RAM disk that is free, on a hard disk it is seeks in the middle of the job. Engine updates and model downloads ALWAYS stay in the app''s own tmp folder.') $cMuted)
     $mcCheck=New-Object System.Windows.Forms.CheckBox
-    $mcCheck.Text='Also keep a copy of the model files here (faster start of every render)'
-    $mcCheck.Location=New-Object System.Drawing.Point(12,88); $mcCheck.Size=New-Object System.Drawing.Size(496,20)
+    $mcCheck.Text='Also keep the model files here (faster renders)'
+    $mcCheck.Location=New-Object System.Drawing.Point($pad,$L.Y); $mcCheck.Size=New-Object System.Drawing.Size($tw,22)
     $mcCheck.Checked=([string]$script:Settings.ModelCache -eq '1'); $d.Controls.Add($mcCheck)
-    $mcNote=New-Object System.Windows.Forms.Label; $mcNote.Location=New-Object System.Drawing.Point(12,108); $mcNote.Size=New-Object System.Drawing.Size(496,32); $mcNote.ForeColor=[System.Drawing.Color]::FromArgb(150,200,150)
-    $mcCheck.Add_Click({
-        if($mcCheck.Checked){ $mcNote.Text='The current model set needs about 16 GB here - the first render copies it once, and a stale copy is refreshed automatically.' }
-        else { $mcNote.Text='' }
+    $L.Y=$L.Y+26
+    # the two status notes reserve the height of their LONGEST possible text,
+    # measured up front - a text change at runtime can then never overlap
+    $mcTextFull='The current model set needs about 16 GB here - the first render copies it once, and a stale copy is refreshed automatically.'
+    $mcH=[System.Windows.Forms.TextRenderer]::MeasureText($mcTextFull,$d.Font,[System.Drawing.Size]::new($tw,10000),[System.Windows.Forms.TextFormatFlags]::WordBreak).Height
+    $mcNote=New-Object System.Windows.Forms.Label; $mcNote.ForeColor=$cGood
+    $mcNote.Location=New-Object System.Drawing.Point($pad,$L.Y); $mcNote.Size=New-Object System.Drawing.Size($tw,($mcH+2)); $d.Controls.Add($mcNote)
+    if($mcCheck.Checked){ $mcNote.Text=$mcTextFull }
+    # CheckedChanged, not Click: the note follows the state even when the
+    # state is set programmatically (e.g. settings restored before open).
+    $mcCheck.Add_CheckedChanged({ if($mcCheck.Checked){ $mcNote.Text=$mcTextFull } else { $mcNote.Text='' } })
+    $L.Y=$L.Y+$mcH+10
+    $lbl=New-Object System.Windows.Forms.Label; $lbl.Text='Scratch folder:'; $lbl.AutoSize=$true; $lbl.Location=New-Object System.Drawing.Point($pad,$L.Y); $d.Controls.Add($lbl)
+    $L.Y=$L.Y+20
+    $box=New-Object System.Windows.Forms.TextBox; $box.Location=New-Object System.Drawing.Point($pad,$L.Y); $box.Size=New-Object System.Drawing.Size(($tw-108),23); $box.Text=[string]$script:Settings.ScratchDir; $d.Controls.Add($box)
+    $browse=New-Object System.Windows.Forms.Button; $browse.Text='Browse...'; $browse.Location=New-Object System.Drawing.Point(($w-$pad-100),$L.Y); $browse.Size=New-Object System.Drawing.Size(100,23); $browse.FlatStyle='Flat'; $browse.BackColor=$cBtn; $d.Controls.Add($browse)
+    $browse.Add_Click({
+        $fb=New-Object System.Windows.Forms.FolderBrowserDialog
+        $fb.Description='Pick the scratch folder (a RAM disk such as X:\TEMP)'
+        if($box.Text.Trim() -and (Test-Path -LiteralPath $box.Text.Trim())){ $fb.SelectedPath=$box.Text.Trim() }
+        if($fb.ShowDialog($d) -eq [System.Windows.Forms.DialogResult]::OK){ $box.Text=$fb.SelectedPath }
     })
-    $lbl=New-Object System.Windows.Forms.Label; $lbl.Text='Scratch folder:'; $lbl.Location=New-Object System.Drawing.Point(12,146); $lbl.AutoSize=$true; $d.Controls.Add($lbl)
-    $box=New-Object System.Windows.Forms.TextBox; $box.Location=New-Object System.Drawing.Point(12,166); $box.Size=New-Object System.Drawing.Size(386,23); $box.Text=[string]$script:Settings.ScratchDir; $d.Controls.Add($box)
-    $note=New-Object System.Windows.Forms.Label; $note.Location=New-Object System.Drawing.Point(12,194); $note.Size=New-Object System.Drawing.Size(496,20); $note.ForeColor=[System.Drawing.Color]::FromArgb(150,200,150); $d.Controls.Add($note)
+    $L.Y=$L.Y+23+8
+    # the folder note: same reserved-height trick, measured for the longest
+    # of its three possible texts
+    $noteLong='Does not exist yet - fine for a RAM disk that mounts later; the app falls back until then.'
+    $noteH=[System.Windows.Forms.TextRenderer]::MeasureText($noteLong,$d.Font,[System.Drawing.Size]::new($tw,10000),[System.Windows.Forms.TextFormatFlags]::WordBreak).Height
+    $note=New-Object System.Windows.Forms.Label; $note.ForeColor=$cGood
+    $note.Location=New-Object System.Drawing.Point($pad,$L.Y); $note.Size=New-Object System.Drawing.Size($tw,($noteH+2)); $d.Controls.Add($note)
     $sgUpdateScratchNote={
         $t=$box.Text.Trim()
         if(-not $t){ $note.Text='Empty = the app''s own tmp folder (the default).' }
@@ -11147,18 +11393,14 @@ function Show-SgScratchDialog {
             try { $drv=New-Object System.IO.DriveInfo(([System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($t)))); if($drv.IsReady){ $free=$drv.AvailableFreeSpace/1GB; $drvName=$drv.Name } } catch {}
             $note.Text=('Exists'+$(if($free -gt 0){(' - '+[math]::Round($free,1)+' GB free on '+$drvName)}else{''}))
         }
-        else { $note.Text='Does not exist yet - fine for a RAM disk that mounts later; the app falls back until then.' }
+        else { $note.Text=$noteLong }
     }
     $box.Add_TextChanged($sgUpdateScratchNote)
-    $browse=New-Object System.Windows.Forms.Button; $browse.Text='Browse...'; $browse.Location=New-Object System.Drawing.Point(408,111); $browse.Size=New-Object System.Drawing.Size(100,25); $browse.FlatStyle='Flat'; $browse.BackColor=[System.Drawing.Color]::FromArgb(39,51,69); $d.Controls.Add($browse)
-    $browse.Add_Click({
-        $fb=New-Object System.Windows.Forms.FolderBrowserDialog
-        $fb.Description='Pick the scratch folder (a RAM disk such as X:\TEMP)'
-        if($box.Text.Trim() -and (Test-Path -LiteralPath $box.Text.Trim())){ $fb.SelectedPath=$box.Text.Trim() }
-        if($fb.ShowDialog($d) -eq [System.Windows.Forms.DialogResult]::OK){ $box.Text=$fb.SelectedPath }
-    })
-    $ok=New-Object System.Windows.Forms.Button; $ok.Text='OK'; $ok.Location=New-Object System.Drawing.Point(322,222); $ok.Size=New-Object System.Drawing.Size(88,26); $ok.FlatStyle='Flat'; $ok.BackColor=[System.Drawing.Color]::FromArgb(39,51,69); $d.AcceptButton=$ok; $d.Controls.Add($ok)
-    $cancel=New-Object System.Windows.Forms.Button; $cancel.Text='Cancel'; $cancel.Location=New-Object System.Drawing.Point(420,222); $cancel.Size=New-Object System.Drawing.Size(88,26); $cancel.FlatStyle='Flat'; $cancel.BackColor=[System.Drawing.Color]::FromArgb(39,51,69); $d.CancelButton=$cancel; $d.Controls.Add($cancel)
+    $L.Y=$L.Y+$noteH+12
+    $ok=New-Object System.Windows.Forms.Button; $ok.Text='OK'; $ok.Location=New-Object System.Drawing.Point(($w-$pad-188),$L.Y); $ok.Size=New-Object System.Drawing.Size(90,26); $ok.FlatStyle='Flat'; $ok.BackColor=$cBtn; $d.AcceptButton=$ok; $d.Controls.Add($ok)
+    $cancel=New-Object System.Windows.Forms.Button; $cancel.Text='Cancel'; $cancel.Location=New-Object System.Drawing.Point(($w-$pad-90),$L.Y); $cancel.Size=New-Object System.Drawing.Size(90,26); $cancel.FlatStyle='Flat'; $cancel.BackColor=$cBtn; $d.CancelButton=$cancel; $d.Controls.Add($cancel)
+    $L.Y=$L.Y+26
+    $d.ClientSize=New-Object System.Drawing.Size($w,($L.Y+$pad))
     $ok.Add_Click({
         # Normalise: trim, drop a trailing backslash unless it IS the root.
         $t=$box.Text.Trim()
@@ -12557,6 +12799,13 @@ function Show-SgModelFilesDialog {
     $btnSkip.Add_Click({
         $st=$script:GenState
         if (-not $st.IsRunning -or $null -eq $st.Process -or $st.Process.HasExited) { return }
+        # v0.3.69 fast batch: one engine run renders the WHOLE batch - there
+        # is no 'current image' to abandon, and killing the process would
+        # lose every image of the batch (nothing is saved until the end).
+        if($st.SingleRunBatch){
+            $status.Text='Skip is not available in a fast batch - the whole batch is one engine run. Cancel stops it and loses the batch.'
+            return
+        }
         $st.SkipRequested=$true
         $status.Text=("Skipping image {0} of {1}..." -f [int]$st.BatchIndex,[int]$st.Job.Count)
         $log.AppendText(("`r`nSkip requested: stopping the current image ({0} of {1}). Images already saved are kept." -f [int]$st.BatchIndex,[int]$st.Job.Count))
@@ -14090,6 +14339,13 @@ $fileList.HorizontalScrollbar=$true
         # the CURRENT image (this run's pass), so the batch-wide index is
         # $st.BatchIndex and the seed is the run's own sequential seed.
         $thisImage = [int]$st.BatchIndex
+        # v0.3.69 fast batch: one run renders image after image. A PASS is one
+        # image's sampling: the completed-pass count ($passCompleted - bars
+        # that reached their denominator) is the number of images DONE, so the
+        # current image is that + 1. Bar LINES count STEPS, not images - using
+        # $passCount here made the status jump to '4/4' when the FIRST image
+        # was done (user report 2026-12-10; a 30-step render is ~30 bar lines).
+        if($st.SingleRunBatch){ $thisImage = [Math]::Max(1, [Math]::Min([int]$st.Job.Count, ($passCompleted + 1))) }
         $st.CurrentImageIndex = $thisImage
         # v0.3.60: the per-image seed must come from Get-SgImageSeed (the
         # ONLY place that knows about the 'same seed for every image' switch).
@@ -14122,6 +14378,12 @@ $fileList.HorizontalScrollbar=$true
             # (blocker from the DeepSeek audit) - so skip live completion for
             # a two-pass job until pass 2 (PassTwoActive) is the run.
             $liveHold = ($st.Job.Pass2Prompt -and $st.Job.InitMask2 -and -not $st.PassTwoActive)
+            # v0.3.69 fast batch: the engine defers ALL file saves to the end
+            # of the run - a completed pass has NO file on disk yet, so the
+            # live path must not try to upscale/register it. The batch-end
+            # pass below completes every image once the process has exited
+            # (and the GPU is free for the upscaler).
+            if($st.SingleRunBatch){ $liveHold = $true }
             if ($liveHold) { $maxDone = 0 }
             # v0.3.58: the neural upscaler needs the GPU (~1.1 GB). While the
             # engine process is still alive it holds the model in VRAM, so
@@ -14382,7 +14644,12 @@ $fileList.HorizontalScrollbar=$true
         # reloaded per image; seeds stay sequential (base + index - 1).
         # v0.3.46 FULL-SCENE 2-PASS: -SameImage re-runs the SAME image slot
         # (pass 2 fills the background scene from the pass-1 result).
-        if(-not $SameImage){ $st.BatchIndex++; $st.PassOneWall = $null; $st.PassOneTiming = $null }
+        if(-not $SameImage){
+            # v0.3.69 fast batch: ONE run renders ALL images - BatchIndex stays
+            # 1 (there are no per-image engine runs to count).
+            if($st.SingleRunBatch){ $st.BatchIndex = 1 } else { $st.BatchIndex++ }
+            $st.PassOneWall = $null; $st.PassOneTiming = $null
+        }
         $st.CurrentFile = [string]$st.OutputPattern
 
         # v0.3.66: sweep cache files no current model uses (an old precision,
@@ -14421,8 +14688,18 @@ $fileList.HorizontalScrollbar=$true
             $log.AppendText(("`r`nRandom seed: this batch uses base seed {0}{1}" -f $job.Seed,$seedTail))
         }
         $argsList.Add('-s'); $argsList.Add([string](Get-SgImageSeed $job ([int]$st.BatchIndex)))
-        $argsList.Add('--batch-count'); $argsList.Add('1')
-        $argsList.Add('--output-begin-idx'); $argsList.Add([string]$st.BatchIndex)
+        if($st.SingleRunBatch){
+            # v0.3.69 fast batch: the whole batch in one run - the engine
+            # numbers the files 1..N itself and writes them at the END of the
+            # run (deferred saves). The seed is the base seed; the engine
+            # makes the batch sequential (base, base+1, ...) - the same rule
+            # Get-SgImageSeed uses per image.
+            $argsList.Add('--batch-count'); $argsList.Add([string]$job.Count)
+            $argsList.Add('--output-begin-idx'); $argsList.Add('1')
+        } else {
+            $argsList.Add('--batch-count'); $argsList.Add('1')
+            $argsList.Add('--output-begin-idx'); $argsList.Add([string]$st.BatchIndex)
+        }
         $argsList.Add('--conditioning-cache-size'); $argsList.Add('1')
         # Speed modes (generation): render at a reduced size with the FULL step
         # count and then
@@ -15443,7 +15720,13 @@ $speedScale = 0.0
             $st.LastExitCode = 0
             $log.AppendText(("`r`nImage {0} of {1} skipped on request - nothing was kept for it." -f $imgIndex, $job.Count))
         } elseif ($imgFailed -and -not $st.CancelRequested) {
-            $log.AppendText(("`r`nEngine failed on image {0} of {1} (exit code {2}) - stopping the remaining {3} image(s)." -f $imgIndex, $job.Count, $exitCode, [Math]::Max(0, ([int]$job.Count - $imgIndex))))
+            if($st.SingleRunBatch){
+                # v0.3.69 fast batch: one run = the whole batch. Nothing was
+                # on disk yet (deferred saves), so the failure loses it all.
+                $log.AppendText(("`r`nEngine failed (exit code {0}) - in a fast batch the whole run is one process, so no image of this batch was written." -f $exitCode))
+            } else {
+                $log.AppendText(("`r`nEngine failed on image {0} of {1} (exit code {2}) - stopping the remaining {3} image(s)." -f $imgIndex, $job.Count, $exitCode, [Math]::Max(0, ([int]$job.Count - $imgIndex))))
+            }
             $st.CancelRequested = $true
         }
         # v0.3.46 FULL-SCENE 2-PASS: pass 1 (subject change) succeeded -
@@ -15482,7 +15765,7 @@ $speedScale = 0.0
             $thisSeedNow = Get-SgImageSeed $job ([int]$imgIndex)
             if (Complete-SgBatchImage -st $st -job $job -i $imgIndex -thisSeed $thisSeedNow -up $st.UpscaleTarget) { [void]$st.LiveCompletedImages.Add($imgIndex) }
         }
-        if (-not $st.CancelRequested -and $imgIndex -lt [int]$job.Count) {
+        if (-not $st.CancelRequested -and -not $st.SingleRunBatch -and $imgIndex -lt [int]$job.Count) {
             Start-SgBatchEngine
             return
         }
@@ -15618,7 +15901,10 @@ $speedScale = 0.0
         $outputText = "Engine: $($job.Engine)`r`nWorking directory: $($job.Root)`r`nExit code: $exitCode`r`n--- STDOUT ---`r`n$stdout`r`n--- STDERR ---`r`n$stderr"
         # v0.3.44: keep every run's raw engine output for the pre-flight VRAM
         # refinement (successes too - past tracked-weights lines are the data).
-        [void](Write-SgRunLog $stdout $stderr ([string]$st.EngineCommandLine))
+        # v0.3.68: the prompt and negative prompt are redacted inside the log
+        # function (see Write-SgRunLog) - the history code protects prompts
+        # from being READ OUTSIDE THE PROGRAM, and the run log is outside.
+        [void](Write-SgRunLog $stdout $stderr ([string]$st.EngineCommandLine) @([string]$job.Prompt,[string]$job.NegativePrompt))
         # Scheduler rejected by the engine (v0.1.86): the engine logs
         # '[E] ... not compatible with X scheduler' and CONTINUES - the
         # saved image can be blank white (verified: ays + dpm++2m). Detect
@@ -16037,6 +16323,29 @@ ulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model
         # now (1-based); SkippedImages = indices abandoned via Skip;
         # OutputPattern = one filename pattern shared by the whole job.
         $script:GenState.BatchIndex = 0
+        # v0.3.69 FAST BATCH: when ON (and the job can use it), ONE engine run
+        # renders ALL images - the models load once and stay in memory instead
+        # of a reload per image. The engine defers file saves to the end of the
+        # run (the reason v0.3.9 went per-image); the live preview and the
+        # progress parsing stream either way, so both keep working. Jobs that
+        # NEED per-image runs (two-pass layouts, 'same seed for every image')
+        # fall back automatically below.
+        $sgTwoPassJob = ($Job.Pass2Prompt -and $Job.InitMask2)
+        $script:GenState.SingleRunBatch = (([string]$script:Settings.FastBatch -eq '1') -and ([int]$Job.Count -gt 1) -and (-not $sgTwoPassJob) -and ([string]$script:Settings.SameSeedForAll -ne '1'))
+        if(([string]$script:Settings.FastBatch -eq '1') -and ([int]$Job.Count -gt 1) -and (-not $script:GenState.SingleRunBatch)){
+            $log.AppendText("`r`nFast batch is on, but this batch runs per image (a two-pass layout or 'same seed for every image' needs one engine run per image).")
+        }
+        if($script:GenState.SingleRunBatch -and -not $script:SgFastBatchConfirmed){
+            $fbMsg = ("Fast batch: all {0} images render in ONE engine run - the models load once and stay in memory.`r`n`r`n" -f [int]$Job.Count)
+            $fbMsg += 'The live preview keeps working during the run, but the images are written to disk when the whole batch is done. Skip is unavailable while it runs, and Cancel discards the whole batch.'
+            $fbMsg += "`r`n`r`nStart now?"
+            $fbChoice=[System.Windows.Forms.MessageBox]::Show($log.FindForm(),$fbMsg,'Fast batch',[System.Windows.Forms.MessageBoxButtons]::OKCancel,[System.Windows.Forms.MessageBoxIcon]::Information)
+            if($fbChoice -ne [System.Windows.Forms.DialogResult]::OK){
+                $log.AppendText("`r`nFast batch declined - this batch runs per image instead (each image appears as soon as it is done).")
+                $script:GenState.SingleRunBatch=$false
+            }
+            $script:SgFastBatchConfirmed=$true
+        }
         $script:GenState.PassTwoActive = $false
         $script:GenState.SkippedImages = New-Object System.Collections.ArrayList
         $script:GenState.SkipRequested = $false

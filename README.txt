@@ -1,4 +1,4 @@
-﻿SOOTGLASS STUDIO (v0.3.66)
+﻿SOOTGLASS STUDIO (v0.3.69)
 ===========================
 Generate images with the open MOSS-Image model on your own computer - with
 one download, one window, and zero command line.
@@ -165,6 +165,38 @@ ____________________________________________________________________________
  GOOD TO KNOW
 ____________________________________________________________________________
 
+ - v0.3.69: FAST BATCH - ALL IMAGES IN ONE ENGINE RUN. A batch used to
+   start the engine once per image (the engine only writes the files at
+   the END of a multi-image run), so every image paid the model load
+   again. Options > Advanced tuning now has 'Fast batch': all images
+   render in ONE engine run - the models load once and stay in memory.
+   The live preview keeps streaming during the run (it comes from the
+   step previews, not from the saved files), and progress shows the
+   current image as before. The honest trade-offs, confirmed before the
+   first fast batch: images are written when the whole batch is done,
+   Skip is unavailable while it runs, and Cancel discards the whole
+   batch. Two-pass layouts and 'same seed for every image' run per
+   image as before.
+ - v0.3.68: THE RUN LOGS NO LONGER STORE YOUR PROMPTS. The generation log
+   (logs\run-*.txt) kept the exact engine command line - and that line
+   contains the prompt and the negative prompt in PLAIN TEXT, on disk,
+   whether or not the history code was set. The engine's own output in the
+   same log was already redacted ('[prompt redacted]'), the command line
+   was not. Now every prompt string is redacted there too; the technical
+   parts of the line (model paths, size, steps, seed, sampler) stay for
+   diagnosis. Found by the user during the password-protected-history
+   review: a prompt should be unreadable outside the program, and the log
+   folder is outside the program.
+ - v0.3.67: THE ENGINE UPDATE DIALOG NEVER FREEZES. It used to read the
+   installed engine's version (sd-cli --version) BEFORE the window was
+   drawn - when that start was slow, the window was stuck for up to 30 s:
+   no paint, no moving, nothing (reported 2026-12-10, 'I thought it was
+   broken'). The version question now runs WHILE the window opens: the
+   dialog paints instantly with 'checking installed version...', and the
+   answer (the installed build, the UP TO DATE mark, the (installed)
+   markers in the list, the repair offer) appears on its own a moment
+   later. A probe that never answers now costs only a 'version could not
+   be read' line - never a frozen desktop.
  - v0.3.66: THE RAM DISK RELEASE. Options > 'Scratch folder (RAM disk)...'
    picks where the preview's step pictures are written while a render runs
    - on a hard disk that is a seek every few steps, on a RAM disk it is
