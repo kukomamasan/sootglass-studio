@@ -1,4 +1,4 @@
-﻿SOOTGLASS STUDIO (v0.3.69)
+﻿SOOTGLASS STUDIO (v0.3.70)
 ===========================
 Generate images with the open MOSS-Image model on your own computer - with
 one download, one window, and zero command line.
@@ -165,6 +165,34 @@ ____________________________________________________________________________
  GOOD TO KNOW
 ____________________________________________________________________________
 
+ - v0.3.70: THE AUDIT REPAIR RELEASE. A full top-to-bottom audit of
+   v0.3.69 (audits\AUDIT-2026-12-13.md) found three serious faults and a
+   dozen smaller ones; all of them are fixed here. The three that mattered:
+   - An engine update could DELETE your working CPU or Vulkan copy. If the
+     download, the digest check or the backup failed before the old folder
+     was moved aside, the cleanup step removed the target folder anyway -
+     while the app still said the engine copy was not changed. It is now
+     only removed when it was really moved aside, and restored on failure.
+   - The engine-update dialog never opened from the first-run 'Download
+     them now?' offer - a tooltip variable only existed in the main
+     window's scope, the call threw, and the error was swallowed. The
+     dialog now owns its tooltip and opens from every entry point.
+   - Cancel during the model-cache copy was lost: the window said
+     'Generation cancelled' and the engine started anyway, untracked.
+     Cancelling is now checked after every copy step and immediately
+     before the engine starts.
+   Also fixed: prompts are scrubbed from the error report and the run log
+   in every form (negative and pass-2 prompts, escaped quotes, short
+   secrets); fast-batch timings no longer poison the benchmark file; the
+   low-VRAM warning no longer shows twice and its 'do not warn again'
+   acknowledgement works; a cancelled benchmark queue no longer comes back;
+   the Model Library's Cancel and Close buttons no longer overlap and Close
+   closes; the Visual C++ installer offer requires a valid Microsoft
+   signature; library downloads without a checksum are flagged as such; the
+   download ledger merges instead of replacing a partial set; settings,
+   benchmarks and the energy ledger are written atomically; every ZIP is
+   validated against Zip-Slip before it is extracted; model installs stage
+   to a temp name, verify, then swap, and restore the old copy on failure.
  - v0.3.69: FAST BATCH - ALL IMAGES IN ONE ENGINE RUN. A batch used to
    start the engine once per image (the engine only writes the files at
    the END of a multi-image run), so every image paid the model load
