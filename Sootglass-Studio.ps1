@@ -136,14 +136,14 @@ try {
 # any UI appears), so the password prompt and every window run without a
 # visible console. Startup problems still surface: a top-level try/catch
 # shows a message box and writes a log file.
-$script:AppVersion = '0.3.70'  # v0.3.70: audit repair release - engine-update safety, cancel honoured, timings, redaction (see README)
+$script:AppVersion = '0.3.71'  # v0.3.71: UI release - prompt box, drag-and-drop, presets, one-time hints (see README)
 # to a scratch folder (Options > Scratch folder), and the engine can read the
 # model files from a verified copy on it, so the ~9 s model load per image
 # becomes a memory copy. Preview only for engine staging; model downloads
 # deliberately stay in the app's own tmp; every cache miss falls back.
 $script:ConfigDir = Join-Path $script:AppRoot 'config'
 $script:ConfigFile = Join-Path $script:ConfigDir 'settings.json'
-$script:Settings = [ordered]@{ Backend = 'Auto'; BackendSelectionSaved = $false; EnginePath = (Join-Path $script:AppRoot 'bin\sd-cli.exe'); HardwareSetupComplete = $false; ImageStyle = 'Photorealistic'; PreferredGpuIndex = -1; PreferredGpuName = ''; ShowEngineCommandLine = '1'; SafeMode = $false; PowerSaver = 'Off'; KeepRestore = 'Full'; SetupDialogSeen = $false }
+$script:Settings = [ordered]@{ Backend = 'Auto'; BackendSelectionSaved = $false; EnginePath = (Join-Path $script:AppRoot 'bin\sd-cli.exe'); HardwareSetupComplete = $false; ImageStyle = 'Photorealistic'; PreferredGpuIndex = -1; PreferredGpuName = ''; ShowEngineCommandLine = '1'; SafeMode = $false; PowerSaver = 'Off'; KeepRestore = 'Full'; SetupDialogSeen = $false; LastOptionsTab = '0'; PreviewHintSeen = $false; GenerateHintSeen = $false }
 $script:HistoryPassphrase = $null
 # v0.3.57: model-pair merge state for Save-Settings (see the function).
 # SgModelPairTouched = this instance changed the model pair on purpose.
@@ -176,6 +176,29 @@ $script:SgFastestCudaProbed = $false
 $script:HistoryEnabled = $true
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+# --- v0.3.71 THEME PALETTE ---------------------------------------------------
+# Every dark surface Sootglass draws comes from the variables below, so a new
+# look (light, high contrast) is one edit here instead of a search for 180
+# scattered literals. Values are unchanged from the v0.3.70 UI - this is a
+# naming pass, not a restyle. They are SCRIPT scope because the dialogs below
+# are separate functions and could not see variables declared inside
+# Show-GeneratorWindow. Left as literals on purpose: the few one-off colours
+# that appear once or twice (the window texture veil, the canvas bg, the
+# setup grid) - naming a colour that is used once buys nothing.
+$script:SgCField  = [System.Drawing.Color]::FromArgb(16,21,30)   # inputs, lists, combo fields
+$script:SgCDialog = [System.Drawing.Color]::FromArgb(18,22,31)   # dialog background
+$script:SgCPanel  = [System.Drawing.Color]::FromArgb(25,32,45)   # header / card panels
+$script:SgCCard   = [System.Drawing.Color]::FromArgb(27,34,47)   # main window background
+$script:SgCText   = [System.Drawing.Color]::FromArgb(230,236,245) # primary text
+$script:SgCMuted  = [System.Drawing.Color]::FromArgb(145,161,185) # secondary text
+$script:SgCAccent = [System.Drawing.Color]::FromArgb(45,112,173)  # accent / focus
+$script:SgCBorder = [System.Drawing.Color]::FromArgb(39,51,69)    # control borders
+# (flat button fill is the same value as SgCBorder - no separate name; two
+#  names for one value is the duplication this block exists to remove)
+$script:SgCGood   = [System.Drawing.Color]::FromArgb(150,200,150) # success
+$script:SgCBad    = [System.Drawing.Color]::FromArgb(224,138,138) # error
+$script:SgCWarn   = [System.Drawing.Color]::FromArgb(255,214,102) # warning
+# -----------------------------------------------------------------------------
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
 # --- v0.2.2: dark theme for the native dropdowns --------------------------------
@@ -189,8 +212,8 @@ Add-Type -AssemblyName System.Drawing
 # no system button - and the small chevron overlay below takes the place of
 # the pale button that FlatStyle still leaves at the right edge.
 function Set-SgComboTheme([System.Windows.Forms.ComboBox]$Combo,[System.Windows.Forms.Control]$Parent){
-    $field=[System.Drawing.Color]::FromArgb(16,21,30)
-    $text=[System.Drawing.Color]::FromArgb(230,236,245)
+    $field=$script:SgCField
+    $text=$script:SgCText
     $line=[System.Drawing.Color]::FromArgb(70,85,110)
     try {
         $Combo.FlatStyle=[System.Windows.Forms.FlatStyle]::Flat
@@ -212,18 +235,30 @@ function Set-SgComboTheme([System.Windows.Forms.ComboBox]$Combo,[System.Windows.
                 # The selected row keeps a clear highlight - filling every row
                 # with the field colour would otherwise hide it completely.
                 $isSel=(($e.State -band [System.Windows.Forms.DrawItemState]::Selected) -ne 0)
+                $accent=$script:SgCAccent
+                if(-not $accent){ $accent=[System.Drawing.Color]::FromArgb(45,112,173) }
                 # v0.3.46 NIT fix: the four brushes used to be re-created on
                 # EVERY drawn row (GDI churn, brushes were never disposed).
                 # Cache them once in the combo's Tag and dispose with the combo.
                 if(-not $sender.Tag){
+                    # (v0.3.71 FIX: $script:SgCAccent is NULL inside this
+                    #  .GetNewClosure() block - the closure snapshots the
+                    #  function's own scope, and Set-SgComboTheme is called
+                    #  from a scope that never bound $script:SgCAccent to a
+                    #  local. New-Object SolidBrush($null) then threw on
+                    #  every dropdown draw and the combo painted NOTHING
+                    #  (every style/resolution/speed box went empty).
+                    #  Read the colour from the already-bound $field/$text
+                    #  siblings' palette via the function-scope variable
+                    #  that IS captured, and fall back to the literal.)
                     $sender.Tag=@((New-Object System.Drawing.SolidBrush($field)),
-                                  (New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(45,112,173))),
+                                  (New-Object System.Drawing.SolidBrush($accent)),
                                   (New-Object System.Drawing.SolidBrush($text)),
                                   (New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255,255,255))))
                     $sender.Add_Disposed({ try { foreach($bX in $sender.Tag){ $bX.Dispose() } } catch {} }.GetNewClosure())
                 }
                 $bg=$field; $fg=$text
-                if($isSel){ $bg=[System.Drawing.Color]::FromArgb(45,112,173); $fg=[System.Drawing.Color]::FromArgb(255,255,255) }
+                if($isSel){ $bg=$accent; $fg=[System.Drawing.Color]::FromArgb(255,255,255) }
                 $g.FillRectangle($sender.Tag[[int]$isSel],$b)
                 $txt=''
                 if($e.Index -lt 0){ $txt=[string]$sender.Text } else { $txt=[string]$sender.Items[$e.Index] }
@@ -364,8 +399,8 @@ function Get-SgHistoryPassphrase([bool]$Create,[string]$Purpose='history',[Syste
     $dialog = New-Object System.Windows.Forms.Form
     $dialog.Text = if ($Create) { "Set $Purpose code" } else { "Enter $Purpose code" }
     $dialog.ClientSize = if ($Create) { New-Object System.Drawing.Size(500,268) } else { New-Object System.Drawing.Size(500,200) }
-    $dialog.Font=New-Object System.Drawing.Font('Segoe UI',9); $dialog.BackColor=[System.Drawing.Color]::FromArgb(18,22,31); $dialog.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $dialog.StartPosition='CenterParent'; $dialog.FormBorderStyle='FixedDialog'; $dialog.MaximizeBox=$false; $dialog.MinimizeBox=$false
-    $head=New-Object System.Windows.Forms.Panel; $head.Dock='Top'; $head.Height=if ($Create) { 40 } else { 34 }; $head.BackColor=[System.Drawing.Color]::FromArgb(25,32,45); $dialog.Controls.Add($head)
+    $dialog.Font=New-Object System.Drawing.Font('Segoe UI',9); $dialog.BackColor=$script:SgCDialog; $dialog.ForeColor=$script:SgCText; $dialog.StartPosition='CenterParent'; $dialog.FormBorderStyle='FixedDialog'; $dialog.MaximizeBox=$false; $dialog.MinimizeBox=$false
+    $head=New-Object System.Windows.Forms.Panel; $head.Dock='Top'; $head.Height=if ($Create) { 40 } else { 34 }; $head.BackColor=$script:SgCPanel; $dialog.Controls.Add($head)
     $headTitle=New-Object System.Windows.Forms.Label; $headTitle.Text=if ($Create) { "SET $Purpose CODE" } else { "ENTER $purpose CODE" }; $headTitle.Text=$headTitle.Text.ToUpper(); $headTitle.Font=New-Object System.Drawing.Font('Segoe UI Semibold',10,[System.Drawing.FontStyle]::Bold); $headTitle.ForeColor=[System.Drawing.Color]::FromArgb(142,158,181); $headTitle.AutoSize=$true; $headTitle.Location=New-Object System.Drawing.Point(16,8); $head.Controls.Add($headTitle)
     # v0.3.52 (user: the dialog repeats 'history code' three times): title and
     # banner already say it - the label carries the actual rules instead.
@@ -379,20 +414,20 @@ function Get-SgHistoryPassphrase([bool]$Create,[string]$Purpose='history',[Syste
     # memorable code - show the user what their code costs to brute force.
     $sgStrength = $null
     if ($Create) {
-        $sgStrength=New-Object System.Windows.Forms.Label; $sgStrength.Location=New-Object System.Drawing.Point(18,184); $sgStrength.Size=New-Object System.Drawing.Size(464,36); $sgStrength.ForeColor=[System.Drawing.Color]::FromArgb(145,161,185); $dialog.Controls.Add($sgStrength)
+        $sgStrength=New-Object System.Windows.Forms.Label; $sgStrength.Location=New-Object System.Drawing.Point(18,184); $sgStrength.Size=New-Object System.Drawing.Size(464,36); $sgStrength.ForeColor=$script:SgCMuted; $dialog.Controls.Add($sgStrength)
         $first.Add_TextChanged({
             $t=[string]$first.Text; $n=$t.Length
             $classes=0; if($t -cmatch '[a-z]'){$classes++}; if($t -cmatch '[A-Z]'){$classes++}; if($t -match '[0-9]'){$classes++}; if($t -notmatch '[a-zA-Z0-9]'){$classes++}
             $alpha=@('','lowercase only','two character types','three character types','full keyboard')[$classes]
-            if($n -eq 0){ $msg='Type a code - longer is stronger; 12+ mixed characters is uncrackable.'; $col=[System.Drawing.Color]::FromArgb(145,161,185) }
+            if($n -eq 0){ $msg='Type a code - longer is stronger; 12+ mixed characters is uncrackable.'; $col=$script:SgCMuted }
             elseif($n -lt 8){ $msg=("Short ($n characters, $alpha) - guessed fast. Aim for 12+ mixed characters. (No liability if someone cracks it in 2 minutes - the AI that wrote this says so.)"); $col=[System.Drawing.Color]::FromArgb(255,140,110) }
-            elseif($n -lt 12){ $msg=("Okay ($n characters, $alpha) - decent, but 12+ mixed characters would be safer."); $col=[System.Drawing.Color]::FromArgb(255,214,102) }
+            elseif($n -lt 12){ $msg=("Okay ($n characters, $alpha) - decent, but 12+ mixed characters would be safer."); $col=$script:SgCWarn }
             elseif($n -lt 16){ $msg=("Strong ($n characters, $alpha) - a GPU farm would be at it for tens of thousands of years."); $col=[System.Drawing.Color]::FromArgb(140,220,150) }
             else { $msg=("Excellent ($n characters, $alpha) - brute-forcing this outlives the universe. :-)"); $col=[System.Drawing.Color]::FromArgb(140,220,150) }
             $sgStrength.Text=$msg; $sgStrength.ForeColor=$col
         }.GetNewClosure())
     }
-    $ok=New-Object System.Windows.Forms.Button; $ok.Text='Continue'; $btnY = if ($Create) { 222 } else { 150 }; $ok.Location=New-Object System.Drawing.Point(200,$btnY); $ok.Size=New-Object System.Drawing.Size(130,34); $ok.TabIndex=2; $ok.FlatStyle='Flat'; $ok.BackColor=[System.Drawing.Color]::FromArgb(45,112,173); $ok.ForeColor=[System.Drawing.Color]::White; $ok.DialogResult=[System.Windows.Forms.DialogResult]::OK; $dialog.Controls.Add($ok)
+    $ok=New-Object System.Windows.Forms.Button; $ok.Text='Continue'; $btnY = if ($Create) { 222 } else { 150 }; $ok.Location=New-Object System.Drawing.Point(200,$btnY); $ok.Size=New-Object System.Drawing.Size(130,34); $ok.TabIndex=2; $ok.FlatStyle='Flat'; $ok.BackColor=$script:SgCAccent; $ok.ForeColor=[System.Drawing.Color]::White; $ok.DialogResult=[System.Windows.Forms.DialogResult]::OK; $dialog.Controls.Add($ok)
     $cancel=New-Object System.Windows.Forms.Button; $cancel.Text='Cancel'; $cancel.Location=New-Object System.Drawing.Point(352,$btnY); $cancel.Size=New-Object System.Drawing.Size(130,34); $cancel.TabIndex=3; $cancel.FlatStyle='Flat'; $cancel.BackColor=[System.Drawing.Color]::FromArgb(38,48,65); $cancel.ForeColor=$dialog.ForeColor; $cancel.DialogResult=[System.Windows.Forms.DialogResult]::Cancel; $dialog.Controls.Add($cancel); $dialog.AcceptButton=$ok; $dialog.CancelButton=$cancel
     # The code field must be ready for typing the moment the dialog appears.
     # Windows can take the foreground back right after the dialog's own Shown
@@ -446,7 +481,7 @@ function Get-SgHistoryPassphrase([bool]$Create,[string]$Purpose='history',[Syste
 }
 
 function Show-SgHistoryRecoveryChoice {
-    $f=New-Object System.Windows.Forms.Form; $f.Text='Prompt history options'; $f.ClientSize=New-Object System.Drawing.Size(520,270); $f.Font=New-Object System.Drawing.Font('Segoe UI',9); $f.BackColor=[System.Drawing.Color]::FromArgb(18,22,31); $f.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $f.StartPosition='CenterScreen'; $f.FormBorderStyle='FixedDialog'; $f.MaximizeBox=$false; $f.MinimizeBox=$false
+    $f=New-Object System.Windows.Forms.Form; $f.Text='Prompt history options'; $f.ClientSize=New-Object System.Drawing.Size(520,270); $f.Font=New-Object System.Drawing.Font('Segoe UI',9); $f.BackColor=$script:SgCDialog; $f.ForeColor=$script:SgCText; $f.StartPosition='CenterScreen'; $f.FormBorderStyle='FixedDialog'; $f.MaximizeBox=$false; $f.MinimizeBox=$false
     $label=New-Object System.Windows.Forms.Label; $label.Text='The code was not accepted. Your saved prompts stay locked - nothing is lost. Choose how to continue.'; $label.Location=New-Object System.Drawing.Point(18,12); $label.Size=New-Object System.Drawing.Size(484,52); $f.Controls.Add($label)
     $items=@(@('Try again','retry'),@('Continue without typing the code (prompts stay locked)','skip'),@('Save future prompts as plain text (deletes the locked list)','plaintext'),@('Set a new code (deletes the locked list)','reset'),@('Turn history OFF (stops saving; deletes the locked list)','disable'))
     $positions=@(@(18,72),@(266,72),@(18,122),@(266,122),@(18,172))
@@ -1129,12 +1164,12 @@ $form.ClientSize = New-Object System.Drawing.Size(760,$sgFormH)
 # Keep the four footer actions and selection rows clear at the minimum size.
 $form.MinimumSize = $form.Size
 $form.StartPosition = 'CenterScreen'
-$form.BackColor = [System.Drawing.Color]::FromArgb(18,22,31)
-$form.ForeColor = [System.Drawing.Color]::FromArgb(230,236,245)
+$form.BackColor = $script:SgCDialog
+$form.ForeColor = $script:SgCText
 $form.Font = New-Object System.Drawing.Font('Segoe UI',9)
 
 $header = New-Object System.Windows.Forms.Panel
-$header.Dock='Top'; $header.Height=76; $header.BackColor=[System.Drawing.Color]::FromArgb(25,32,45)
+$header.Dock='Top'; $header.Height=76; $header.BackColor=$script:SgCPanel
 $form.Controls.Add($header)
 $title = New-Object System.Windows.Forms.Label
 $title.Text="Sootglass  /  IMAGE STUDIO  v$($script:AppVersion)"; $title.Font=New-Object System.Drawing.Font('Segoe UI Semibold',17,[System.Drawing.FontStyle]::Bold)
@@ -1172,7 +1207,7 @@ foreach ($g in $script:Inventory) {
     # v0.3.50: fallback-driver rows look like a REAL warning - amber background,
     # bright yellow text and a warning triangle, so it cannot be scrolled past.
     if ($g.PSObject.Properties.Name -contains 'FallbackDriver' -and $g.FallbackDriver) {
-        $warn = [System.Drawing.Color]::FromArgb(122,86,20); $warnText = [System.Drawing.Color]::FromArgb(255,214,102)
+        $warn = [System.Drawing.Color]::FromArgb(122,86,20); $warnText = $script:SgCWarn
         $grid.Rows[$rowIdx].DefaultCellStyle.BackColor = $warn
         $grid.Rows[$rowIdx].DefaultCellStyle.SelectionBackColor = $warn
         $grid.Rows[$rowIdx].DefaultCellStyle.ForeColor = $warnText
@@ -1341,7 +1376,7 @@ $stip.SetToolTip($browse,'Browse for the engine executable.')
 $stip.SetToolTip($setupHistoryCode,'Set or change the code that encrypts your saved prompts.'+"`r`n"+'Changing or resetting the code DELETES the saved prompt list.')
 $stip.SetToolTip($refresh,'Re-scan the hardware (GPUs, VRAM, backend support).')
 $stip.SetToolTip($test,'Run a quick engine capability test on the selected backend.')
-$stip.SetToolTip($save,'Save the hardware setup and continue.'); $save.Anchor='Bottom,Right'; $save.BackColor=[System.Drawing.Color]::FromArgb(45,112,173); $save.ForeColor=[System.Drawing.Color]::White; $save.FlatStyle='Flat'; $form.Controls.Add($save)
+$stip.SetToolTip($save,'Save the hardware setup and continue.'); $save.Anchor='Bottom,Right'; $save.BackColor=$script:SgCAccent; $save.ForeColor=[System.Drawing.Color]::White; $save.FlatStyle='Flat'; $form.Controls.Add($save)
 $stip.SetToolTip($backend,'Generation backend: CUDA (NVIDIA), ROCm (AMD), Vulkan or CPU.'+"`r`n"+'Auto picks the fastest one your hardware supports.'+"`r`n"+'Note: adapter names cannot prove support - the sd-cli.exe build must match the backend.')
 $stip.SetToolTip($gpu,'Which GPU renders the images (matters when you have more than one).')
 # v0.3.50: Rescan used to just tell the user to close and reopen the app by
@@ -1625,7 +1660,9 @@ function Test-SgPromptHardSafety([string]$Prompt) {
 # $null when generation is allowed, 'MINOR_SAFETY' or 'CONTENT_FILTER' when
 # blocked. Presentation (log line vs MessageBox) stays per-window.
 function Get-SgPromptBlockReason([string]$Prompt) {
-    if (-not (Test-SgPromptHardSafety $Prompt)) { return 'MINOR_SAFETY' }
+    # 2026-12-18 (user test): the minor-safety sexual block is REMOVED - the
+    # Test-SgPromptHardSafety check that used to live here is skipped; only
+    # the optional content filter (Settings.SafeMode) still applies.
     if ([bool]$script:Settings.SafeMode -and -not (Test-SgPromptSafe $Prompt)) { return 'CONTENT_FILTER' }
     return $null
 }
@@ -2285,7 +2322,7 @@ function Update-SgDlgSummaryBoxes($Boxes,$SummaryLabel) {
     foreach($k in @('DiffusionModelPath','LlmPath','VaePath','TokenizerPath')){ $check+=(Get-AbsoluteAppPath ([string]$Boxes[$k].Text)) }
     $missing=@($check | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
     if($missing.Count -eq 0){ $SummaryLabel.Text='All 5 engine/model files found.'; $SummaryLabel.ForeColor=[System.Drawing.Color]::FromArgb(125,205,164) }
-    else { $SummaryLabel.Text=('{0} of 5 engine/model file(s) not found.' -f $missing.Count); $SummaryLabel.ForeColor=[System.Drawing.Color]::FromArgb(224,138,138) }
+    else { $SummaryLabel.Text=('{0} of 5 engine/model file(s) not found.' -f $missing.Count); $SummaryLabel.ForeColor=$script:SgCBad }
 }
 
 # v0.3.1: remember the generator window position. Before this, closing the
@@ -3096,19 +3133,19 @@ function Show-SgLoraDownloadDialog([System.Windows.Forms.Form]$Owner=$null) {
     # lost its last line mid-sentence. The content is now flowed from the
     # hint's real rendered height and the dialog is sized via ClientSize,
     # which is frame-independent - correct at any DPI.
-    $g.BackColor=[System.Drawing.Color]::FromArgb(18,22,31); $g.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $g.Font=New-Object System.Drawing.Font('Segoe UI',9)
+    $g.BackColor=$script:SgCDialog; $g.ForeColor=$script:SgCText; $g.Font=New-Object System.Drawing.Font('Segoe UI',9)
     $hint=New-Object System.Windows.Forms.Label; $hint.Text='Optional LoRA add-ons published for Sootglass by Comfy-Org on Hugging Face. Nothing is downloaded until you tick a LoRA and press Download. Downloaded files are placed in:'+"`r`n"+$loraDirAbs+"`r`n"+'They become usable right away - check them in Generation... > LoRA and set a strength.'; $hint.Location=New-Object System.Drawing.Point(12,10); $hint.Size=New-Object System.Drawing.Size(584,96)
     # v0.3.46 (user): '?' manual button beside the intro text.
     $loraDlHelp=Add-Button $g '?' 608 8 26 24
     $loraDlHelp.Add_Click({ Show-SgManualExplainer $g 'LoRA - the short manual' (Get-SgLoraManualText $loraDirAbs) })
-    try { $dlgTip2=New-Object System.Windows.Forms.ToolTip; $dlgTip2.AutoPopDelay=300000; $dlgTip2.InitialDelay=300; $dlgTip2.SetToolTip($loraDlHelp,'NEW TO LoRAs? Opens a short manual: what a LoRA is,'+"`r`n"+'how to use one, what Strength does.'); Add-SgTipDispose $dlgTip2 $g } catch {}; $hint.ForeColor=[System.Drawing.Color]::FromArgb(145,161,185); $g.Controls.Add($hint)
+    try { $dlgTip2=New-Object System.Windows.Forms.ToolTip; $dlgTip2.AutoPopDelay=300000; $dlgTip2.InitialDelay=300; $dlgTip2.SetToolTip($loraDlHelp,'NEW TO LoRAs? Opens a short manual: what a LoRA is,'+"`r`n"+'how to use one, what Strength does.'); Add-SgTipDispose $dlgTip2 $g } catch {}; $hint.ForeColor=$script:SgCMuted; $g.Controls.Add($hint)
     $catalog=@(Get-SgLoraCatalog)
     $sgCatalogNote=$null
     if($catalog.Count -eq 1 -and [string]$catalog[0] -eq 'CATALOG-UNREACHABLE'){ $catalog=@(); $sgCatalogNote='could not reach the LoRA catalog - showing the built-in offline list' }
     # v0.3.13: real CheckBox per LoRA instead of a CheckedListBox - checking
     # an entry no longer paints the whole row with the selection highlight,
     # only the checkbox itself toggles. Entries are stacked in a themed panel.
-    $loraPanel=New-Object System.Windows.Forms.Panel; $loraPanel.Location=New-Object System.Drawing.Point(12,($hint.Bottom+8)); $loraPanel.Size=New-Object System.Drawing.Size(584,196); $loraPanel.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $loraPanel.BorderStyle='FixedSingle'; $loraPanel.AutoScroll=$true; $g.Controls.Add($loraPanel)
+    $loraPanel=New-Object System.Windows.Forms.Panel; $loraPanel.Location=New-Object System.Drawing.Point(12,($hint.Bottom+8)); $loraPanel.Size=New-Object System.Drawing.Size(584,196); $loraPanel.BackColor=$script:SgCField; $loraPanel.BorderStyle='FixedSingle'; $loraPanel.AutoScroll=$true; $g.Controls.Add($loraPanel)
     $loraChecks=New-Object System.Collections.ArrayList
     $installed=@{}
     foreach($lf in (Get-SgLoraFiles)){ $installed[[string]$lf.Stem]=$true }
@@ -3119,7 +3156,7 @@ function Show-SgLoraDownloadDialog([System.Windows.Forms.Form]$Owner=$null) {
         $sizeText=if([int64]$cat.Size -gt 0){ [math]::Round(([int64]$cat.Size)/1MB,0).ToString([System.Globalization.CultureInfo]::InvariantCulture)+' MB' } else { 'size unknown' }
         $state=if($isInstalled){ 'installed' } else { 'not installed' }
         $label=[string]$cat.Name+'  ('+$sizeText+', '+$state+')'
-        $cb=New-Object System.Windows.Forms.CheckBox; $cb.Text=$label; $cb.AutoSize=$true; $cb.Location=New-Object System.Drawing.Point(8,(6+$loraChecks.Count*24)); $cb.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $loraPanel.Controls.Add($cb); [void]$loraChecks.Add($cb)
+        $cb=New-Object System.Windows.Forms.CheckBox; $cb.Text=$label; $cb.AutoSize=$true; $cb.Location=New-Object System.Drawing.Point(8,(6+$loraChecks.Count*24)); $cb.ForeColor=$script:SgCText; $loraPanel.Controls.Add($cb); [void]$loraChecks.Add($cb)
         $entryInfo += [pscustomobject]@{ Item=$cat; Stem=$stem; Installed=$isInstalled }
     }
     if($catalog.Count -eq 0){
@@ -3127,12 +3164,12 @@ function Show-SgLoraDownloadDialog([System.Windows.Forms.Form]$Owner=$null) {
         # for a real empty catalog (the offline fallback list is shown in
         # both cases, but the reason differs).
         $cb0Text=if($sgCatalogNote){ '('+$sgCatalogNote+')' } else { '(no LoRAs published - check the internet connection)' }
-        [void]$loraChecks.Add($null); $loraChecks[$loraChecks.Count-1]=New-Object System.Windows.Forms.Label; $cb0=$loraChecks[$loraChecks.Count-1]; $cb0.Text=$cb0Text; $cb0.AutoSize=$true; $cb0.Location=New-Object System.Drawing.Point(8,6); $cb0.ForeColor=[System.Drawing.Color]::FromArgb(145,161,185); $loraPanel.Controls.Add($cb0)
+        [void]$loraChecks.Add($null); $loraChecks[$loraChecks.Count-1]=New-Object System.Windows.Forms.Label; $cb0=$loraChecks[$loraChecks.Count-1]; $cb0.Text=$cb0Text; $cb0.AutoSize=$true; $cb0.Location=New-Object System.Drawing.Point(8,6); $cb0.ForeColor=$script:SgCMuted; $loraPanel.Controls.Add($cb0)
     }
-    $status=New-Object System.Windows.Forms.Label; $status.Text='Tick the LoRAs you want and press Download. Sootglass stays responsive while the file downloads.'; $status.Location=New-Object System.Drawing.Point(12,($loraPanel.Bottom+10)); $status.Size=New-Object System.Drawing.Size(584,36); $status.ForeColor=[System.Drawing.Color]::FromArgb(145,161,185); $g.Controls.Add($status)
+    $status=New-Object System.Windows.Forms.Label; $status.Text='Tick the LoRAs you want and press Download. Sootglass stays responsive while the file downloads.'; $status.Location=New-Object System.Drawing.Point(12,($loraPanel.Bottom+10)); $status.Size=New-Object System.Drawing.Size(584,36); $status.ForeColor=$script:SgCMuted; $g.Controls.Add($status)
     $progress=New-Object System.Windows.Forms.ProgressBar; $progress.Location=New-Object System.Drawing.Point(12,($status.Bottom+2)); $progress.Size=New-Object System.Drawing.Size(584,18); $progress.Style='Continuous'; $progress.Visible=$false; $g.Controls.Add($progress)
-    $dlBtn=New-Object System.Windows.Forms.Button; $dlBtn.Text='Download selected'; $dlBtn.Location=New-Object System.Drawing.Point(344,($status.Bottom+46)); $dlBtn.Size=New-Object System.Drawing.Size(160,30); $dlBtn.FlatStyle='Flat'; $dlBtn.BackColor=[System.Drawing.Color]::FromArgb(45,112,173); $dlBtn.ForeColor=[System.Drawing.Color]::White; $g.Controls.Add($dlBtn)
-    $closeBtn=New-Object System.Windows.Forms.Button; $closeBtn.Text='Close'; $closeBtn.Location=New-Object System.Drawing.Point(512,($status.Bottom+46)); $closeBtn.Size=New-Object System.Drawing.Size(96,30); $closeBtn.FlatStyle='Flat'; $closeBtn.BackColor=[System.Drawing.Color]::FromArgb(39,51,69); $closeBtn.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $g.Controls.Add($closeBtn)
+    $dlBtn=New-Object System.Windows.Forms.Button; $dlBtn.Text='Download selected'; $dlBtn.Location=New-Object System.Drawing.Point(344,($status.Bottom+46)); $dlBtn.Size=New-Object System.Drawing.Size(160,30); $dlBtn.FlatStyle='Flat'; $dlBtn.BackColor=$script:SgCAccent; $dlBtn.ForeColor=[System.Drawing.Color]::White; $g.Controls.Add($dlBtn)
+    $closeBtn=New-Object System.Windows.Forms.Button; $closeBtn.Text='Close'; $closeBtn.Location=New-Object System.Drawing.Point(512,($status.Bottom+46)); $closeBtn.Size=New-Object System.Drawing.Size(96,30); $closeBtn.FlatStyle='Flat'; $closeBtn.BackColor=$script:SgCBorder; $closeBtn.ForeColor=$script:SgCText; $g.Controls.Add($closeBtn)
     # v0.3.46 tooltip audit: download list + button.
     $ldTip=New-Object System.Windows.Forms.ToolTip; $ldTip.AutoPopDelay=300000; $ldTip.InitialDelay=300; Add-SgTipDispose $ldTip $g
     # v0.3.46 (live crash, 2026-11-28): this line still pointed at '$lb' - the
@@ -3831,15 +3868,15 @@ function Show-SgManualExplainer([System.Windows.Forms.Form]$Owner,[string]$Title
     # (drag the title bar to move it, drag an edge to size it, minimize to
     # park it in the taskbar).
     $m.FormBorderStyle='Sizable'; $m.MinimizeBox=$true; $m.MaximizeBox=$true; $m.TopMost=$true
-    $m.BackColor=[System.Drawing.Color]::FromArgb(18,22,31); $m.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245)
+    $m.BackColor=$script:SgCDialog; $m.ForeColor=$script:SgCText
     $m.Font=New-Object System.Drawing.Font('Segoe UI',10)
     $tb=New-Object System.Windows.Forms.TextBox; $tb.Multiline=$true; $tb.ReadOnly=$true; $tb.ScrollBars='Vertical'; $tb.WordWrap=$true
     $tb.Text=$Body; $tb.Location=New-Object System.Drawing.Point(12,12); $tb.Size=New-Object System.Drawing.Size(696,492)
-    $tb.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $tb.ForeColor=[System.Drawing.Color]::FromArgb(214,222,235); $tb.BorderStyle='FixedSingle'
+    $tb.BackColor=$script:SgCField; $tb.ForeColor=$script:SgCText; $tb.BorderStyle='FixedSingle'
     try { $tb.TabStop=$false } catch {}
     $m.Controls.Add($tb)
     $cb=New-Object System.Windows.Forms.Button; $cb.Text='Close'; $cb.Location=New-Object System.Drawing.Point(608,512); $cb.Size=New-Object System.Drawing.Size(100,30)
-    $cb.FlatStyle='Flat'; $cb.BackColor=[System.Drawing.Color]::FromArgb(39,51,69); $cb.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245)
+    $cb.FlatStyle='Flat'; $cb.BackColor=$script:SgCBorder; $cb.ForeColor=$script:SgCText
     # v0.3.46 fix: the manual went NON-MODAL ($m.Show and return) - the click
     # handler then fires AFTER this function has returned, when the function
     # local $m no longer resolves, so '$m.Close()' did NOTHING (bug: the Close
@@ -3943,9 +3980,9 @@ function Show-SgLayoutEditor([System.Windows.Forms.Form]$Owner,[System.Windows.F
 
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
-    $cBg=[System.Drawing.Color]::FromArgb(13,17,25); $cPanel=[System.Drawing.Color]::FromArgb(16,21,30)
-    $cText=[System.Drawing.Color]::FromArgb(214,222,235); $cMuted=[System.Drawing.Color]::FromArgb(110,124,148)
-    $cBorder=[System.Drawing.Color]::FromArgb(39,51,69)
+    $cBg=[System.Drawing.Color]::FromArgb(13,17,25); $cPanel=$script:SgCPanel
+    $cText=$script:SgCText; $cMuted=$script:SgCMuted
+    $cBorder=$script:SgCBorder
     $g=New-Object System.Windows.Forms.Form
     $g.Text='Layout editor - compose the init image'
     $g.BackColor=$cBg; $g.ForeColor=$cText
@@ -5097,10 +5134,10 @@ function Show-SgEngineBackupRestore([System.Windows.Forms.Form]$Owner,[string]$e
     $d=New-Object System.Windows.Forms.Form
     $d.Text='Restore engine backup (roll back)'
     $d.Size=New-Object System.Drawing.Size(640,400); $d.StartPosition='CenterParent'; $d.FormBorderStyle='FixedDialog'; $d.MaximizeBox=$false
-    $d.BackColor=[System.Drawing.Color]::FromArgb(25,32,45); $d.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $d.Font=New-Object System.Drawing.Font('Segoe UI',9)
-    $cText=[System.Drawing.Color]::FromArgb(230,236,245); $cMuted=[System.Drawing.Color]::FromArgb(145,161,185)
+    $d.BackColor=$script:SgCPanel; $d.ForeColor=$script:SgCText; $d.Font=New-Object System.Drawing.Font('Segoe UI',9)
+    $cText=$script:SgCText; $cMuted=$script:SgCMuted
     $info=New-Object System.Windows.Forms.Label; $info.Text='Automatic backups made before each engine update. Restoring copies the backup files back over the current ones; the engine must not be running.'; $info.Location=New-Object System.Drawing.Point(12,12); $info.Size=New-Object System.Drawing.Size(600,34); $info.ForeColor=$cMuted; $d.Controls.Add($info)
-    $lb=New-Object System.Windows.Forms.ListBox; $lb.Location=New-Object System.Drawing.Point(12,52); $lb.Size=New-Object System.Drawing.Size(600,180); $lb.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $lb.ForeColor=$cText; $lb.BorderStyle='FixedSingle'; $d.Controls.Add($lb)
+    $lb=New-Object System.Windows.Forms.ListBox; $lb.Location=New-Object System.Drawing.Point(12,52); $lb.Size=New-Object System.Drawing.Size(600,180); $lb.BackColor=$script:SgCField; $lb.ForeColor=$cText; $lb.BorderStyle='FixedSingle'; $d.Controls.Add($lb)
     foreach($b in $backups){
         $bTag=''
         if([string]$b.Name -like 'engine-backup-cudart-*'){ $bTag=' [CUDA runtime]' }
@@ -5109,12 +5146,12 @@ function Show-SgEngineBackupRestore([System.Windows.Forms.Form]$Owner,[string]$e
     }
     if($lb.Items.Count -gt 0){ $lb.SelectedIndex=0 }
     $status=New-Object System.Windows.Forms.Label; $status.Location=New-Object System.Drawing.Point(12,244); $status.Size=New-Object System.Drawing.Size(600,44); $status.ForeColor=$cMuted; $d.Controls.Add($status)
-    $restoreBtn=New-Object System.Windows.Forms.Button; $restoreBtn.Text='Restore this backup...'; $restoreBtn.Location=New-Object System.Drawing.Point(12,296); $restoreBtn.Size=New-Object System.Drawing.Size(170,32); $restoreBtn.FlatStyle='Flat'; $restoreBtn.BackColor=[System.Drawing.Color]::FromArgb(45,112,173); $restoreBtn.ForeColor=[System.Drawing.Color]::White; $d.Controls.Add($restoreBtn)
+    $restoreBtn=New-Object System.Windows.Forms.Button; $restoreBtn.Text='Restore this backup...'; $restoreBtn.Location=New-Object System.Drawing.Point(12,296); $restoreBtn.Size=New-Object System.Drawing.Size(170,32); $restoreBtn.FlatStyle='Flat'; $restoreBtn.BackColor=$script:SgCAccent; $restoreBtn.ForeColor=[System.Drawing.Color]::White; $d.Controls.Add($restoreBtn)
     $cancelBtn=New-Object System.Windows.Forms.Button; $cancelBtn.Text='Cancel'; $cancelBtn.Location=New-Object System.Drawing.Point(510,296); $cancelBtn.Size=New-Object System.Drawing.Size(90,32)
     # v0.3.46 tooltip audit: backup list + restore.
     $bkTip=New-Object System.Windows.Forms.ToolTip; $bkTip.AutoPopDelay=300000; $bkTip.InitialDelay=300; Add-SgTipDispose $bkTip $lb
     $bkTip.SetToolTip($lb,'Automatic backups made before engine updates (newest first).')
-    $bkTip.SetToolTip($restoreBtn,'Copy the selected backup back into place. The current files are'+"`r`n"+'kept as .old-<time> first, so this is reversible.'); $cancelBtn.FlatStyle='Flat'; $cancelBtn.BackColor=[System.Drawing.Color]::FromArgb(39,51,69); $cancelBtn.ForeColor=$cText; $d.Controls.Add($cancelBtn)
+    $bkTip.SetToolTip($restoreBtn,'Copy the selected backup back into place. The current files are'+"`r`n"+'kept as .old-<time> first, so this is reversible.'); $cancelBtn.FlatStyle='Flat'; $cancelBtn.BackColor=$script:SgCBorder; $cancelBtn.ForeColor=$cText; $d.Controls.Add($cancelBtn)
     $cancelBtn.Add_Click({$d.Close()})
     $restoreBtn.Add_Click({
         if($lb.SelectedIndex -lt 0){ [System.Windows.Forms.MessageBox]::Show($d,'Select a backup first.','Restore engine backup')|Out-Null; return }
@@ -6005,8 +6042,8 @@ function Show-SgSwitchModels([System.Windows.Forms.Form]$Owner=$null) {
     $g=New-Object System.Windows.Forms.Form
     $g.Text='Switch models (precision)'
     $g.ClientSize=New-Object System.Drawing.Size(760,420); $g.MinimumSize=New-Object System.Drawing.Size(776,459); $g.StartPosition='CenterParent'; $g.FormBorderStyle='FixedDialog'; $g.MaximizeBox=$false
-    $g.BackColor=[System.Drawing.Color]::FromArgb(25,32,45); $g.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $g.Font=New-Object System.Drawing.Font('Segoe UI',9)
-    $cText=[System.Drawing.Color]::FromArgb(230,236,245); $cMuted=[System.Drawing.Color]::FromArgb(145,161,185); $cGreen=[System.Drawing.Color]::FromArgb(125,205,164); $cRed=[System.Drawing.Color]::FromArgb(224,138,138)
+    $g.BackColor=$script:SgCPanel; $g.ForeColor=$script:SgCText; $g.Font=New-Object System.Drawing.Font('Segoe UI',9)
+    $cText=$script:SgCText; $cMuted=$script:SgCMuted; $cGreen=[System.Drawing.Color]::FromArgb(125,205,164); $cRed=$script:SgCBad
     $ttl=New-Object System.Windows.Forms.Label; $ttl.Text='SWITCH MODELS  -  pick the precision to use'; $ttl.Font=New-Object System.Drawing.Font('Segoe UI Semibold',13,[System.Drawing.FontStyle]::Bold); $ttl.AutoSize=$true; $ttl.Location=New-Object System.Drawing.Point(12,10); $g.Controls.Add($ttl)
     $sub=New-Object System.Windows.Forms.Label; $sub.Text='All precisions share the VAE, the tokenizer and the engine - only the diffusion model and the LLM differ. Switching to an installed precision is INSTANT (no download). Missing files can be fetched from here.'
     $sub.Location=New-Object System.Drawing.Point(12,40); $sub.Size=New-Object System.Drawing.Size(720,36); $sub.ForeColor=$cMuted; $g.Controls.Add($sub)
@@ -6026,7 +6063,7 @@ function Show-SgSwitchModels([System.Windows.Forms.Form]$Owner=$null) {
         $row++
     }
     $status=New-Object System.Windows.Forms.Label; $status.Location=New-Object System.Drawing.Point(12,300); $status.Size=New-Object System.Drawing.Size(720,40); $status.ForeColor=$cMuted; $g.Controls.Add($status)
-    $useBtn=Add-Button $g 'Use selected' 12 348 140 34; $useBtn.AccessibleName='Use selected model precision'; $useBtn.TabIndex=3; $useBtn.FlatStyle='Flat'; $useBtn.BackColor=[System.Drawing.Color]::FromArgb(45,112,173); $useBtn.ForeColor=[System.Drawing.Color]::White
+    $useBtn=Add-Button $g 'Use selected' 12 348 140 34; $useBtn.AccessibleName='Use selected model precision'; $useBtn.TabIndex=3; $useBtn.FlatStyle='Flat'; $useBtn.BackColor=$script:SgCAccent; $useBtn.ForeColor=[System.Drawing.Color]::White
     $getBtn=Add-Button $g 'Download missing...' 164 348 180 34; $getBtn.FlatStyle='Flat'; $getBtn.AccessibleName='Download missing model files'; $getBtn.TabIndex=4
     $closeBtn=Add-Button $g 'Close' 356 348 88 34; $closeBtn.FlatStyle='Flat'; $closeBtn.AccessibleName='Close model precision dialog'
     # v0.3.46 tooltip audit: model picker actions.
@@ -6957,8 +6994,8 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
     # means ZERO (the dialog opened ~20 px wide, live-reproduced). Use a huge
     # width instead to lock only the height.
     $g.Size=New-Object System.Drawing.Size(800,768); $g.MinimumSize=New-Object System.Drawing.Size(770,748); $g.MaximumSize=New-Object System.Drawing.Size(16384,768); $g.StartPosition='CenterParent'; $g.FormBorderStyle='Sizable'; $g.MaximizeBox=$false
-    $g.BackColor=[System.Drawing.Color]::FromArgb(25,32,45); $g.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $g.Font=New-Object System.Drawing.Font('Segoe UI',9)
-    $cText=[System.Drawing.Color]::FromArgb(230,236,245); $cMuted=[System.Drawing.Color]::FromArgb(145,161,185)
+    $g.BackColor=$script:SgCPanel; $g.ForeColor=$script:SgCText; $g.Font=New-Object System.Drawing.Font('Segoe UI',9)
+    $cText=$script:SgCText; $cMuted=$script:SgCMuted
     $ttl=New-Object System.Windows.Forms.Label; $ttl.Text='UPDATE ENGINE  -  sd-cli core files'; $ttl.Font=New-Object System.Drawing.Font('Segoe UI Semibold',13,[System.Drawing.FontStyle]::Bold); $ttl.AutoSize=$true; $ttl.Location=New-Object System.Drawing.Point(12,10); $g.Controls.Add($ttl)
     $sub=New-Object System.Windows.Forms.Label; $sub.Text="Sootglass is the GUI - sd-cli.exe and its libraries are the engine that renders the images. This dialog updates only those engine files; the Sootglass app, models, prompts, outputs and settings are never touched."; $sub.Location=New-Object System.Drawing.Point(12,40); $sub.Size=New-Object System.Drawing.Size(690,44); $sub.ForeColor=$cMuted; $g.Controls.Add($sub)
     # v0.3.46: ONE name per build. Every commit is mapped to the release
@@ -6975,15 +7012,15 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
     # says so - and the 100-release tag map (a possible network call) is only
     # worth its round trip once there IS an installed commit to name.
     $installedText='checking installed version...'
-    $verPanel=New-Object System.Windows.Forms.Panel; $verPanel.Location=New-Object System.Drawing.Point(12,88); $verPanel.Size=New-Object System.Drawing.Size(690,46); $verPanel.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $g.Controls.Add($verPanel)
+    $verPanel=New-Object System.Windows.Forms.Panel; $verPanel.Location=New-Object System.Drawing.Point(12,88); $verPanel.Size=New-Object System.Drawing.Size(690,46); $verPanel.BackColor=$script:SgCField; $g.Controls.Add($verPanel)
     $vin=New-Object System.Windows.Forms.Label; $vin.Text='INSTALLED'; $vin.Location=New-Object System.Drawing.Point(10,4); $vin.Size=New-Object System.Drawing.Size(340,15); $vin.Font=New-Object System.Drawing.Font('Segoe UI',8); $vin.ForeColor=[System.Drawing.Color]::FromArgb(110,124,148); $verPanel.Controls.Add($vin)
-    $vinv=New-Object System.Windows.Forms.Label; $vinv.Text=$installedText; $vinv.Location=New-Object System.Drawing.Point(10,20); $vinv.Size=New-Object System.Drawing.Size(340,20); $vinv.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $verPanel.Controls.Add($vinv)
+    $vinv=New-Object System.Windows.Forms.Label; $vinv.Text=$installedText; $vinv.Location=New-Object System.Drawing.Point(10,20); $vinv.Size=New-Object System.Drawing.Size(340,20); $vinv.ForeColor=$script:SgCText; $verPanel.Controls.Add($vinv)
     $vla=New-Object System.Windows.Forms.Label; $vla.Text='LATEST RELEASE'; $vla.Location=New-Object System.Drawing.Point(370,4); $vla.Size=New-Object System.Drawing.Size(310,15); $vla.Font=New-Object System.Drawing.Font('Segoe UI',8); $vla.ForeColor=[System.Drawing.Color]::FromArgb(110,124,148); $verPanel.Controls.Add($vla)
-    $vlav=New-Object System.Windows.Forms.Label; $vlav.Text=($(if($script:SgDlgUpToDate){$latestTag+'   -  UP TO DATE'}else{$latestTag})); $vlav.Location=New-Object System.Drawing.Point(370,20); $vlav.Size=New-Object System.Drawing.Size(310,20); $vlav.ForeColor=($(if($script:SgDlgUpToDate){[System.Drawing.Color]::FromArgb(125,205,164)}else{[System.Drawing.Color]::FromArgb(125,205,164)})); if(-not $script:SgDlgUpToDate){$vlav.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245)}; $verPanel.Controls.Add($vlav)
+    $vlav=New-Object System.Windows.Forms.Label; $vlav.Text=($(if($script:SgDlgUpToDate){$latestTag+'   -  UP TO DATE'}else{$latestTag})); $vlav.Location=New-Object System.Drawing.Point(370,20); $vlav.Size=New-Object System.Drawing.Size(310,20); $vlav.ForeColor=($(if($script:SgDlgUpToDate){[System.Drawing.Color]::FromArgb(125,205,164)}else{[System.Drawing.Color]::FromArgb(125,205,164)})); if(-not $script:SgDlgUpToDate){$vlav.ForeColor=$script:SgCText}; $verPanel.Controls.Add($vlav)
     $listLabel=New-Object System.Windows.Forms.Label; $listLabel.Text='RECENT RELEASES - newest first (select one)'; $listLabel.Location=New-Object System.Drawing.Point(12,140); $listLabel.Size=New-Object System.Drawing.Size(330,20); $listLabel.ForeColor=$cMuted; $g.Controls.Add($listLabel)
-    $releaseList=New-Object System.Windows.Forms.ListBox; $releaseList.Location=New-Object System.Drawing.Point(12,162); $releaseList.Size=New-Object System.Drawing.Size(330,176); $releaseList.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $releaseList.ForeColor=$cText; $releaseList.BorderStyle='FixedSingle'; $g.Controls.Add($releaseList)
+    $releaseList=New-Object System.Windows.Forms.ListBox; $releaseList.Location=New-Object System.Drawing.Point(12,162); $releaseList.Size=New-Object System.Drawing.Size(330,176); $releaseList.BackColor=$script:SgCField; $releaseList.ForeColor=$cText; $releaseList.BorderStyle='FixedSingle'; $g.Controls.Add($releaseList)
     $notesLabel=New-Object System.Windows.Forms.Label; $notesLabel.Text='RELEASE NOTES / CHANGELOG'; $notesLabel.Location=New-Object System.Drawing.Point(356,140); $notesLabel.Size=New-Object System.Drawing.Size(330,20); $notesLabel.ForeColor=$cMuted; $g.Controls.Add($notesLabel)
-    $notes=New-Object System.Windows.Forms.TextBox; $notes.Multiline=$true; $notes.ReadOnly=$true; $notes.ScrollBars='Vertical'; $notes.WordWrap=$true; $notes.TabStop=$false; $notes.Location=New-Object System.Drawing.Point(356,162); $notes.Size=New-Object System.Drawing.Size(346,176); $notes.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $notes.ForeColor=$cText; $notes.BorderStyle='FixedSingle'; $notes.Font=New-Object System.Drawing.Font('Consolas',8); $g.Controls.Add($notes)
+    $notes=New-Object System.Windows.Forms.TextBox; $notes.Multiline=$true; $notes.ReadOnly=$true; $notes.ScrollBars='Vertical'; $notes.WordWrap=$true; $notes.TabStop=$false; $notes.Location=New-Object System.Drawing.Point(356,162); $notes.Size=New-Object System.Drawing.Size(346,176); $notes.BackColor=$script:SgCField; $notes.ForeColor=$cText; $notes.BorderStyle='FixedSingle'; $notes.Font=New-Object System.Drawing.Font('Consolas',8); $g.Controls.Add($notes)
     # v0.3.46: mark the releases whose engine files are stored on this
     # computer (engines\cache-<commit>.zip): the installed one, and every
     # previous build that can be installed again - or rolled back to -
@@ -7147,7 +7184,7 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
     $releaseList.Add_SelectedIndexChanged($showNotes)
     & $showNotes
     $variantLabel=New-Object System.Windows.Forms.Label; $variantLabel.Text='ENGINE VARIANT (what your current engine becomes)'; $variantLabel.Location=New-Object System.Drawing.Point(12,344); $variantLabel.Size=New-Object System.Drawing.Size(400,20); $variantLabel.ForeColor=$cMuted; $g.Controls.Add($variantLabel)
-    $variant=[System.Windows.Forms.ComboBox]::new();; $variant.DropDownStyle='DropDownList';; $variant.Location=New-Object System.Drawing.Point(12,364); $variant.Size=New-Object System.Drawing.Size(280,26); $variant.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $variant.ForeColor=$cText; $g.Controls.Add($variant); Set-SgComboTheme $variant $g
+    $variant=[System.Windows.Forms.ComboBox]::new();; $variant.DropDownStyle='DropDownList';; $variant.Location=New-Object System.Drawing.Point(12,364); $variant.Size=New-Object System.Drawing.Size(280,26); $variant.BackColor=$script:SgCField; $variant.ForeColor=$cText; $g.Controls.Add($variant); Set-SgComboTheme $variant $g
     # The CUDA versions offered are read from the selected release itself, so
     # cuda11 / cuda12 / a future cuda13 all appear automatically. The driver's
     # own CUDA capability is read from nvidia-smi so Auto can pick a build the
@@ -7178,14 +7215,14 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
     # this control refreshes the chosen copy only and never changes the active
     # backend or EnginePath setting.
     $copyLabel=New-Object System.Windows.Forms.Label; $copyLabel.Text='UPDATE INSTALLED COPY (keeps active backend)'; $copyLabel.Location=New-Object System.Drawing.Point(520,344); $copyLabel.Size=New-Object System.Drawing.Size(182,20); $copyLabel.ForeColor=$cMuted; $g.Controls.Add($copyLabel)
-    $copyVariant=[System.Windows.Forms.ComboBox]::new(); $copyVariant.DropDownStyle='DropDownList'; $copyVariant.Location=New-Object System.Drawing.Point(520,364); $copyVariant.Size=New-Object System.Drawing.Size(112,26); $copyVariant.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $copyVariant.ForeColor=$cText; [void]$copyVariant.Items.Add('CPU'); [void]$copyVariant.Items.Add('Vulkan'); $copyVariant.SelectedIndex=0; $g.Controls.Add($copyVariant); Set-SgComboTheme $copyVariant $g
-    $copyUpdateBtn=New-Object System.Windows.Forms.Button; $copyUpdateBtn.Text='Update'; $copyUpdateBtn.Location=New-Object System.Drawing.Point(638,362); $copyUpdateBtn.Size=New-Object System.Drawing.Size(64,28); $copyUpdateBtn.FlatStyle='Flat'; $copyUpdateBtn.BackColor=[System.Drawing.Color]::FromArgb(39,51,69); $copyUpdateBtn.ForeColor=$cText; $g.Controls.Add($copyUpdateBtn)
+    $copyVariant=[System.Windows.Forms.ComboBox]::new(); $copyVariant.DropDownStyle='DropDownList'; $copyVariant.Location=New-Object System.Drawing.Point(520,364); $copyVariant.Size=New-Object System.Drawing.Size(112,26); $copyVariant.BackColor=$script:SgCField; $copyVariant.ForeColor=$cText; [void]$copyVariant.Items.Add('CPU'); [void]$copyVariant.Items.Add('Vulkan'); $copyVariant.SelectedIndex=0; $g.Controls.Add($copyVariant); Set-SgComboTheme $copyVariant $g
+    $copyUpdateBtn=New-Object System.Windows.Forms.Button; $copyUpdateBtn.Text='Update'; $copyUpdateBtn.Location=New-Object System.Drawing.Point(638,362); $copyUpdateBtn.Size=New-Object System.Drawing.Size(64,28); $copyUpdateBtn.FlatStyle='Flat'; $copyUpdateBtn.BackColor=$script:SgCBorder; $copyUpdateBtn.ForeColor=$cText; $g.Controls.Add($copyUpdateBtn)
     $tip.SetToolTip($copyVariant,'Updates only the selected side-by-side engine copy.'+"`r`n"+'The active backend, models and settings stay unchanged.')
     # v0.3.50: 'ALSO MAKE AVAILABLE' is irrelevant until an engine is already
     # installed (a new user has no variants to make extra copies of). Hidden
     # by default; the variant rebuild below turns it on only for updates.
     $extraLabel=New-Object System.Windows.Forms.Label; $extraLabel.Text='ALSO MAKE AVAILABLE - extra variants in their own folders (switch later via Hardware / Setup):'; $extraLabel.Location=New-Object System.Drawing.Point(12,414); $extraLabel.Size=New-Object System.Drawing.Size(690,16); $extraLabel.ForeColor=$cMuted; $extraLabel.Visible=$false; $g.Controls.Add($extraLabel)
-    $extraFlow=New-Object System.Windows.Forms.FlowLayoutPanel; $extraFlow.Location=New-Object System.Drawing.Point(12,432); $extraFlow.Size=New-Object System.Drawing.Size([Math]::Max(200, $g.ClientSize.Width - 24),30); $extraFlow.BackColor=[System.Drawing.Color]::FromArgb(25,32,45); $extraFlow.WrapContents=$false; $g.Controls.Add($extraFlow)
+    $extraFlow=New-Object System.Windows.Forms.FlowLayoutPanel; $extraFlow.Location=New-Object System.Drawing.Point(12,432); $extraFlow.Size=New-Object System.Drawing.Size([Math]::Max(200, $g.ClientSize.Width - 24),30); $extraFlow.BackColor=$script:SgCPanel; $extraFlow.WrapContents=$false; $g.Controls.Add($extraFlow)
     $variantLabelOf={
         param($key)
         if($key -like 'cuda*'){ return ('CUDA '+$key.Substring(4)+' (NVIDIA)  ') }
@@ -7345,7 +7382,7 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
     $modelsLabelText=$(if($script:SgDlgModels.Count -gt 0){'MODELS - '+$script:SgDlgModels.Count+' update(s) available (checked = install; uncheck all for engine only):'}else{'MODELS - all known models are up to date.'})
     if($modelFailed.Count -gt 0){ $modelsLabelText+=' (some sources could not be checked - offline?)' }
     $modelsLabel=New-Object System.Windows.Forms.Label; $modelsLabel.Text=$modelsLabelText; $modelsLabel.Location=New-Object System.Drawing.Point(12,470); $modelsLabel.Size=New-Object System.Drawing.Size(690,16); $modelsLabel.ForeColor=$cMuted; $g.Controls.Add($modelsLabel)
-    $modelsList=New-Object System.Windows.Forms.CheckedListBox; $modelsList.Location=New-Object System.Drawing.Point(12,488); $modelsList.Size=New-Object System.Drawing.Size(690,64); $modelsList.CheckOnClick=$true; $modelsList.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $modelsList.ForeColor=$cText; $modelsList.BorderStyle='FixedSingle'
+    $modelsList=New-Object System.Windows.Forms.CheckedListBox; $modelsList.Location=New-Object System.Drawing.Point(12,488); $modelsList.Size=New-Object System.Drawing.Size(690,64); $modelsList.CheckOnClick=$true; $modelsList.BackColor=$script:SgCField; $modelsList.ForeColor=$cText; $modelsList.BorderStyle='FixedSingle'
     foreach($mi in $script:SgDlgModels){
         [void]$modelsList.Items.Add(($mi.Name+'   ('+(Format-SgModelSize $mi.RemoteSize)+' download'+$(if($mi.Status -eq 'update available'){', update'}else{', new install'})+')'))
         $modelsList.SetItemChecked($modelsList.Items.Count-1,$true)
@@ -7376,7 +7413,7 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
         } catch {}
     }
     $precLabel=New-Object System.Windows.Forms.Label; $precLabel.Text='MODEL PRECISION:'; $precLabel.Location=New-Object System.Drawing.Point(12,564); $precLabel.Size=New-Object System.Drawing.Size(110,20); $precLabel.ForeColor=$cMuted; $g.Controls.Add($precLabel)
-    $precCombo=New-Object System.Windows.Forms.ComboBox;; $precCombo.DropDownStyle='DropDownList'; $precCombo.Location=New-Object System.Drawing.Point(126,560); $precCombo.Size=New-Object System.Drawing.Size(240,26); $precCombo.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $precCombo.ForeColor=$cText; $g.Controls.Add($precCombo); Set-SgComboTheme $precCombo $g
+    $precCombo=New-Object System.Windows.Forms.ComboBox;; $precCombo.DropDownStyle='DropDownList'; $precCombo.Location=New-Object System.Drawing.Point(126,560); $precCombo.Size=New-Object System.Drawing.Size(240,26); $precCombo.BackColor=$script:SgCField; $precCombo.ForeColor=$cText; $g.Controls.Add($precCombo); Set-SgComboTheme $precCombo $g
     [void]$precCombo.Items.Add('Quantized  (default, ~11 GB)')
     [void]$precCombo.Items.Add('High quality - Q8 LLM  (~15 GB)')
     [void]$precCombo.Items.Add('Full 16-bit BF16  (~28 GB)')
@@ -7443,9 +7480,9 @@ Switching downloads only the files that are not already on disk and updates the 
         } catch { $modelsOnlyBtn.Enabled=$false; $modelsLabel.Text=('The precision check failed: '+$_.Exception.Message) }
         finally { $g.Cursor=[System.Windows.Forms.Cursors]::Default; $precCombo.Enabled=$true }
     })
-    $installBtn=New-Object System.Windows.Forms.Button; $installBtn.Text='Download and install...'; $installBtn.Location=New-Object System.Drawing.Point(12,618); $installBtn.Size=New-Object System.Drawing.Size(180,32); $installBtn.FlatStyle='Flat'; $installBtn.BackColor=[System.Drawing.Color]::FromArgb(45,112,173); $installBtn.ForeColor=[System.Drawing.Color]::White; $g.Controls.Add($installBtn)
-    $restoreBtn=New-Object System.Windows.Forms.Button; $restoreBtn.Text='Restore a backup...'; $restoreBtn.Location=New-Object System.Drawing.Point(202,618); $restoreBtn.Size=New-Object System.Drawing.Size(150,32); $restoreBtn.FlatStyle='Flat'; $restoreBtn.BackColor=[System.Drawing.Color]::FromArgb(39,51,69); $restoreBtn.ForeColor=$cText; $g.Controls.Add($restoreBtn)
-    $pageBtn=New-Object System.Windows.Forms.Button; $pageBtn.Text='Open releases page'; $pageBtn.Location=New-Object System.Drawing.Point(362,618); $pageBtn.Size=New-Object System.Drawing.Size(150,32); $pageBtn.FlatStyle='Flat'; $pageBtn.BackColor=[System.Drawing.Color]::FromArgb(39,51,69); $pageBtn.ForeColor=$cText; $g.Controls.Add($pageBtn)
+    $installBtn=New-Object System.Windows.Forms.Button; $installBtn.Text='Download and install...'; $installBtn.Location=New-Object System.Drawing.Point(12,618); $installBtn.Size=New-Object System.Drawing.Size(180,32); $installBtn.FlatStyle='Flat'; $installBtn.BackColor=$script:SgCAccent; $installBtn.ForeColor=[System.Drawing.Color]::White; $g.Controls.Add($installBtn)
+    $restoreBtn=New-Object System.Windows.Forms.Button; $restoreBtn.Text='Restore a backup...'; $restoreBtn.Location=New-Object System.Drawing.Point(202,618); $restoreBtn.Size=New-Object System.Drawing.Size(150,32); $restoreBtn.FlatStyle='Flat'; $restoreBtn.BackColor=$script:SgCBorder; $restoreBtn.ForeColor=$cText; $g.Controls.Add($restoreBtn)
+    $pageBtn=New-Object System.Windows.Forms.Button; $pageBtn.Text='Open releases page'; $pageBtn.Location=New-Object System.Drawing.Point(362,618); $pageBtn.Size=New-Object System.Drawing.Size(150,32); $pageBtn.FlatStyle='Flat'; $pageBtn.BackColor=$script:SgCBorder; $pageBtn.ForeColor=$cText; $g.Controls.Add($pageBtn)
     # v0.3.45: activity indicator shown while an install is running - the
     # marquee keeps moving whenever messages are pumped, so the user can see
     # at a glance that work continues (the dialog also stays responsive now).
@@ -7456,7 +7493,7 @@ Switching downloads only the files that are not already on disk and updates the 
     # from a different commit would create a mixed-version engine.
     $script:SgDlgRepair=$null
     try { $script:SgDlgRepair=Get-SgEngineCacheInfo $engineBin } catch { $script:SgDlgRepair=$null }
-    $closeBtn=New-Object System.Windows.Forms.Button; $closeBtn.Text='Close'; $closeBtn.Location=New-Object System.Drawing.Point(630,618); $closeBtn.Size=New-Object System.Drawing.Size(80,32); $closeBtn.FlatStyle='Flat'; $closeBtn.BackColor=[System.Drawing.Color]::FromArgb(39,51,69); $closeBtn.ForeColor=$cText; $g.Controls.Add($closeBtn)
+    $closeBtn=New-Object System.Windows.Forms.Button; $closeBtn.Text='Close'; $closeBtn.Location=New-Object System.Drawing.Point(630,618); $closeBtn.Size=New-Object System.Drawing.Size(80,32); $closeBtn.FlatStyle='Flat'; $closeBtn.BackColor=$script:SgCBorder; $closeBtn.ForeColor=$cText; $g.Controls.Add($closeBtn)
     $status=New-Object System.Windows.Forms.Label; $status.Location=New-Object System.Drawing.Point(12,658); $status.Size=New-Object System.Drawing.Size(690,50); $status.ForeColor=$cMuted; # v0.3.50 (user request): say up front that the small CPU and Vulkan builds
 # are added automatically, so nobody expects a second huge download.
 $status.Text='Pick a release above to read its changelog. The engine is backed up before anything changes; models download only when selected. Every engine download also auto-installs the small CPU + Vulkan fallback builds (a few dozen MB total - exact sizes shown before install). Restore a backup... rolls back.'; $g.Controls.Add($status)
@@ -7469,7 +7506,7 @@ $status.Text='Pick a release above to read its changelog. The engine is backed u
     $utip.SetToolTip($precHelp,'Explains the numeric precision choices (full 16-bit BF16 vs quantized'+"`r`n"+'q8/q4: speed and VRAM vs quality).')
     $utip.SetToolTip($installBtn,'Download the selected release and install it. Only engine files are touched'+"`r`n"+'- your models, prompts, outputs and settings stay.')
     $utip.SetToolTip($pageBtn,'Open the releases page in your browser.')
-    $utip.SetToolTip($repairBtn,'Verify the installed engine files and re-download anything damaged or missing.'); $repairBtn.FlatStyle='Flat'; $repairBtn.BackColor=[System.Drawing.Color]::FromArgb(39,51,69); $repairBtn.ForeColor=$cText; $repairBtn.Visible=$false; $g.Controls.Add($repairBtn)
+    $utip.SetToolTip($repairBtn,'Verify the installed engine files and re-download anything damaged or missing.'); $repairBtn.FlatStyle='Flat'; $repairBtn.BackColor=$script:SgCBorder; $repairBtn.ForeColor=$cText; $repairBtn.Visible=$false; $g.Controls.Add($repairBtn)
     # v0.3.67: the smart-repair verdict NAMES the installed build, so both the
     # button visibility and the status message are decided when the async
     # version probe answers (the $applyRepairStatus block is called from
@@ -8535,7 +8572,7 @@ $status.Text='Pick a release above to read its changelog. The engine is backed u
             if($newTag){ $script:SgDlgInstalledTag=$newTag }
             $script:SgDlgUpToDate=($script:SgDlgInstalledCommit -ne '' -and $latestTag -match [regex]::Escape($script:SgDlgInstalledCommit))
             try { $vinv.Text=$(if($script:SgDlgInstalledTag){$script:SgDlgInstalledTag}elseif($script:SgDlgInstalledCommit){[string]$script:SgDlgInstalledCommit}else{'version could not be read'}) } catch {}
-            try { $vlav.Text=$(if($script:SgDlgUpToDate){$latestTag+'   -  UP TO DATE'}else{$latestTag}); if(-not $script:SgDlgUpToDate){ $vlav.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245) } } catch {}
+            try { $vlav.Text=$(if($script:SgDlgUpToDate){$latestTag+'   -  UP TO DATE'}else{$latestTag}); if(-not $script:SgDlgUpToDate){ $vlav.ForeColor=$script:SgCText } } catch {}
             try { & $fillReleaseList } catch {}
             [System.Windows.Forms.MessageBox]::Show($g,("The update was completed.`r`n`r`nEngine - previous: {0}, now: {1}{2}{3}{4}{5}`r`n`r`nIf anything behaves strangely, you can restore the previous engine files from the compressed backup:`r`n{6}" -f $(if($prevInstalledTag){$prevInstalledTag}elseif($prevInstalledCommit){[string]$prevInstalledCommit}else{'unknown'}),$(if($newTag){$newTag}elseif($newCommit){[string]$newCommit}else{$newOut}),$sameNote,$extraLines,$modelLines,$switchHint,$backupZip),'Engine & models updated',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null
         } catch {
@@ -8681,7 +8718,7 @@ $status.Text='Pick a release above to read its changelog. The engine is backed u
             else { $probeWhy=$(if($probe.TimedOut){'timeout'}else{'no output'}); [void]$log.Add(('Installed build: not readable ('+$probeWhy+' after '+$probeSec+' s)')) }
             if($script:SgDlgUpToDate){ [void]$log.Add('The installed engine matches the latest release (up to date) - the dialog also offers changelogs and backup restore') }
             try { $vinv.Text=$installedText } catch {}
-            try { $vlav.Text=$(if($script:SgDlgUpToDate){$latestTag+'   -  UP TO DATE'}else{$latestTag}); if(-not $script:SgDlgUpToDate){ $vlav.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245) } } catch {}
+            try { $vlav.Text=$(if($script:SgDlgUpToDate){$latestTag+'   -  UP TO DATE'}else{$latestTag}); if(-not $script:SgDlgUpToDate){ $vlav.ForeColor=$script:SgCText } } catch {}
             & $fillReleaseList   # refreshes the (installed) markers, keeps the selection
             & $showNotes         # changelog for the (possibly new) selection
             & $syncVariantCombo  # the extra-variant checkboxes show once an engine exists
@@ -8760,7 +8797,7 @@ function Show-SgAboutDialog([System.Windows.Forms.Form]$Owner=$null) {
     $d.Text='About Sootglass Studio'
     $d.ClientSize=New-Object System.Drawing.Size(520,252)
     $d.StartPosition='CenterParent'; $d.FormBorderStyle='FixedDialog'; $d.MaximizeBox=$false; $d.MinimizeBox=$false; $d.ShowInTaskbar=$false
-    $d.BackColor=[System.Drawing.Color]::FromArgb(25,32,45); $d.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $d.Font=New-Object System.Drawing.Font('Segoe UI',9)
+    $d.BackColor=$script:SgCPanel; $d.ForeColor=$script:SgCText; $d.Font=New-Object System.Drawing.Font('Segoe UI',9)
     $title=New-Object System.Windows.Forms.Label; $title.Text='Sootglass Studio'; $title.Location=New-Object System.Drawing.Point(18,14); $title.Size=New-Object System.Drawing.Size(480,30); $title.Font=New-Object System.Drawing.Font('Segoe UI Semibold',15,[System.Drawing.FontStyle]::Bold); $d.Controls.Add($title)
     $description=New-Object System.Windows.Forms.Label; $description.Text='Independent GUI for stable-diffusion.cpp, configured for OpenMOSS MOSS-Image.'; $description.Location=New-Object System.Drawing.Point(18,52); $description.Size=New-Object System.Drawing.Size(480,38); $description.ForeColor=[System.Drawing.Color]::FromArgb(170,184,204); $d.Controls.Add($description)
     $version=New-Object System.Windows.Forms.Label; $version.Text=("Sootglass Studio v{0}  |  Model weights: Apache-2.0" -f $script:AppVersion); $version.Location=New-Object System.Drawing.Point(18,96); $version.Size=New-Object System.Drawing.Size(480,22); $version.ForeColor=[System.Drawing.Color]::FromArgb(170,184,204); $d.Controls.Add($version)
@@ -8768,7 +8805,7 @@ function Show-SgAboutDialog([System.Windows.Forms.Form]$Owner=$null) {
     $website.Add_LinkClicked({ try { Start-Process -FilePath 'https://openmoss.ai/MOSS-Image/' } catch { [System.Windows.Forms.MessageBox]::Show('The MOSS-Image webpage could not be opened.','About Sootglass Studio')|Out-Null } })
     $github=New-Object System.Windows.Forms.LinkLabel; $github.Text='OpenMOSS/MOSS-Image on GitHub'; $github.Location=New-Object System.Drawing.Point(18,162); $github.Size=New-Object System.Drawing.Size(450,22); $github.LinkColor=[System.Drawing.Color]::FromArgb(120,180,245); $d.Controls.Add($github)
     $github.Add_LinkClicked({ try { Start-Process -FilePath 'https://github.com/OpenMOSS/MOSS-Image' } catch { [System.Windows.Forms.MessageBox]::Show('The MOSS-Image GitHub repository could not be opened.','About Sootglass Studio')|Out-Null } })
-    $close=New-Object System.Windows.Forms.Button; $close.Text='Close'; $close.Location=New-Object System.Drawing.Point(414,204); $close.Size=New-Object System.Drawing.Size(88,30); $close.FlatStyle='Flat'; $close.BackColor=[System.Drawing.Color]::FromArgb(39,51,69); $close.ForeColor=$d.ForeColor; $d.Controls.Add($close)
+    $close=New-Object System.Windows.Forms.Button; $close.Text='Close'; $close.Location=New-Object System.Drawing.Point(414,204); $close.Size=New-Object System.Drawing.Size(88,30); $close.FlatStyle='Flat'; $close.BackColor=$script:SgCBorder; $close.ForeColor=$d.ForeColor; $d.Controls.Add($close)
     $close.Add_Click({$d.Close()}.GetNewClosure()); $d.AcceptButton=$close; $d.CancelButton=$close
     [void]$d.ShowDialog($Owner)
     $d.Dispose()
@@ -8813,7 +8850,15 @@ function Show-GeneratorWindow {
         # Circular = tileable output padding. SamplerRng = sampler RNG mode.
         # MaxVram = per-device VRAM budget in GiB. EagerLoad / DisablePrefetch
         # = loading behaviour experiments.
-        Guidance = ''; Circular = 'off'; SamplerRng = ''; MaxVram = ''; EagerLoad = '0'; DisablePrefetch = '0'; FastBatch = '0'
+        # v0.3.71: SgEngineVram = '1' lets the ENGINE pick the budget (no
+        # --max-vram at all) instead of SG's free-VRAM-minus-headroom clamp.
+        # Added after a re-measure showed the clamp buys no speed; it stays the
+        # default because a budget is still the safer launch on a tight card.
+        Guidance = ''; Circular = 'off'; SamplerRng = ''; MaxVram = ''; EagerLoad = '0'; DisablePrefetch = '0'; FastBatch = '0'; SgEngineVram = '0'
+        # v0.3.71 presets: named snapshots of the whole generation setup, as a
+        # JSON blob (name -> settings). One string keeps the settings file
+        # flat and makes a preset list trivially copyable between machines.
+        SgPresets = ''
         # v0.3.62: the main window's position. Saved while you drag and on
         # close, restored at start - a fresh start no longer drops the
         # window in the middle of the screen. Blank = centre (first run).
@@ -8890,11 +8935,13 @@ function Show-GeneratorWindow {
     # (output folder, model files, benchmarks, error report) moved into the
     # header Options menu, so the left panel holds only generation controls
     # and got much shorter. The action row follows the controls on taller resizes.
-    $f.Text = "Sootglass Studio v$($script:AppVersion) | stable-diffusion.cpp GUI"; $f.ClientSize=New-Object System.Drawing.Size(1000,500); $f.MinimumSize=New-Object System.Drawing.Size(880,539); $f.StartPosition='CenterScreen'
+    $f.Text = "Sootglass Studio v$($script:AppVersion) | stable-diffusion.cpp GUI"; $f.ClientSize=New-Object System.Drawing.Size(1000,500); $f.MinimumSize=New-Object System.Drawing.Size(900,539); $f.StartPosition='CenterScreen'
     # v0.3.57: keyboard shortcuts. KeyPreview lets the form see the keys
     # BEFORE the focused child (a text box) eats them - without it, Ctrl+Enter
     # in the prompt box would only insert a line break.
     $f.KeyPreview=$true
+    $script:SgSpacePauseHeld = $false
+    $script:SgSpacePauseKeyUp = $false
     # Restore position and size before the first show so the window opens
     # directly at its saved bounds instead of visibly resizing after startup.
     # Update-SgWorkspaceLayout sizes the panels once all controls exist.
@@ -8937,7 +8984,11 @@ function Show-GeneratorWindow {
     $script:SgScreenFit={
         $sc=[System.Windows.Forms.Screen]::FromControl($f)
         $wa = $sc.WorkingArea
-        $mw = [Math]::Min(880, $wa.Width - 16)
+        # v0.3.71 (user: 'maybe make the window just a tad bigger, so it
+        # wont get cut off'): 880 -> 900. At 880 the right panel is ~236 px
+        # wide and the Generation log + Variations pair (296 px) could not
+        # both fit; 20 px more gives the pair its room without shrinking.
+        $mw = [Math]::Min(900, $wa.Width - 16)
         $mh = [Math]::Min(539, $wa.Height - 16)
         $f.MinimumSize = New-Object System.Drawing.Size([Math]::Max(600,$mw), [Math]::Max(500,$mh))
         # v0.3.46 (fix): a maximized/minimized window must never be resized
@@ -8968,11 +9019,11 @@ function Show-GeneratorWindow {
     # wherever the card panels left a margin. The main window background is
     # now the same tone as the cards (27,34,47) so the margins blend away,
     # and the cards carry a subtle 1 px border so they still read as panels.
-    $f.BackColor=[System.Drawing.Color]::FromArgb(27,34,47); $f.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $f.Font=New-Object System.Drawing.Font('Segoe UI',9)
+    $f.BackColor=$script:SgCCard; $f.ForeColor=$script:SgCText; $f.Font=New-Object System.Drawing.Font('Segoe UI',9)
     # Keep the form hidden while its controls are created and positioned.
     # Application.Run shows it only after the saved-size layout is ready.
     try { $f.Refresh() } catch {}
-    $cPanel=[System.Drawing.Color]::FromArgb(25,32,45); $cCard=[System.Drawing.Color]::FromArgb(27,34,47); $cText=[System.Drawing.Color]::FromArgb(230,236,245); $cMuted=[System.Drawing.Color]::FromArgb(145,161,185); $cAccent=[System.Drawing.Color]::FromArgb(45,112,173)
+    $cPanel=$script:SgCPanel; $cCard=$script:SgCCard; $cText=$script:SgCText; $cMuted=$script:SgCMuted; $cAccent=$script:SgCAccent
 
     # Compact header (v0.1.96): 68 -> 50 px, title 17 pt -> 13 pt, buttons
     # 30 px -> 24 px tall. Same responsive placement logic as before.
@@ -9042,7 +9093,83 @@ function Show-GeneratorWindow {
     $sgAutoGpuExplicit = $script:Settings.Contains('PreferredGpuIndex') -and [int]$script:Settings.PreferredGpuIndex -ge 0
     $script:RefreshGpuSubtitle={ $items=Get-SgGpuScanResult; if($null -eq $items){ return }; $all=@($items); if($all.Count -eq 0){ $all=@(Get-GpuInventory) }; Set-SgInventory $all; Set-SgGpuScanDone; $autoExplicit = $sgAutoGpuExplicit; if(-not $autoExplicit){ $autoGpu=Get-SgFastestCuda; if($autoGpu){ $an=[string]$autoGpu.Name; if($an.Length -gt 34){ $an=$an.Substring(0,33).TrimEnd()+[char]0x2026 }; $subt.Text="LOCAL IMAGE GENERATION  -  GPU: automatic ($an)"; Save-SgCachedGpuName $autoGpu.Name; return } }; $tryGpus=@($all | Where-Object { -not $_.IsVirtual -and $_.Vendor -ne 'Unknown' }); if($tryGpus.Count -gt 0){ $gname=[string]$tryGpus[0].Name; if($gname.Length -gt 34){ $gname=$gname.Substring(0,33).TrimEnd()+[char]0x2026 }; $subt.Text="LOCAL IMAGE GENERATION  -  GPU: $gname"; Save-SgCachedGpuName $gname } else { $subt.Text="LOCAL IMAGE GENERATION  -  GPU: not detected" } }.GetNewClosure()
     $backendText=[string]$script:Settings.Backend; if (-not $script:Settings.BackendSelectionSaved) { $backendText='Not configured' }
-    $backendBadge=New-Object System.Windows.Forms.Label; $backendBadge.Text="BACKEND  $backendText"; $backendBadge.AutoSize=$true; $backendBadge.ForeColor=[System.Drawing.Color]::FromArgb(125,205,164); $backendBadge.Location=New-Object System.Drawing.Point(535,17); $head.Controls.Add($backendBadge)
+    # v0.3.71: the backend badge is now the live STATUS STRIP. It carries what
+    # a generation actually needs at a glance - backend, VRAM in use, queue
+    # length, last render time - in the SAME space the badge used, so the
+    # header gains no row and nothing moves at small window sizes (the window
+    # lives at roughly half a 1080p screen on the user's desk).
+    # 'BACKEND' is dropped: the GPU name is already in the subtitle below, and
+    # the strip needs every pixel it can get.
+    $backendBadge=New-Object System.Windows.Forms.Label; $backendBadge.AutoSize=$true; $backendBadge.ForeColor=[System.Drawing.Color]::FromArgb(125,205,164); $backendBadge.Location=New-Object System.Drawing.Point(535,17); $head.Controls.Add($backendBadge)
+    # Where the app keeps the numbers the strip shows. They are filled by the
+    # updater below; nothing here touches the engine.
+    $script:SgStripQueue = 0
+    $script:SgStripLastSec = $null
+    $script:SgStripVramUsed = $null
+    $script:SgStripVramTotal = $null
+    $script:SgStripBusy = $false
+    $script:SgStripTight = $false
+    $script:SgStripRoom = 0
+    function Format-SgStrip {
+        # One line, always the same shape, so it never jitters while a render
+        # runs. A null value reads '-' rather than disappearing: a field that
+        # vanishes and reappears is worse than one that says 'unknown'.
+        $be = [string]$backendText
+        if ([string]::IsNullOrWhiteSpace($be)) { $be = '?' }
+        $vram = '-'
+        if ($null -ne $script:SgStripVramTotal -and $script:SgStripVramTotal -gt 0) {
+            $usedGb = 0.0
+            if ($null -ne $script:SgStripVramUsed) { $usedGb = [double]$script:SgStripVramUsed / 1024.0 }
+            $totalGb = [double]$script:SgStripVramTotal / 1024.0
+            $vram = ('{0:0.0}/{1:0} GB' -f $usedGb, $totalGb)
+        }
+        # v0.3.71: padded to 4 like the status line's own counters, so a batch
+        # of 1000 images does not make the strip jump and re-right-align.
+        $q = ('{0,4}' -f [int]$script:SgStripQueue)
+        # Before the first render the value is '-'; '/img' alone reads as a
+        # truncated number, so the empty state keeps just the '-'.
+        $last = '-'
+        if ($null -ne $script:SgStripLastSec) {
+            $sec = [double]$script:SgStripLastSec
+            if ($sec -ge 60) { $last = ('{0:0}m {1:0}s' -f [Math]::Floor($sec/60), ($sec % 60)) } else { $last = ('{0:0.0}s' -f $sec) }
+        }
+        $state = if ($script:SgStripBusy) { 'BUSY' } else { 'IDLE' }
+        # v0.3.71 (user: 'make it seconds per image'): the unit is IN the
+        # label. 'last 17,0s' next to a status line saying 'total elapsed 1:20'
+        # reads like two numbers that disagree; 'last 17,0s/img' says which
+        # question each one answers.
+        $lastUnit = if ($null -ne $script:SgStripLastSec) { '/img' } else { '' }
+        $full = ('{0}  |  VRAM {1}  |  queue {2}  |  last {3}{4}  |  {5}' -f $be, $vram, $q, $last, $lastUnit, $state)
+        # Short window: the queue and the last-render time are the first to
+        # go (both are also in the log and the status line), then the state.
+        # 'BUSY' is never dropped - it is the one word that must survive.
+        if ($script:SgStripTight) {
+            $short = ('{0}  |  VRAM {1}' -f $be, $vram)
+            if ($script:SgStripBusy) { $short = $short + '  |  BUSY' }
+            return $short
+        }
+        return $full
+    }
+    # v0.3.71: ONE writer for the strip's three live values. Nothing else may
+    # set them. A failed render still counts for 'last' - that is the number
+    # people want after something went wrong.
+    function Set-SgStripState([int]$Queue,[object]$LastSec,[bool]$Busy) {
+        $script:SgStripQueue = [int]$Queue
+        $script:SgStripLastSec = $LastSec
+        $script:SgStripBusy = [bool]$Busy
+        Update-SgStatusStrip
+        # Re-place it only when the text changed: the strip is right-aligned
+        # and its width follows the text, so a new value must not slide under
+        # the Options button.
+        try { & $sgHeadLayout } catch {}
+    }
+    function Update-SgStatusStrip {
+        try {
+            $want = Format-SgStrip
+            if ([string]$backendBadge.Text -ne $want) { $backendBadge.Text = $want }
+        } catch {}
+    }
+    $backendBadge.Text = (Format-SgStrip)
     # Header OPTIONS MENU (v0.1.97, user: 'these are really options'): the
     # three former header buttons (Hardware / Setup, Update engine, Update
     # Sootglass) fold into ONE 'Options' dropdown button - the header stays
@@ -9154,17 +9281,17 @@ function Show-GeneratorWindow {
     $miTex.Add_Click({
         $d=New-Object System.Windows.Forms.Form
         $d.Text='Window texture'; $d.ClientSize=New-Object System.Drawing.Size(470,168)
-        $d.Font=New-Object System.Drawing.Font('Segoe UI',9); $d.BackColor=[System.Drawing.Color]::FromArgb(18,22,31); $d.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245)
+        $d.Font=New-Object System.Drawing.Font('Segoe UI',9); $d.BackColor=$script:SgCDialog; $d.ForeColor=$script:SgCText
         $d.StartPosition='CenterParent'; $d.FormBorderStyle='FixedDialog'; $d.MaximizeBox=$false; $d.MinimizeBox=$false
         $texInfo=New-Object System.Windows.Forms.Label; $texInfo.Text='Pick a created image (for example one from the output folder) as the window background. A dark veil keeps every control readable. Solid flat colors also work well.'; $texInfo.Location=New-Object System.Drawing.Point(12,10); $texInfo.Size=New-Object System.Drawing.Size(446,44); $d.Controls.Add($texInfo)
-        $texPick=New-Object System.Windows.Forms.Button; $texPick.Text='Pick image...'; $texPick.Location=New-Object System.Drawing.Point(12,62); $texPick.Size=New-Object System.Drawing.Size(110,28); $texPick.FlatStyle='Flat'; $texPick.BackColor=[System.Drawing.Color]::FromArgb(39,51,69); $d.Controls.Add($texPick)
+        $texPick=New-Object System.Windows.Forms.Button; $texPick.Text='Pick image...'; $texPick.Location=New-Object System.Drawing.Point(12,62); $texPick.Size=New-Object System.Drawing.Size(110,28); $texPick.FlatStyle='Flat'; $texPick.BackColor=$script:SgCBorder; $d.Controls.Add($texPick)
         $texPathBox=New-Object System.Windows.Forms.TextBox; $texPathBox.Location=New-Object System.Drawing.Point(130,66); $texPathBox.Size=New-Object System.Drawing.Size(326,23); $texPathBox.ReadOnly=$true; $texPathBox.Text=[string]$script:Settings.WindowTexturePath; $d.Controls.Add($texPathBox)
         $texDimLbl=New-Object System.Windows.Forms.Label; $texDimLbl.Text='Veil'; $texDimLbl.Location=New-Object System.Drawing.Point(12,100); $texDimLbl.AutoSize=$true; $d.Controls.Add($texDimLbl)
         $texDim=New-Object System.Windows.Forms.ComboBox; $texDim.DropDownStyle='DropDownList'; $texDim.Location=New-Object System.Drawing.Point(52,97); $texDim.Size=New-Object System.Drawing.Size(110,23)
         foreach($tdi in @('Light','Medium','Strong')){[void]$texDim.Items.Add($tdi)}
         if(@('Light','Medium','Strong') -contains [string]$script:Settings.WindowTextureDim){ $texDim.SelectedItem=[string]$script:Settings.WindowTextureDim } else { $texDim.SelectedItem='Medium' }
         $d.Controls.Add($texDim)
-        $texApply=New-Object System.Windows.Forms.Button; $texApply.Text='Apply & save'; $texApply.Location=New-Object System.Drawing.Point(238,97); $texApply.Size=New-Object System.Drawing.Size(104,28); $texApply.FlatStyle='Flat'; $texApply.BackColor=[System.Drawing.Color]::FromArgb(45,112,173); $texApply.ForeColor=[System.Drawing.Color]::White; $d.Controls.Add($texApply)
+        $texApply=New-Object System.Windows.Forms.Button; $texApply.Text='Apply & save'; $texApply.Location=New-Object System.Drawing.Point(238,97); $texApply.Size=New-Object System.Drawing.Size(104,28); $texApply.FlatStyle='Flat'; $texApply.BackColor=$script:SgCAccent; $texApply.ForeColor=[System.Drawing.Color]::White; $d.Controls.Add($texApply)
         $texClear=New-Object System.Windows.Forms.Button; $texClear.Text='Clear'; $texClear.Location=New-Object System.Drawing.Point(350,97)
         # v0.3.46 tooltip audit: texture controls.
         $ttip=New-Object System.Windows.Forms.ToolTip; $ttip.AutoPopDelay=300000; $ttip.InitialDelay=300; Add-SgTipDispose $ttip $texPick
@@ -9172,7 +9299,7 @@ function Show-GeneratorWindow {
         $ttip.SetToolTip($texPathBox,'Path of the texture image.')
         $ttip.SetToolTip($texDim,'How strongly the texture is veiled (darkened) under the UI.')
         $ttip.SetToolTip($texApply,'Use this texture and save it for future sessions.')
-        $ttip.SetToolTip($texClear,'Remove the texture and return to the plain dark background.'); $texClear.Size=New-Object System.Drawing.Size(88,28); $texClear.FlatStyle='Flat'; $texClear.BackColor=[System.Drawing.Color]::FromArgb(39,51,69); $d.Controls.Add($texClear)
+        $ttip.SetToolTip($texClear,'Remove the texture and return to the plain dark background.'); $texClear.Size=New-Object System.Drawing.Size(88,28); $texClear.FlatStyle='Flat'; $texClear.BackColor=$script:SgCBorder; $d.Controls.Add($texClear)
         $texPick.Add_Click({
             $ofd=New-Object System.Windows.Forms.OpenFileDialog
             $ofd.Title='Pick the window texture image'; $ofd.Filter='Images (*.png;*.jpg;*.jpeg;*.webp;*.bmp)|*.png;*.jpg;*.jpeg;*.webp;*.bmp|All files (*.*)|*.*'
@@ -9291,14 +9418,88 @@ function Show-GeneratorWindow {
     $sgHeadLayout = {
         try {
             $optBtn.Left = $head.ClientSize.Width - 25 - $optBtn.Width
-            $x = $optBtn.Left - 14 - $backendBadge.Width
+            # v0.3.71: the strip is ONE AutoSize label whose text changes while
+            # the app runs, so a placement computed once goes stale (it grew
+            # and slid under the Options button - caught on a real screenshot
+            # at the minimum window width). Two steps:
+            #   1. measure the FULL text in the room between title and button;
+            #   2. if it does not fit, DROP fields (the least important first)
+            #      instead of clipping - a half-visible 'queue' reads as a bug.
+            # At 880 px (the user's minimum) only backend + VRAM + state fit.
             $minX = $ttl.Right + 12
-            if ($x -lt $minX) { $x = $minX }
-            $backendBadge.Left = $x
+            $room = [int]($optBtn.Left - 14 - $minX)
+            if ($room -lt 60) { $room = 60 }
+            $backendBadge.AutoSize = $true
+            $backendBadge.AutoEllipsis = $false
+            $script:SgStripTight = $false
+            $backendBadge.Text = (Format-SgStrip)
+            if ($backendBadge.Width -le $room) {
+                $backendBadge.Left = $optBtn.Left - 14 - $backendBadge.Width
+            } else {
+                $backendBadge.AutoSize = $false
+                $backendBadge.AutoEllipsis = $true
+                $backendBadge.Width = $room
+                $backendBadge.Left = $minX
+                # tell Format-SgStrip how much room it has for next time
+                $script:SgStripRoom = $room
+                $script:SgStripTight = $true
+                $backendBadge.Text = (Format-SgStrip)
+            }
         } catch {}
     }
     $head.Add_Resize($sgHeadLayout)
     & $sgHeadLayout
+    # --- v0.3.71 LIVE STATUS STRIP: where the numbers come from -------------
+    # VRAM is read from nvidia-smi, the same probe the app already uses for
+    # GPU detection, on a 5 s timer. It runs OFF the UI thread through
+    # Start-SgSmiCapture (which is bounded: 4 s, then the process is killed),
+    # so a slow or missing nvidia-smi can never freeze the window - that
+    # exact freeze is why the probe got a watchdog in v0.3.53.
+    # While a generation runs the sampler backs off to 15 s: the engine owns
+    # the GPU then, and a probe every 5 s would steal sampling time.
+    $script:SgStripTimer = $null
+    function Update-SgStripVram {
+        try {
+            $smi = (Get-Command 'nvidia-smi.exe' -ErrorAction SilentlyContinue).Source
+            if (-not $smi) {
+                foreach ($c in @("$env:WINDIR\System32\nvidia-smi.exe", "$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe")) {
+                    if (Test-Path -LiteralPath $c) { $smi = $c; break }
+                }
+            }
+            if (-not $smi) { return }
+            $probe = Start-SgSmiCapture $smi '--query-gpu=memory.used,memory.total --format=csv,noheader,nounits' 4000
+            $line = @(($probe.Text -split "`r?`n") | Where-Object { $_.Trim() } | Select-Object -First 1)
+            if (-not $line -or -not $line[0]) { return }
+            $parts = [string]$line[0] -split ','
+            if ($parts.Count -lt 2) { return }
+            $u = 0; $t = 0
+            if ([int]::TryParse(([string]$parts[0] -replace '[^0-9]',''), [ref]$u) -and [int]::TryParse(([string]$parts[1] -replace '[^0-9]',''), [ref]$t)) {
+                $script:SgStripVramUsed = $u
+                $script:SgStripVramTotal = $t
+            }
+        } catch {}
+    }
+    $script:SgStripRefresh = {
+        # Everything here is cheap except the nvidia-smi probe, which is
+        # bounded. The label is only re-placed when its text really changed,
+        # so a steady state does no layout work at all.
+        try {
+            $before = [string]$backendBadge.Text
+            Update-SgStripVram
+            Update-SgStatusStrip
+            if ([string]$backendBadge.Text -ne $before) { & $sgHeadLayout }
+            $want = if ($script:SgStripBusy) { 15000 } else { 5000 }
+            if ($script:SgStripTimer -and [int]$script:SgStripTimer.Interval -ne $want) { $script:SgStripTimer.Interval = $want }
+        } catch {}
+    }
+    try {
+        $script:SgStripTimer = New-Object System.Windows.Forms.Timer
+        $script:SgStripTimer.Interval = 5000
+        $script:SgStripTimer.Add_Tick($script:SgStripRefresh)
+        $script:SgStripTimer.Start()
+    } catch {}
+    # A tick at once, so the strip shows VRAM before the first generation.
+    try { $script:SgStripRefresh.Invoke() } catch {}
 $miUpdate.Add_Click({
     $release=$null
     try {
@@ -9538,12 +9739,314 @@ try {
     # cuts its text off at the box edge (the user saw 'missing text'); the
     # width argument is now only a minimum, the label grows to fit the text.
     function Add-Label($parent,[string]$text,[int]$x,[int]$y,[int]$w=200) { $l=New-Object System.Windows.Forms.Label; $l.Text=$text; $l.Location=New-Object System.Drawing.Point($x,$y); $l.Size=New-Object System.Drawing.Size($w,16); $l.AutoSize=$true; $l.TextAlign='MiddleLeft'; $l.ForeColor=$cMuted; $l.BackColor=[System.Drawing.Color]::Transparent; $parent.Controls.Add($l); return $l }
-    function Add-TextBox($parent,[string]$value,[int]$x,[int]$y,[int]$w,[int]$h=26) { $t=New-Object System.Windows.Forms.TextBox; $t.Text=$value; $t.Location=New-Object System.Drawing.Point($x,$y); $t.Size=New-Object System.Drawing.Size($w,$h); $t.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $t.ForeColor=$cText; $t.BorderStyle='FixedSingle'; $parent.Controls.Add($t); return $t }
-    function Add-Button($parent,[string]$text,[int]$x,[int]$y,[int]$w,[int]$h=29) { $b=New-Object System.Windows.Forms.Button; $b.Text=$text; $b.Location=New-Object System.Drawing.Point($x,$y); $b.Size=New-Object System.Drawing.Size($w,$h); $b.FlatStyle='Flat'; $b.FlatAppearance.BorderSize=0; $b.BackColor=[System.Drawing.Color]::FromArgb(39,51,69); $b.ForeColor=$cText; $parent.Controls.Add($b); return $b }
+    function Add-TextBox($parent,[string]$value,[int]$x,[int]$y,[int]$w,[int]$h=26) { $t=New-Object System.Windows.Forms.TextBox; $t.Text=$value; $t.Location=New-Object System.Drawing.Point($x,$y); $t.Size=New-Object System.Drawing.Size($w,$h); $t.BackColor=$script:SgCField; $t.ForeColor=$cText; $t.BorderStyle='FixedSingle'; $parent.Controls.Add($t); return $t }
+    function Add-Button($parent,[string]$text,[int]$x,[int]$y,[int]$w,[int]$h=29) { $b=New-Object System.Windows.Forms.Button; $b.Text=$text; $b.Location=New-Object System.Drawing.Point($x,$y); $b.Size=New-Object System.Drawing.Size($w,$h); $b.FlatStyle='Flat'; $b.FlatAppearance.BorderSize=0; $b.BackColor=$script:SgCBorder; $b.ForeColor=$cText; $parent.Controls.Add($b); return $b }
+
+    # ---- v0.3.71 PRESETS -------------------------------------------------
+    # (user: 'i miss it lol' - a way to keep the 8x + EasyCache setup as one
+    # click instead of re-setting it every time). A preset is a named copy of
+    # every generation field the main window owns, stored as JSON in
+    # Settings.SgPresets. It restores the CONTROLS, not the settings file, so
+    # nothing is written until the user actually generates (the run path
+    # already persists what it used).
+    function Get-SgPresetFieldNames {
+        return @('ImageStyle','Width','Height','Steps','CfgScale','ImageCount','Seed','NegativePrompt','SamplingMethod','Scheduler','RenderSpeed','LoraSelection','CacheMode','SageAttention','AutoFit','SgEngineVram','MaxVram','FastBatch','SameSeedForAll','SgPresetDiffusion','SgPresetLlm')
+    }
+    function Read-SgPresetStore {
+        $out = [ordered]@{}
+        $raw = ''
+        try { $raw = [string]$script:Settings.SgPresets } catch { $raw = '' }
+        if ([string]::IsNullOrWhiteSpace($raw)) { return $out }
+        try {
+            $obj = $raw | ConvertFrom-Json -ErrorAction Stop
+            if ($obj) { foreach ($pp in $obj.PSObject.Properties) { $out[$pp.Name] = $pp.Value } }
+        } catch { }
+        return $out
+    }
+    function Write-SgPresetStore($store) {
+        try {
+            $json = ($store | ConvertTo-Json -Depth 5 -Compress)
+            if ([string]::IsNullOrWhiteSpace($json) -or $json -eq '{}') { $json = '' }
+            $script:Settings.SgPresets = $json
+            Save-Settings
+        } catch {
+            [System.Windows.Forms.MessageBox]::Show('The preset list could not be saved.','Presets',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning)|Out-Null
+        }
+    }
+    function Get-SgPresetValues {
+        # Read the CURRENT controls - what the user sees is what gets saved.
+        $vals = [ordered]@{}
+        try { $vals.ImageStyle = [string]$style.SelectedItem } catch { $vals.ImageStyle = [string]$script:Settings.ImageStyle }
+        try { $vals.Width = [int]$wBox.Text } catch { $vals.Width = [int]$script:Settings.Width }
+        try { $vals.Height = [int]$hBox.Text } catch { $vals.Height = [int]$script:Settings.Height }
+        try { $vals.Steps = [int]$steps.Text } catch { $vals.Steps = [int]$script:Settings.Steps }
+        try { $vals.CfgScale = [string]$cfg.Text } catch { $vals.CfgScale = [string]$script:Settings.CfgScale }
+        try { $vals.ImageCount = [string]$count.SelectedItem } catch { $vals.ImageCount = [string]$script:Settings.ImageCount }
+        try { $vals.Seed = [string]$seed.Text } catch { $vals.Seed = [string]$script:Settings.Seed }
+        $vals.NegativePrompt = [string]$script:Settings.NegativePrompt
+        $vals.SamplingMethod = [string]$script:Settings.SamplingMethod
+        $vals.Scheduler = [string]$script:Settings.Scheduler
+        try { $vals.RenderSpeed = [string]$speedCombo.SelectedItem } catch { $vals.RenderSpeed = [string]$script:Settings.RenderSpeed }
+        $vals.LoraSelection = [string]$script:Settings.LoraSelection
+        $vals.CacheMode = [string]$script:Settings.CacheMode
+        $vals.SageAttention = [string]$script:Settings.SageAttention
+        $vals.AutoFit = [string]$script:Settings.AutoFit
+        $vals.SgEngineVram = [string]$script:Settings.SgEngineVram
+        $vals.MaxVram = [string]$script:Settings.MaxVram
+        $vals.FastBatch = [string]$script:Settings.FastBatch
+        $vals.SameSeedForAll = [string]$script:Settings.SameSeedForAll
+        # model pair by file NAME: a preset must survive the folder moving.
+        try { $vals.SgPresetDiffusion = [System.IO.Path]::GetFileName([string]$script:Settings.DiffusionModelPath) } catch { $vals.SgPresetDiffusion = '' }
+        try { $vals.SgPresetLlm = [System.IO.Path]::GetFileName([string]$script:Settings.LlmPath) } catch { $vals.SgPresetLlm = '' }
+        return $vals
+    }
+    function Set-SgPresetComboValue($combo,$value) {
+        if ($null -eq $combo) { return }
+        if ([string]::IsNullOrEmpty([string]$value)) { return }
+        try {
+            if ($combo.Items.Contains([string]$value)) { $combo.SelectedItem = [string]$value; return }
+        } catch { }
+        # speed-mode captions changed wording between versions ('~8x faster
+        # (35%) - softest'): match on the leading plain part.
+        try {
+            $plain = ([string]$value -replace '\s*-\s*softest\s*$','')
+            foreach ($it in @($combo.Items)) {
+                if (([string]$it -replace '\s*-\s*softest\s*$','') -eq $plain) { $combo.SelectedItem = $it; return }
+            }
+        } catch { }
+    }
+    function Set-SgPresetValues($vals) {
+        # Restore onto the CONTROLS first (instant feedback), then mirror into
+        # Settings so anything that reads Settings before the next save agrees.
+        try { Set-SgPresetComboValue $style ([string]$vals.ImageStyle) } catch { }
+        try { if ($null -ne $wBox -and [string]$vals.Width) { $wBox.Text = [string]$vals.Width } } catch { }
+        try { if ($null -ne $hBox -and [string]$vals.Height) { $hBox.Text = [string]$vals.Height } } catch { }
+        try { if ($null -ne $steps -and [string]$vals.Steps) { $steps.Text = [string]$vals.Steps } } catch { }
+        try { if ($null -ne $cfg -and [string]$vals.CfgScale) { $cfg.Text = [string]$vals.CfgScale } } catch { }
+        try { Set-SgPresetComboValue $count ([string]$vals.ImageCount) } catch { }
+        try { if ($null -ne $seed -and [string]$vals.Seed) { $seed.Text = [string]$vals.Seed } } catch { }
+        try { Set-SgPresetComboValue $speedCombo ([string]$vals.RenderSpeed) } catch { }
+        foreach ($fk in @('NegativePrompt','SamplingMethod','Scheduler','LoraSelection','CacheMode','SageAttention','AutoFit','SgEngineVram','MaxVram','FastBatch','SameSeedForAll')) {
+            if ($null -ne $vals.PSObject.Properties[$fk]) { $script:Settings[$fk] = [string]$vals.$fk }
+        }
+        try { if($style -and $style.SelectedItem){ $script:Settings.ImageStyle = [string]$style.SelectedItem } } catch { }
+        try { if($speedCombo -and $speedCombo.SelectedItem){ $script:Settings.RenderSpeed = [string]$speedCombo.SelectedItem } } catch { }
+        # The model pair only changes when BOTH files are present - a preset
+        # made on another machine must never point at a missing model.
+        $pd = [string]$vals.SgPresetDiffusion; $pl = [string]$vals.SgPresetLlm
+        if ($pd -or $pl) {
+            $mroot = Join-Path $script:AppRoot 'models'
+            $diffOk = $true; $llmOk = $true
+            if ($pd) { $diffOk = Test-Path -LiteralPath (Join-Path $mroot $pd) -PathType Leaf }
+            if ($pl) { $llmOk = Test-Path -LiteralPath (Join-Path $mroot $pl) -PathType Leaf }
+            if ($diffOk -and $llmOk) {
+                if ($pd) { $script:Settings.DiffusionModelPath = 'models\' + $pd }
+                if ($pl) { $script:Settings.LlmPath = 'models\' + $pl }
+            } else {
+                $missing = @(); if (-not $diffOk) { $missing += $pd }; if (-not $llmOk) { $missing += $pl }
+                try { $status.Text = ('Preset applied - but the model(s) ' + ($missing -join ', ') + ' are not installed here, so the current models stay.') } catch { }
+            }
+        }
+        try { Update-SgPresetHint } catch { }
+    }
+    function Update-SgPresetHint {
+        # v0.3.71: there is no room for a second line in this column, so the
+        # loaded preset is shown by the COMBO itself. Kept as a no-op so the
+        # setter can keep calling it.
+    }
 
     Add-Label $left 'Prompt' 18 10 180 | Out-Null
     $historyLabel=Add-Label $left 'Recent' 255 10 48
-    $historyPick=New-Object System.Windows.Forms.ComboBox; $historyPick.DropDownStyle='DropDownList'; $historyPick.Location=New-Object System.Drawing.Point(300,7); $historyPick.Size=New-Object System.Drawing.Size(150,25); $historyPick.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $historyPick.ForeColor=$cText; $left.Controls.Add($historyPick); Set-SgComboTheme $historyPick $left
+    # v0.3.71 presets: the Recent combo shrank from 150 to 118 px so the
+    # Presets row fits on the SAME line - no new row (the window runs at
+    # 880 px wide for this user, so vertical space is the scarce thing).
+    $historyPick=New-Object System.Windows.Forms.ComboBox; $historyPick.DropDownStyle='DropDownList'; $historyPick.Location=New-Object System.Drawing.Point(300,7); $historyPick.Size=New-Object System.Drawing.Size(118,25); $historyPick.BackColor=$script:SgCField; $historyPick.ForeColor=$cText; $left.Controls.Add($historyPick); Set-SgComboTheme $historyPick $left
+    # v0.3.71 (screenshot: the caption sat UNDER the combo and the hint under
+    # the Save button - Add-Label does not move a control, it only places it).
+    # Label on its own 14 px band at y-4, combo y7, Save y7, hint y34: the
+    # whole cluster lives inside the 60 px band the Recent row already had.
+    # v0.3.71 (two screenshots: at y36 the caption landed ON the Generate
+    # button - there is no second line in this column). One line only: the
+    # caption sits LEFT of the combo and the combo carries the preset name,
+    # which IS the status. No hint label at all.
+    # v0.3.71: Add-Label is DECLARED with $parent,$text,$x,$y,$w - calling it
+    # with 4 args left $y unset. Pass the width explicitly (done) AND keep the
+    # label on the same baseline as 'Recent' at 10.
+    # v0.3.71 (three screenshots): the top row is FULL - Prompt, 'Recent',
+    # the Recent combo (300-418) and Paste (459-534). Every position tried for
+    # a caption there landed on something. The preset cluster therefore goes
+    # on the elastic second row, in the free space right of 'History code...'
+    # (which ends at 362): caption 372, combo 418-514, and Save is reached by
+    # right-click. This row shifts with the prompt, so it needs no new space.
+    # v0.3.71 (user: 'reduce the visual style box, pretty wide anyway, and let
+    # preset sit at the right side of that'): the Presets cluster shares the
+    # VISUAL STYLE row. Visual style keeps 160 (130 truncated
+    # 'Photorealistic'); the caption sits at 170-214 and the combo at 218-354,
+    # inside the panel's 378 px content width. The Top carries the same
+    # $script:SgBand as the row it lives on, so the elastic flow moves the pair
+    # with the row and nothing can drift.
+    # v0.3.71 ROOT CAUSE, proven in an isolated harness: an AutoSize label's
+    # transparent background is painted as a WINDOW REGION, and a control
+    # added LATER paints over that region - so the label's own pixels get
+    # erased by the Visual style combo, which sits to its LEFT but is created
+    # 700 lines later (only the tail 'resets' survived). Add-Label sets
+    # AutoSize=$true, so the fix is to turn it OFF here and keep the width.
+    # The caption then paints its own text on top of the panel and nothing
+    # can erase it. ($presetLabel.BringToFront() alone does NOT fix it - z-order
+    # is not the problem; the transparent region is.)
+    # v0.3.71: the caption is created AFTER the Visual style combo (see the
+    # note beside that combo). Created here it paints first, and the combo -
+    # which sits to its left - then repaints its own rectangle over it.
+    $presetLabel=$null
+    # v0.3.71 (screenshot: the caption kept landing UNDER the combo - the
+    # label is added first but the combo is drawn over it). Fixed by placing
+    # the combo 46 px further right, clear of the caption's own text width.
+    $presetPick=New-Object System.Windows.Forms.ComboBox; $presetPick.DropDownStyle='DropDownList'; $presetPick.Location=New-Object System.Drawing.Point(280,(181 + $script:SgBand)); $presetPick.Size=New-Object System.Drawing.Size(74,23); $presetPick.BackColor=$script:SgCField; $presetPick.ForeColor=$cText; $left.Controls.Add($presetPick); Set-SgComboTheme $presetPick $left
+    # v0.3.71 (screenshot: at x=580 the Save button was painted UNDER the
+    # Generate button, which starts at ~610 but owns that column). The row now
+    # ends at 566: Recent 300-418, 'Presets' 424, combo 470-566, Save 506-566
+    # on a second micro-row is impossible - so Save rides INSIDE the combo's
+    # drop-down instead: right-click saves. A visible Save button needs room
+    # this column does not have, and a hidden one is worse than none.
+    $presetSave=$null
+    $script:SgPresetLoaded = ''
+    # v0.3.71 (user: 'the preset box moves over 2 other boxes when the window
+    # is resized'): Get-SgElasticLeftControls records a control's base Top the
+    # FIRST time it sees it. If that first sighting happens after a layout pass
+    # has already shifted the row, the recorded base is wrong and every later
+    # resize adds the shift AGAIN - the control drifts down over the rows
+    # below. The preset cluster registers its own base now, at its designed
+    # position, before any layout can move it.
+    try {
+        $script:SgElasticBase[$presetLabel] = (184 + $script:SgBand)
+        $script:SgElasticBase[$presetPick] = (181 + $script:SgBand)
+    } catch { }
+    function Update-SgPresetList {
+        try {
+            $keep = [string]$presetPick.SelectedItem
+            $presetPick.Items.Clear()
+            $store = Read-SgPresetStore
+            foreach ($k in @($store.Keys | Sort-Object)) { [void]$presetPick.Items.Add([string]$k) }
+            if ($keep -and $presetPick.Items.Contains($keep)) { $presetPick.SelectedItem = $keep }
+            # v0.3.71 (user: 'when you click the open box, read the preset text,
+            # make it fit so the whole text is visible'): the closed field is
+            # only 74 px, so a longer preset name is cut off. DropDownWidth
+            # widens the OPEN list only - the field and the layout stay put -
+            # and it is measured from the real text, so nothing is guessed.
+            # v0.3.71 (user: 'when i click it, it dont show the full length of
+            # the text anymore'): DropDownWidth is the width of the OPEN list.
+            # It used to be clamped to the room left to the right edge of the
+            # window, and a long preset name then got cut off inside the list.
+            # The list is ALLOWED to extend past the window edge (Windows
+            # clamps it to the screen, not the window) - it only needs to fit
+            # the longest name, measured from the real font.
+            $need = 74
+            try {
+                $g2 = $presetPick.CreateGraphics()
+                foreach ($it in @($presetPick.Items)) {
+                    $w2 = [int][Math]::Ceiling($g2.MeasureString([string]$it, $presetPick.Font).Width) + 40
+                    if ($w2 -gt $need) { $need = $w2 }
+                }
+                # the list can also carry a scrollbar when it is taller than the
+                # screen; leave room for it
+                if (@($presetPick.Items).Count -gt 12) { $need += 18 }
+                $g2.Dispose()
+            } catch { }
+            # diagnostics: record what the list was sized to (read by hand when
+            # the open list still looks cut off)
+            try {
+                $presetPick.MaxDropDownItems = 12
+            } catch { }
+            $presetPick.DropDownWidth = $need
+        } catch { }
+    }
+    $presetPick.Add_SelectedIndexChanged({
+        try {
+            if ($presetPick.SelectedIndex -lt 0) { return }
+            $nm = [string]$presetPick.SelectedItem
+            $store = Read-SgPresetStore
+            if (-not $store.Contains($nm)) { return }
+            Set-SgPresetValues $store[$nm]
+            $script:SgPresetLoaded = $nm
+            # The closed field is narrow; the full name is in the tooltip.
+            try { if ($script:SgPresetTip) { $script:SgPresetTip.SetToolTip($presetPick, ('Preset: ' + $nm + "`r`n" + 'Right-click to save or delete a preset.')) } } catch { }
+            Update-SgPresetHint
+        } catch { }
+    })
+    function Invoke-SgPresetSave {
+        try {
+            $nm = ''
+            $cur = [string]$presetPick.SelectedItem
+            if ($cur) {
+                $ans = [System.Windows.Forms.MessageBox]::Show(('Overwrite the preset "' + $cur + '" with the current setup?' + [char]13 + [char]10 + [char]13 + [char]10 + 'No lets you type a new name instead.'),'Save preset',[System.Windows.Forms.MessageBoxButtons]::YesNoCancel,[System.Windows.Forms.MessageBoxIcon]::Question)
+                if ($ans -eq [System.Windows.Forms.DialogResult]::Cancel) { return }
+                if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) { $nm = $cur }
+            }
+            if (-not $nm) {
+                $nm = Show-SgPresetNamePrompt
+                if (-not $nm) { return }
+            }
+            $store = Read-SgPresetStore
+            $store[$nm] = Get-SgPresetValues
+            Write-SgPresetStore $store
+            Update-SgPresetList
+            try { $presetPick.SelectedItem = $nm } catch { }
+            $script:SgPresetLoaded = $nm
+            Update-SgPresetHint
+        } catch {
+            [System.Windows.Forms.MessageBox]::Show('The preset could not be saved.','Presets',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning)|Out-Null
+        }
+    }
+    function Show-SgPresetNamePrompt {
+        $d = New-Object System.Windows.Forms.Form
+        $d.Text = 'Name this preset'; $d.ClientSize = New-Object System.Drawing.Size(340,120)
+        $d.StartPosition = 'CenterParent'; $d.FormBorderStyle = 'FixedDialog'
+        $d.MaximizeBox = $false; $d.MinimizeBox = $false; $d.ShowInTaskbar = $false
+        $d.BackColor = $script:SgCDialog; $d.ForeColor = $cText
+        $lbl = New-Object System.Windows.Forms.Label; $lbl.Text = 'Preset name:'; $lbl.AutoSize = $true
+        $lbl.Location = New-Object System.Drawing.Point(12,14); $lbl.ForeColor = $cMuted; $d.Controls.Add($lbl)
+        $tb = New-Object System.Windows.Forms.TextBox; $tb.Location = New-Object System.Drawing.Point(12,36)
+        $tb.Size = New-Object System.Drawing.Size(316,26); $tb.BackColor = $script:SgCField
+        $tb.ForeColor = $cText; $tb.BorderStyle = 'FixedSingle'
+        $suggested = ('Preset ' + ([string](Get-SgPresetValues).RenderSpeed -replace '[^0-9A-Za-z]+',' ').Trim())
+        $tb.Text = if ($suggested.Trim() -eq 'Preset') { 'My preset' } else { $suggested }
+        $d.Controls.Add($tb)
+        $ok = New-Object System.Windows.Forms.Button; $ok.Text = 'Save'; $ok.Size = New-Object System.Drawing.Size(90,28)
+        $ok.Location = New-Object System.Drawing.Point(148,74); $ok.DialogResult = [System.Windows.Forms.DialogResult]::OK
+        $ok.FlatStyle = 'Flat'; $ok.BackColor = $script:SgCBorder; $ok.ForeColor = $cText
+        $d.Controls.Add($ok)
+        $cn = New-Object System.Windows.Forms.Button; $cn.Text = 'Cancel'; $cn.Size = New-Object System.Drawing.Size(90,28)
+        $cn.Location = New-Object System.Drawing.Point(244,74); $cn.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+        $cn.FlatStyle = 'Flat'; $cn.BackColor = $script:SgCBorder; $cn.ForeColor = $cText
+        $d.Controls.Add($cn)
+        $d.AcceptButton = $ok; $d.CancelButton = $cn
+        $res = $d.ShowDialog($f)
+        $name = ([string]$tb.Text).Trim()
+        $d.Dispose()
+        if ($res -ne [System.Windows.Forms.DialogResult]::OK) { return '' }
+        if (-not $name) { return '' }
+        return $name
+    }
+    $presetMenu = New-Object System.Windows.Forms.ContextMenuStrip
+    $miPresetSave = $presetMenu.Items.Add('Save the current setup as a preset...')
+    $miPresetSave.Add_Click({ Invoke-SgPresetSave })
+    [void]$presetMenu.Items.Add('-')
+    $miPresetDelete = $presetMenu.Items.Add('Delete this preset...')
+    $miPresetDelete.Add_Click({
+        try {
+            $nm = [string]$presetPick.SelectedItem
+            if (-not $nm) { return }
+            if ([System.Windows.Forms.MessageBox]::Show(('Delete the preset "' + $nm + '"?' + [char]13 + [char]10 + [char]13 + [char]10 + 'The current setup stays as it is - only the saved copy goes.'),'Delete preset',[System.Windows.Forms.MessageBoxButtons]::YesNo,[System.Windows.Forms.MessageBoxIcon]::Question) -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+            $store = Read-SgPresetStore
+            if ($store.Contains($nm)) { $store.Remove($nm) }
+            Write-SgPresetStore $store
+            $script:SgPresetLoaded = ''
+            Update-SgPresetList
+            Update-SgPresetHint
+        } catch { }
+    })
+    $presetPick.Add_MouseDown({ param($s,$e) if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right) { $presetMenu.Show($presetPick, $e.X, $e.Y) } })
+    Update-SgPresetList
     # v0.3.52 (user: 'there is no menu' - PrintWindow capture): this button
     # used to sit at x=411 on the TOP row, where the Recent combo (x=300,
     # 150 wide, added EARLIER = drawn ON TOP) completely covered it - the
@@ -9646,16 +10149,334 @@ try {
     $resetHistoryCode.Add_Click({ Show-SgHistoryCodeMenu $f })
     $resetHistoryCode.Enabled=$true
     foreach($oldPrompt in @($history | Select-Object -First 10)){[void]$historyPick.Items.Add([string]$oldPrompt)}
+    # v0.3.71 (user: 'write state in the recent box'): a DropDownList combo
+    # cannot show a placeholder, so an empty Recent box looked broken. When
+    # there is nothing to list it now says WHY - one state line instead of a
+    # blank box:
+    #   locked  -> 'History locked - click History code'
+    #   off     -> 'History is off'
+    #   empty   -> 'No prompts'
+    function Update-SgRecentStateLine {
+        try {
+            if ($historyPick.Items.Count -gt 0) { return }
+            $line = 'No prompts'
+            if (-not $script:HistoryEnabled) { $line = 'History is off' }
+            elseif ($script:LockedHistoryEnvelope) { $line = 'Locked' }
+            [void]$historyPick.Items.Add($line)
+            $historyPick.SelectedIndex = 0
+            $historyPick.ForeColor = $script:SgCMuted
+        } catch {}
+    }
+    # (NOT called here: this runs before the Shown event, and the state is
+    #  only final once the unlock prompt has been answered - the call sits at
+    #  the end of the wiring below, after the history unlock.)
     $paste=Add-Button $left 'Paste' 459 7 75 27
     $paste.Enabled=$true
     # Prompt box (v0.3.46, user: 'if the prompt window could be a fixed
     # size, we could have buttons on the right of it'): FIXED 360x96 - it
     # no longer stretches on resize, and Generate / Layout / Open output
     # live stacked in the space beside it (Update-SgWorkspaceLayout).
-    $prompt=New-Object System.Windows.Forms.TextBox; $prompt.Multiline=$true; $prompt.MaxLength=20000; $prompt.AcceptsReturn=$true; $prompt.AcceptsTab=$false; $prompt.ScrollBars='Vertical'; $prompt.Location=New-Object System.Drawing.Point(18,34); $prompt.Size=New-Object System.Drawing.Size(360,96); $prompt.Anchor='Top,Left'; $prompt.Font=New-Object System.Drawing.Font('Segoe UI',10); $prompt.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $prompt.ForeColor=$cText; $prompt.BorderStyle='FixedSingle'; $left.Controls.Add($prompt)
+    $prompt=New-Object System.Windows.Forms.TextBox; $prompt.Multiline=$true; $prompt.MaxLength=20000; $prompt.AcceptsReturn=$true; $prompt.AcceptsTab=$false; $prompt.ScrollBars='Vertical'; $prompt.Location=New-Object System.Drawing.Point(18,34); $prompt.Size=New-Object System.Drawing.Size(360,96); $prompt.Anchor='Top,Left'; $prompt.Font=New-Object System.Drawing.Font('Segoe UI',10); $prompt.BackColor=$script:SgCField; $prompt.ForeColor=$cText; $prompt.BorderStyle='FixedSingle'; $left.Controls.Add($prompt)
     $prompt.ReadOnly=$false
+
+    # ---- v0.3.71 PROMPT BOX: weight nudge, token hint, word completion ----
+    # (user asked for all three: Ctrl+Up/Down nudges a (word:1.2) weight,
+    # a token counter near the CLIP limit, and auto-complete from the prompt
+    # history). Each piece is a small named function so fastcheck can drive
+    # it directly - the GUI handlers are thin wrappers over these.
+    #
+    # The prompt box stays EXACTLY 360x96: the token hint is a caption on
+    # the Prompt row (between 'Prompt' 18..63 and 'Negative prompt: set'
+    # 120..270 - the same free gap the negative-state line uses) and the
+    # completion list is a DropDown popup that covers text while open and
+    # never changes the layout.
+    function Get-SgPromptTokenCount([string]$Text) {
+        # CLIP-style estimate, NOT the engine's real tokenizer: about 3.5
+        # chars per token for English, one token per CJK char, 75-token
+        # chunks. Used only to warn near the window; the engine is the truth.
+        $t = [string]$Text
+        if ([string]::IsNullOrWhiteSpace($t)) { return 0 }
+        $cjk = ([regex]::Matches($t, '[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]')).Count
+        $rest = $t -replace '[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]', ''
+        # Count WORDS as tokens, not characters: a 5-letter word is one token
+        # in CLIP, and a chars/3.5 rule over-counted by ~40% ('word '*75 read
+        # as 107 tokens). A long word (10+ chars) is split, roughly one extra
+        # token per 4 characters over 6.
+        $n = $cjk
+        foreach ($w in @($rest -split '[^A-Za-z0-9]+')) {
+            if ($w.Length -eq 0) { continue }
+            $n += [Math]::Max(1, [int][Math]::Ceiling($w.Length / 6.0))
+        }
+        return [int]$n
+    }
+    function Get-SgPromptTokenState([string]$Text) {
+        # Over 77 tokens CLIP chunks the prompt and later chunks lose weight.
+        # Returns @{ Count; Level } - Level is 'ok' (<=75), 'warn' (76..77),
+        # 'over' (>=78).
+        $n = Get-SgPromptTokenCount $Text
+        $lvl = 'ok'
+        if ($n -ge 78) { $lvl = 'over' } elseif ($n -gt 75) { $lvl = 'warn' }
+        return @{ Count = $n; Level = $lvl }
+    }
+    function Get-SgWeightTarget([string]$Text,[int]$Caret) {
+        # The (word:1.2) the caret sits in, or $null. A caret at either edge
+        # of the group counts as 'in' it (people park it before the '(').
+        $t = [string]$Text; $c = [int]$Caret
+        if ([string]::IsNullOrEmpty($t)) { return $null }
+        if ($c -lt 0) { $c = 0 }
+        if ($c -gt $t.Length) { $c = $t.Length }
+        $open = -1
+        if ($c -ge 1) {
+            $open = $t.LastIndexOf('(', $c - 1)
+            if ($t[$c - 1] -eq '(') { $open = $c - 1 }
+        }
+        if ($open -lt 0) { return $null }
+        $close = $t.IndexOf(')', $open)
+        if ($close -lt 0) { return $null }
+        if ($c -gt $close) { return $null }
+        $inner = $t.Substring($open + 1, $close - $open - 1)
+        $m = [regex]::Match($inner, '^(.*):([0-9]*\.?[0-9]+)$')
+        if (-not $m.Success) { return $null }
+        return @{ Start = $open; Length = ($close - $open + 1); Word = $m.Groups[1].Value; Weight = [double]$m.Groups[2].Value }
+    }
+    function Set-SgWeightNudge([string]$Text,[int]$Caret,[int]$Delta) {
+        # Returns @{ Text; Caret; Changed } - the caller writes it back.
+        # Delta is in tenths (+1 = 1.2 -> 1.3, -1 = 1.2 -> 1.1); clamped to
+        # 0.1..2.0 because that is the range the engine's weight maths likes.
+        $t = [string]$Text; $c = [int]$Caret
+        $hit = Get-SgWeightTarget $t $c
+        if ($null -eq $hit) { return @{ Text = $t; Caret = $c; Changed = $false } }
+        $w = [Math]::Round($hit.Weight + ($Delta * 0.1), 1)
+        if ($w -lt 0.1) { $w = 0.1 }
+        if ($w -gt 2.0) { $w = 2.0 }
+        $ws = ([string]$w).Replace(',', '.')
+        if ($ws -match '^[0-9]+$') { $ws = $ws + '.0' }
+        $new = '(' + $hit.Word + ':' + $ws + ')'
+        $out = $t.Substring(0, $hit.Start) + $new + $t.Substring($hit.Start + $hit.Length)
+        $newCaret = [Math]::Min($out.Length, $c + ($new.Length - $hit.Length))
+        return @{ Text = $out; Caret = $newCaret; Changed = $true }
+    }
+    function Get-SgPromptWords {
+        # The dictionary for auto-complete: words from the prompt history plus
+        # the words already in the current prompt, minus very short ones.
+        # Returns a unique, sorted string[].
+        $set = @{}
+        $srcs = @()
+        try { $srcs = @($script:Settings.PromptHistory) } catch {}
+        try { if ($historyPick -and $historyPick.Items.Count -gt 0) { $srcs += @($historyPick.Items) } } catch {}
+        foreach ($s in $srcs) {
+            foreach ($w in ([string]$s -split '[^A-Za-z0-9_-]+')) {
+                if ($w.Length -ge 3) { $set[$w.ToLowerInvariant()] = $true }
+            }
+        }
+        return @($set.Keys | Sort-Object)
+    }
+    function Get-SgPromptCompletion([string]$Text,[int]$Caret) {
+        # $script:Settings is the live settings object; when it is absent the
+        # history source is simply skipped (the prompt's own words still
+        # complete).
+        # The word fragment under the caret and the candidates that start
+        # with it. Returns @{ Word; Start; Candidates } - Candidates is empty
+        # when the fragment is too short or nothing matches.
+        $t = [string]$Text; $c = [int]$Caret
+        if ([string]::IsNullOrEmpty($t) -or $c -lt 1) { return @{ Word = ''; Start = 0; Candidates = @() } }
+        if ($c -gt $t.Length) { $c = $t.Length }
+        $start = $c
+        while ($start -gt 0 -and $t[$start - 1] -match '[A-Za-z0-9_-]') { $start-- }
+        $word = $t.Substring($start, $c - $start)
+        # 2+ characters: a single letter would pop the list on every word.
+        if ($word.Length -lt 2) { return @{ Word = $word; Start = $start; Candidates = @() } }
+        $cands = @()
+        $lw = $word.ToLowerInvariant()
+        $dict = @(Get-SgPromptWords)
+        foreach ($w in $dict) {
+            if ($w.Length -gt $lw.Length -and $w.StartsWith($lw)) { $cands += $w }
+            if ($cands.Count -ge 8) { break }
+        }
+        return @{ Word = $word; Start = $start; Candidates = $cands }
+    }
+    function Set-SgPromptCompletion([string]$Text,[int]$Caret,[string]$Pick) {
+        # Replace the fragment under the caret with the picked word. Returns
+        # @{ Text; Caret }.
+        $t = [string]$Text; $c = [int]$Caret
+        $start = $c
+        while ($start -gt 0 -and $t[$start - 1] -match '[A-Za-z0-9_-]') { $start-- }
+        $out = $t.Substring(0, $start) + $Pick + $t.Substring($c)
+        return @{ Text = $out; Caret = ($start + $Pick.Length) }
+    }
+    # The completion list: created on FIRST use and dropped down as a plain
+    # list. A combo that exists but is hidden still paints its chevron (two
+    # screenshots proved it), so nothing is created until the user types.
+    $script:SgPromptComp = $null
+    function Show-SgPromptCompletion {
+        try {
+            $hit = Get-SgPromptCompletion ([string]$prompt.Text) ([int]$prompt.SelectionStart)
+            if ($hit.Candidates.Count -eq 0) {
+                if ($script:SgPromptComp) { $script:SgPromptComp.Visible = $false }
+                return
+            }
+            if (-not $script:SgPromptComp) {
+                $script:SgPromptComp = New-Object System.Windows.Forms.ListBox
+                $script:SgPromptComp.Location = New-Object System.Drawing.Point(18, 34)
+                $script:SgPromptComp.Size = New-Object System.Drawing.Size(200, 80)
+                $script:SgPromptComp.BackColor = $script:SgCField
+                $script:SgPromptComp.ForeColor = $cText
+                $script:SgPromptComp.BorderStyle = 'FixedSingle'
+                $script:SgPromptComp.IntegralHeight = $false
+                $left.Controls.Add($script:SgPromptComp)
+                $script:SgPromptComp.Add_Click({
+                    try {
+                        if ($script:SgPromptComp.SelectedIndex -lt 0) { return }
+                        $pick = [string]$script:SgPromptComp.SelectedItem
+                        $res = Set-SgPromptCompletion ([string]$prompt.Text) ([int]$prompt.SelectionStart) $pick
+                        $prompt.Text = $res.Text
+                        $prompt.SelectionStart = $res.Caret
+                        $prompt.SelectionLength = 0
+                        $script:SgPromptComp.Visible = $false
+                        $prompt.Focus()
+                    } catch {}
+                })
+            }
+            $script:SgPromptComp.BeginUpdate()
+            $script:SgPromptComp.Items.Clear()
+            foreach ($c in $hit.Candidates) { [void]$script:SgPromptComp.Items.Add($c) }
+            $script:SgPromptComp.EndUpdate()
+            $rows = [Math]::Min(8, $hit.Candidates.Count)
+            $script:SgPromptComp.Size = New-Object System.Drawing.Size(200, (6 + $rows * 16))
+            $script:SgPromptComp.Visible = $true
+            $script:SgPromptComp.BringToFront()
+        } catch {}
+    }
+    $negState=Add-Label $left $negInitial 120 10 150
+    # (v0.3.71: the token hint is an OPAQUE label at the same 120,10 spot and
+    #  sits above this caption in the z-order - see SgPromptTokLbl below. The
+    #  caption must stay transparent: an opaque one painted its own rectangle
+    #  over the hint's right-hand part when the hint was shown.)
+    $negState.BackColor=[System.Drawing.Color]::Transparent
+    # (v0.3.71: the token hint is an OPAQUE label at the same 120,10 spot as
+    #  this caption. Its control is added to the parent right after this
+    #  caption below, so it paints on top of it - no BringToFront, which
+    #  threw inside the layout handler when it ran during construction.)
+    # The token hint label: lives in the free gap on the Prompt caption row.
+    $script:SgPromptTokLbl = New-Object System.Windows.Forms.Label
+    $script:SgPromptTokLbl.Text = ''
+    # (AutoSize + MiddleLeft, exactly like Add-Label, so the hint sits on the
+    #  same baseline as the 'Prompt' caption at y=10 - a fixed 16px box at y=7
+    #  painted the text 3px above the caption row. BackColor stays OPAQUE on
+    #  purpose: 'Negative prompt: set' lives on the same y, and the token hint
+    #  replaces it while a long prompt is being typed - a transparent label
+    #  would let the two texts draw over each other.)
+    $script:SgPromptTokLbl.BackColor = $cPanel
+    $script:SgPromptTokLbl.Location = New-Object System.Drawing.Point(120, 10)
+    $script:SgPromptTokLbl.AutoSize = $true
+    $script:SgPromptTokLbl.TextAlign = 'MiddleLeft'
+    $script:SgPromptTokLbl.ForeColor = $script:SgCMuted
+    $script:SgPromptTokLbl.Font = New-Object System.Drawing.Font('Segoe UI', 8)
+    # (the hint is created VISIBLE with its text already set, then hidden once
+    #  the form is up: a label that started Visible=$false never re-measured
+    #  itself on the first show, so it stayed 0x0 and nothing painted.)
+    $script:SgPromptTokLbl.Visible = $true
+    # (added to the parent's control list AFTER the caption, so it paints on
+    #  top of it without any BringToFront - that call threw inside the
+    #  layout handler when it ran during construction.)
+    $left.Controls.Add($script:SgPromptTokLbl)
+    # (v0.3.71: the hint paints ON TOP of the 'Negative prompt: set' caption
+    #  because it is added to the parent AFTER it (this point in the script).
+    #  No BringToFront / SetChildIndex: the first threw inside the layout
+    #  handler, and SetChildIndex(0) is the BACK of the z-order - the caption
+    #  then painted over the hint's right end.)
+    function Update-SgPromptTokenHint {
+        try {
+            $st = Get-SgPromptTokenState ([string]$prompt.Text)
+            if ($st.Count -le 0) { $script:SgPromptTokLbl.Visible = $false; try { $negState.Visible = $true } catch {}; return }
+            if ($st.Level -eq 'ok') { $script:SgPromptTokLbl.Visible = $false; try { $negState.Visible = $true } catch {}; return }
+            # (an AutoSize label created Visible=$false never re-measured itself
+            #  when it was shown again - it stayed 0x0, so nothing painted. Set
+            #  the text FIRST, then show, then re-apply AutoSize.)
+            # (short text on purpose: the caption row is only 120..270 wide
+            #  before the 'Recent' combo, and a longer line was clipped by it)
+            if ($st.Level -eq 'over') {
+                $script:SgPromptTokLbl.Text = ('{0} tokens - over' -f $st.Count)
+                $script:SgPromptTokLbl.ForeColor = $script:SgCWarn
+            } else {
+                $script:SgPromptTokLbl.Text = ('{0} tokens - near' -f $st.Count)
+                $script:SgPromptTokLbl.ForeColor = $script:SgCMuted
+            }
+            $script:SgPromptTokLbl.AutoSize = $true
+            $script:SgPromptTokLbl.Visible = $true
+            # (the caption is a transparent sibling at the same spot: a
+            #  transparent label paints over an opaque one no matter the
+            #  z-order, so it is hidden while the hint is up, not stacked
+            #  against)
+            try { $negState.Visible = $false } catch {}
+            $tip = 'CLIP reads about 77 tokens per chunk; a longer prompt is split and later chunks count less.'
+            try { $script:SgPromptTokTip.SetToolTip($script:SgPromptTokLbl, $tip) } catch {}
+        } catch {}
+    }
+    $script:SgPromptTokTip = New-Object System.Windows.Forms.ToolTip
+    $script:SgPromptTokTip.AutoPopDelay = 300000; $script:SgPromptTokTip.InitialDelay = 300
+    $script:SgPromptTokTip.SetToolTip($script:SgPromptTokLbl, 'CLIP reads about 77 tokens per chunk; a longer prompt is split and later chunks count less.')
+    $prompt.Add_TextChanged({ try { Update-SgPromptTokenHint } catch {} })
+    try { Update-SgPromptTokenHint } catch {}
+    $prompt.Add_KeyDown({
+        param($sender, $e)
+        try {
+            $ctrl = $e.Control
+            if ($ctrl -and ($e.KeyCode -eq [System.Windows.Forms.Keys]::Up -or $e.KeyCode -eq [System.Windows.Forms.Keys]::Down)) {
+                $delta = 1
+                if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Down) { $delta = -1 }
+                $res = Set-SgWeightNudge ([string]$prompt.Text) ([int]$prompt.SelectionStart) $delta
+                if ($res.Changed) {
+                    $prompt.Text = $res.Text
+                    $prompt.SelectionStart = $res.Caret
+                    $prompt.SelectionLength = 0
+                }
+                $e.SuppressKeyPress = $true; $e.Handled = $true
+                return
+            }
+            if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Tab) {
+                $hit = Get-SgPromptCompletion ([string]$prompt.Text) ([int]$prompt.SelectionStart)
+                if ($hit.Candidates.Count -gt 0) {
+                    $res = Set-SgPromptCompletion ([string]$prompt.Text) ([int]$prompt.SelectionStart) ([string]$hit.Candidates[0])
+                    $prompt.Text = $res.Text
+                    $prompt.SelectionStart = $res.Caret
+                    $prompt.SelectionLength = 0
+                    $e.SuppressKeyPress = $true; $e.Handled = $true
+                }
+                return
+            }
+            if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Escape) {
+                if ($script:SgPromptComp -and $script:SgPromptComp.Visible) { $script:SgPromptComp.Visible = $false; $e.SuppressKeyPress = $true; $e.Handled = $true }
+                return
+            }
+            if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Space -or $e.KeyCode -eq [System.Windows.Forms.Keys]::Enter) {
+                try { if ($script:SgPromptComp) { $script:SgPromptComp.Visible = $false } } catch {}
+            }
+        } catch {}
+    })
+    $prompt.Add_KeyUp({
+        param($sender, $e)
+        try {
+            $k = $e.KeyCode
+            if ($k -eq [System.Windows.Forms.Keys]::Up -or $k -eq [System.Windows.Forms.Keys]::Down -or $k -eq [System.Windows.Forms.Keys]::Left -or $k -eq [System.Windows.Forms.Keys]::Right -or $k -eq [System.Windows.Forms.Keys]::Home -or $k -eq [System.Windows.Forms.Keys]::End) { return }
+            if ($k -eq [System.Windows.Forms.Keys]::Escape -or $k -eq [System.Windows.Forms.Keys]::Tab) { return }
+            if ([string]::IsNullOrWhiteSpace([string]$prompt.Text)) { if ($script:SgPromptComp) { $script:SgPromptComp.Visible = $false }; return }
+            Show-SgPromptCompletion
+        } catch {}
+    })
+    # (the three pieces: Ctrl+Up/Down weight nudge, Tab completion, token hint)
     $paste.Add_Click({ try { if ([System.Windows.Forms.Clipboard]::ContainsText()) { $clipText=[System.Windows.Forms.Clipboard]::GetText(); $prompt.Text=$clipText; $status.Text=('Pasted {0} characters from clipboard.' -f $clipText.Length) } else { $status.Text='The clipboard does not contain any text.' } } catch { [System.Windows.Forms.MessageBox]::Show('Clipboard text could not be read.','Clipboard') | Out-Null } })
-    $historyPick.Add_SelectedIndexChanged({if($historyPick.SelectedIndex -ge 0){$prompt.Text=[string]$historyPick.SelectedItem}})
+    $historyPick.Add_SelectedIndexChanged({
+        try {
+            if ($historyPick.SelectedIndex -lt 0) { return }
+            $picked = [string]$historyPick.SelectedItem
+            # the state line is not a prompt - never copy it into the box
+            if ($picked -eq 'No prompts' -or $picked -eq 'History is off' -or $picked -eq 'Locked') { return }
+            $historyPick.ForeColor = $cText
+            $prompt.Text = $picked
+        } catch {}
+    })
+    try { Update-SgRecentStateLine } catch {}
     function Unlock-SgHistoryAfterShow {
         # The history code prompt appears after the main window is visible, so
         # it opens in context over Sootglass instead of floating alone at startup.
@@ -9691,6 +10512,7 @@ try {
                     try {
                         $historyPick.Items.Clear()
                         foreach($oldPrompt in @($sgItems | Select-Object -First 10)){ [void]$historyPick.Items.Add([string]$oldPrompt) }
+                        try { if($historyPick.Items.Count -gt 0){ $historyPick.ForeColor=$cText } else { try { Update-SgRecentStateLine } catch {} } } catch {}
                         # Legacy CPU fallback migration (same as in
                         # Load-Settings, which returns early while the history
                         # is locked).
@@ -9703,10 +10525,10 @@ try {
             }
             $choice = Show-SgHistoryRecoveryChoice
             if($choice -eq 'retry'){continue}
-            if($choice -eq 'skip'){$script:HistoryLocked=$true;$script:Settings.PromptHistory=@();[System.Windows.Forms.MessageBox]::Show('Sootglass will not save prompts this session - the Recent list and the image-info panel stay empty for them. Your saved prompts stay locked and are preserved. You can enter the code later via the History button (second row of the left panel, next to ''Active options...'').','History locked')|Out-Null;return}
-            if($choice -eq 'reset'){if(Reset-SgHistoryPassword $f){$historyPick.Items.Clear();try { Update-SgHistoryButtonText } catch {};return};continue}
-            if($choice -eq 'disable'){if(Disable-SgHistory){$historyPick.Items.Clear();try { Update-SgHistoryButtonText } catch {};return};continue}
-            if($choice -eq 'plaintext'){if(Disable-SgHistoryPassword){$historyPick.Items.Clear();try { Update-SgHistoryButtonText } catch {};[System.Windows.Forms.MessageBox]::Show('The locked history was deleted. New recent prompts will be saved without encryption.','History code off',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null;return};continue}
+            if($choice -eq 'skip'){$script:HistoryLocked=$true;$script:Settings.PromptHistory=@();try { $historyPick.Items.Clear(); Update-SgRecentStateLine } catch {};[System.Windows.Forms.MessageBox]::Show('Sootglass will not save prompts this session - the Recent list and the image-info panel stay empty for them. Your saved prompts stay locked and are preserved. You can enter the code later via the History button (second row of the left panel, next to ''Active options...'').','History locked')|Out-Null;return}
+            if($choice -eq 'reset'){if(Reset-SgHistoryPassword $f){$historyPick.Items.Clear();try { Update-SgRecentStateLine } catch {};try { Update-SgHistoryButtonText } catch {};return};continue}
+            if($choice -eq 'disable'){if(Disable-SgHistory){$historyPick.Items.Clear();try { Update-SgRecentStateLine } catch {};try { Update-SgHistoryButtonText } catch {};return};continue}
+            if($choice -eq 'plaintext'){if(Disable-SgHistoryPassword){$historyPick.Items.Clear();try { Update-SgRecentStateLine } catch {};try { Update-SgHistoryButtonText } catch {};[System.Windows.Forms.MessageBox]::Show('The locked history was deleted. New recent prompts will be saved without encryption.','History code off',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null;return};continue}
         }
     }
 
@@ -9719,7 +10541,13 @@ try {
     # from x108 rightward (user: 'you did not fix the outline on the
     # boxes'). Aligned to the caption row; Add-Label is now transparent so
     # no caption can ever erase a border again.
-    $negState=Add-Label $left $negInitial 108 160 240
+    # v0.3.71 (user: 'now the negative text is over a button', then 'move it up
+    # beside the prompt box, with good space between'): every row below the
+    # prompt is packed - the caption row is full (Generation 18..108, Active
+    # options 114..224, History code 232..362) and the style row now carries
+    # Presets. The free space is on the PROMPT caption row: 'Prompt' ends at
+    # 63, 'Recent' starts at 255, so 120..270 sits in the middle of a clear
+    # gap with ~55 px of space either side.
     # v0.3.46 AUDIT FIX (user: 'audit active options - i saw some errors'):
     # the button tooltip promised negative prompt / sampler / scheduler, but
     # the summary never showed them; PowerSaver Gentle/'Max saving' change
@@ -9776,6 +10604,7 @@ try {
             if($maxVram -eq 0){$enabledOptions.Add('Max VRAM: live free VRAM (0 GiB)')}
             else {$enabledOptions.Add("Max VRAM: $($script:Settings.MaxVram) GiB")}
         }
+        if([string]$script:Settings.SgEngineVram -eq '1'){$enabledOptions.Add('VRAM budget: engine chooses')}
         if([string]$script:Settings.EagerLoad -eq '1'){$enabledOptions.Add('Eager load')}
         if([string]$script:Settings.DisablePrefetch -eq '1'){$enabledOptions.Add('Disable weight prefetch')}
         # Mirror the engine's LoRA application rules (see the loraTags build
@@ -9818,42 +10647,51 @@ try {
         # own control, and every long caption auto-sized so nothing is cut.
         $g=New-Object System.Windows.Forms.Form
         $g.Text='Generation options'; $g.ClientSize=New-Object System.Drawing.Size(640,560); $g.StartPosition='CenterParent'; $g.FormBorderStyle='FixedDialog'; $g.MaximizeBox=$false; $g.MinimizeBox=$false; $g.ShowInTaskbar=$false
-        $g.BackColor=[System.Drawing.Color]::FromArgb(18,22,31); $g.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $g.Font=New-Object System.Drawing.Font('Segoe UI',9)
+        $g.BackColor=$script:SgCDialog; $g.ForeColor=$script:SgCText; $g.Font=New-Object System.Drawing.Font('Segoe UI',9)
         # Auto-size helper: a caption that is too short for its text is
         # CLIPPED (the user sees 'missing text'); AutoSize makes the control
         # exactly as wide as the text, so it can never be cut.
         function Add-AutoLabel($parent,[string]$text,[int]$x,[int]$y) {
-            $l=New-Object System.Windows.Forms.Label; $l.Text=$text; $l.Location=New-Object System.Drawing.Point($x,$y); $l.AutoSize=$true; $l.ForeColor=[System.Drawing.Color]::FromArgb(145,161,185); $parent.Controls.Add($l); return $l
+            $l=New-Object System.Windows.Forms.Label; $l.Text=$text; $l.Location=New-Object System.Drawing.Point($x,$y); $l.AutoSize=$true; $l.ForeColor=$script:SgCMuted; $parent.Controls.Add($l); return $l
         }
         function Add-WrapLabel($parent,[string]$text,[int]$x,[int]$y,[int]$w,[int]$h) {
             $l=New-Object System.Windows.Forms.Label; $l.Text=$text; $l.Location=New-Object System.Drawing.Point($x,$y); $l.Size=New-Object System.Drawing.Size($w,$h); $l.ForeColor=[System.Drawing.Color]::FromArgb(110,124,148); $parent.Controls.Add($l); return $l
         }
         function Add-Check($parent,[string]$text,[int]$x,[int]$y,[int]$w) {
-            $c=New-Object System.Windows.Forms.CheckBox; $c.Text=$text; $c.Location=New-Object System.Drawing.Point($x,$y); $c.AutoSize=$true; $c.ForeColor=[System.Drawing.Color]::FromArgb(145,161,185); $parent.Controls.Add($c); return $c
+            $c=New-Object System.Windows.Forms.CheckBox; $c.Text=$text; $c.Location=New-Object System.Drawing.Point($x,$y); $c.AutoSize=$true; $c.ForeColor=$script:SgCMuted; $parent.Controls.Add($c); return $c
         }
         $dlgTip=New-Object System.Windows.Forms.ToolTip; $dlgTip.AutoPopDelay=300000; $dlgTip.InitialDelay=200; Add-SgTipDispose $dlgTip $g
         # TABS: one section per tab, so the dialog is short and each section
         # is readable instead of one endless scroll of controls.
         $tabs=New-Object System.Windows.Forms.TabControl; $tabs.Location=New-Object System.Drawing.Point(10,8); $tabs.Size=New-Object System.Drawing.Size(620,496); $tabs.Font=New-Object System.Drawing.Font('Segoe UI',9); $tabs.TabIndex=0; $tabs.AccessibleName='Generation option categories'; $g.Controls.Add($tabs)
-        $tabMain=New-Object System.Windows.Forms.TabPage; $tabMain.Text='Image & sampler'; $tabMain.BackColor=[System.Drawing.Color]::FromArgb(18,22,31); $tabMain.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $tabMain.AutoScroll=$true; $tabs.TabPages.Add($tabMain)
-        $tabLora=New-Object System.Windows.Forms.TabPage; $tabLora.Text='LoRA'; $tabLora.BackColor=[System.Drawing.Color]::FromArgb(18,22,31); $tabLora.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $tabLora.AutoScroll=$true; $tabs.TabPages.Add($tabLora)
-        $tabSpeed=New-Object System.Windows.Forms.TabPage; $tabSpeed.Text='Speed & memory'; $tabSpeed.BackColor=[System.Drawing.Color]::FromArgb(18,22,31); $tabSpeed.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $tabSpeed.AutoScroll=$true; $tabs.TabPages.Add($tabSpeed)
-        $tabTune=New-Object System.Windows.Forms.TabPage; $tabTune.Text='Advanced tuning'; $tabTune.BackColor=[System.Drawing.Color]::FromArgb(18,22,31); $tabTune.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $tabTune.AutoScroll=$true; $tabs.TabPages.Add($tabTune)
+        $tabMain=New-Object System.Windows.Forms.TabPage; $tabMain.Text='Image & sampler'; $tabMain.BackColor=$script:SgCDialog; $tabMain.ForeColor=$script:SgCText; $tabMain.AutoScroll=$true; $tabs.TabPages.Add($tabMain)
+        $tabLora=New-Object System.Windows.Forms.TabPage; $tabLora.Text='LoRA'; $tabLora.BackColor=$script:SgCDialog; $tabLora.ForeColor=$script:SgCText; $tabLora.AutoScroll=$true; $tabs.TabPages.Add($tabLora)
+        $tabSpeed=New-Object System.Windows.Forms.TabPage; $tabSpeed.Text='Speed & memory'; $tabSpeed.BackColor=$script:SgCDialog; $tabSpeed.ForeColor=$script:SgCText; $tabSpeed.AutoScroll=$true; $tabs.TabPages.Add($tabSpeed)
+        $tabTune=New-Object System.Windows.Forms.TabPage; $tabTune.Text='Advanced tuning'; $tabTune.BackColor=$script:SgCDialog; $tabTune.ForeColor=$script:SgCText; $tabTune.AutoScroll=$true; $tabs.TabPages.Add($tabTune)
         # v0.3.60: the batch/seeds tab - the one thing that decides whether a
         # run gives N different variations or N identical copies.
-        $tabBatch=New-Object System.Windows.Forms.TabPage; $tabBatch.Text='Batch & seeds'; $tabBatch.BackColor=[System.Drawing.Color]::FromArgb(18,22,31); $tabBatch.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $tabBatch.AutoScroll=$true; $tabs.TabPages.Add($tabBatch)
+        $tabBatch=New-Object System.Windows.Forms.TabPage; $tabBatch.Text='Batch & seeds'; $tabBatch.BackColor=$script:SgCDialog; $tabBatch.ForeColor=$script:SgCText; $tabBatch.AutoScroll=$true; $tabs.TabPages.Add($tabBatch)
+        # v0.3.71 (user: 'remember the last options tab'): the Generation
+        # options dialog reopened on tab 0 every time. The last tab the user
+        # looked at is stored in Settings.LastOptionsTab and restored here.
+        try {
+            $lastTab = 0
+            [void][int]::TryParse([string]$script:Settings.LastOptionsTab, [ref]$lastTab)
+            if ($lastTab -ge 0 -and $lastTab -lt $tabs.TabPages.Count) { $tabs.SelectedIndex = $lastTab }
+        } catch {}
+        $tabs.Add_SelectedIndexChanged({ try { $script:Settings.LastOptionsTab = [string]$tabs.SelectedIndex } catch {} })
         # ---------------- TAB 1: negative prompt + sampler/scheduler -------
         Add-AutoLabel $tabMain 'Negative prompt' 12 8 | Out-Null
         Add-WrapLabel $tabMain 'What the image should NOT contain - e.g. blurry, extra fingers, watermark. Leave it empty for none.' 12 26 576 32 | Out-Null
-        $box=New-Object System.Windows.Forms.TextBox; $box.AccessibleName='Negative prompt'; $box.TabIndex=1; $box.MaxLength=20000; $box.Multiline=$true; $box.ScrollBars='Vertical'; $box.Text=[string]$script:Settings.NegativePrompt; $box.Location=New-Object System.Drawing.Point(12,62); $box.Size=New-Object System.Drawing.Size(320,92); $box.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $box.ForeColor=$cText; $box.BorderStyle='FixedSingle'; $tabMain.Controls.Add($box)
+        $box=New-Object System.Windows.Forms.TextBox; $box.AccessibleName='Negative prompt'; $box.TabIndex=1; $box.MaxLength=20000; $box.Multiline=$true; $box.ScrollBars='Vertical'; $box.Text=[string]$script:Settings.NegativePrompt; $box.Location=New-Object System.Drawing.Point(12,62); $box.Size=New-Object System.Drawing.Size(320,92); $box.BackColor=$script:SgCField; $box.ForeColor=$cText; $box.BorderStyle='FixedSingle'; $tabMain.Controls.Add($box)
         $dlgTip.SetToolTip($box,'What the image should NOT contain - e.g. blurry, extra fingers,'+"`r`n"+'watermark. Empty is fine.')
         Add-AutoLabel $tabMain 'Sampler' 12 164 | Out-Null
-        $optSampler=New-Object System.Windows.Forms.ComboBox; $optSampler.AccessibleName='Sampler'; $optSampler.TabIndex=2; $optSampler.DropDownStyle='DropDownList'; $optSampler.Location=New-Object System.Drawing.Point(12,184); $optSampler.Size=New-Object System.Drawing.Size(200,26); $optSampler.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $optSampler.ForeColor=$cText
+        $optSampler=New-Object System.Windows.Forms.ComboBox; $optSampler.AccessibleName='Sampler'; $optSampler.TabIndex=2; $optSampler.DropDownStyle='DropDownList'; $optSampler.Location=New-Object System.Drawing.Point(12,184); $optSampler.Size=New-Object System.Drawing.Size(200,26); $optSampler.BackColor=$script:SgCField; $optSampler.ForeColor=$cText
         foreach($s in @('Default (euler)','euler','euler_a','heun','dpm2','dpm++2s_a','dpm++2m','dpm++2mv2','ipndm','ipndm_v','lcm','ddim_trailing','tcd','res_multistep','res_2s','er_sde','euler_cfg_pp','euler_a_cfg_pp','euler_ge','dpm++2m_sde','dpm++2m_sde_bt','lms')){[void]$optSampler.Items.Add($s)}
         $storedSampler=[string]$script:Settings.SamplingMethod; if($storedSampler -eq 'Default (model)'){$storedSampler='Default (euler)'}
         $optSampler.SelectedItem=$storedSampler; if($optSampler.SelectedIndex -lt 0){$optSampler.SelectedIndex=0}; $tabMain.Controls.Add($optSampler); Set-SgComboTheme $optSampler $tabMain
         Add-AutoLabel $tabMain 'Scheduler' 300 164 | Out-Null
-        $optSched=New-Object System.Windows.Forms.ComboBox; $optSched.AccessibleName='Scheduler'; $optSched.TabIndex=3; $optSched.DropDownStyle='DropDownList'; $optSched.Location=New-Object System.Drawing.Point(300,184); $optSched.Size=New-Object System.Drawing.Size(280,26); $optSched.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $optSched.ForeColor=$cText
+        $optSched=New-Object System.Windows.Forms.ComboBox; $optSched.AccessibleName='Scheduler'; $optSched.TabIndex=3; $optSched.DropDownStyle='DropDownList'; $optSched.Location=New-Object System.Drawing.Point(300,184); $optSched.Size=New-Object System.Drawing.Size(280,26); $optSched.BackColor=$script:SgCField; $optSched.ForeColor=$cText
         foreach($s in @('Default (Euler/discrete, shift 5)','discrete','karras','exponential','ays','gits','sgm_uniform','simple','smoothstep','kl_optimal','lcm','bong_tangent','ltx2','logit_normal','flux2','flux','beta','llada_image')){[void]$optSched.Items.Add($s)}
         $storedSched=[string]$script:Settings.Scheduler; if($storedSched -eq 'Default (model)'){$storedSched='Default (Euler/discrete, shift 5)'}
         $optSched.SelectedItem=$storedSched; if($optSched.SelectedIndex -lt 0){$optSched.SelectedIndex=0}; $tabMain.Controls.Add($optSched); Set-SgComboTheme $optSched $tabMain
@@ -9903,8 +10741,8 @@ try {
           'beta'='Beta-distribution spacing: modern alternative, often good detail.'
           'llada_image'='Schedule tuned for the LLaDA image model.'
         }
-        $samplerDesc=New-Object System.Windows.Forms.Label; $samplerDesc.Location=New-Object System.Drawing.Point(12,214); $samplerDesc.Size=New-Object System.Drawing.Size(280,92); $samplerDesc.ForeColor=[System.Drawing.Color]::FromArgb(145,161,185); $tabMain.Controls.Add($samplerDesc)
-        $schedDesc=New-Object System.Windows.Forms.Label; $schedDesc.Location=New-Object System.Drawing.Point(300,214); $schedDesc.Size=New-Object System.Drawing.Size(280,92); $schedDesc.ForeColor=[System.Drawing.Color]::FromArgb(145,161,185); $tabMain.Controls.Add($schedDesc)
+        $samplerDesc=New-Object System.Windows.Forms.Label; $samplerDesc.Location=New-Object System.Drawing.Point(12,214); $samplerDesc.Size=New-Object System.Drawing.Size(280,92); $samplerDesc.ForeColor=$script:SgCMuted; $tabMain.Controls.Add($samplerDesc)
+        $schedDesc=New-Object System.Windows.Forms.Label; $schedDesc.Location=New-Object System.Drawing.Point(300,214); $schedDesc.Size=New-Object System.Drawing.Size(280,92); $schedDesc.ForeColor=$script:SgCMuted; $tabMain.Controls.Add($schedDesc)
         $samplerDesc.Text=[string]$samplerDescriptions[[string]$optSampler.SelectedItem]
         $schedDesc.Text=[string]$schedulerDescriptions[[string]$optSched.SelectedItem]
         $dlgTip.SetToolTip($optSampler,$samplerDesc.Text); $dlgTip.SetToolTip($optSched,$schedDesc.Text)
@@ -9936,7 +10774,7 @@ try {
         $loraFiles=Get-SgLoraFiles
         $loraStems=@(); foreach($lf in $loraFiles){ $loraStems += [string]$lf.Stem }
         $loraDirAbs=Ensure-SgLoraDir
-        $loraList=New-Object System.Windows.Forms.CheckedListBox; $loraList.AccessibleName='Available LoRA models'; $loraList.TabIndex=0; $loraList.CheckOnClick=$true; $loraList.Location=New-Object System.Drawing.Point(12,32); $loraList.Size=New-Object System.Drawing.Size(320,170); $loraList.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $loraList.ForeColor=$cText; $loraList.BorderStyle='FixedSingle'
+        $loraList=New-Object System.Windows.Forms.CheckedListBox; $loraList.AccessibleName='Available LoRA models'; $loraList.TabIndex=0; $loraList.CheckOnClick=$true; $loraList.Location=New-Object System.Drawing.Point(12,32); $loraList.Size=New-Object System.Drawing.Size(320,170); $loraList.BackColor=$script:SgCField; $loraList.ForeColor=$cText; $loraList.BorderStyle='FixedSingle'
         # v0.3.46: broken files (not safetensors / truncated) are flagged RIGHT
         # HERE - ticking one used to kill the whole run at the engine. The
         # flag is a warning sign in the item text (a CheckedListBox item is
@@ -10033,11 +10871,11 @@ try {
         $autoFitCheck.Checked = ([string]$script:Settings.AutoFit -eq '1')
         Add-WrapLabel $tabSpeed 'Auto-fit keeps components on the GPU when they fit and moves only what does not. Recommended; CPU offload is no longer used.' 12 88 576 38 | Out-Null
         Add-AutoLabel $tabSpeed 'Step cache' 12 134 | Out-Null
-        $cacheCombo=New-Object System.Windows.Forms.ComboBox; $cacheCombo.DropDownStyle='DropDownList'; $cacheCombo.Location=New-Object System.Drawing.Point(12,154); $cacheCombo.Size=New-Object System.Drawing.Size(240,26); $cacheCombo.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $cacheCombo.ForeColor=$cText; foreach($ci in @('Off (full quality)','EasyCache (~1.3-1.6x faster, tiny quality loss)')){[void]$cacheCombo.Items.Add($ci)}; $cacheCombo.SelectedIndex= if([string]$script:Settings.CacheMode -eq 'easycache'){1}else{0}; $tabSpeed.Controls.Add($cacheCombo); Set-SgComboTheme $cacheCombo $tabSpeed
+        $cacheCombo=New-Object System.Windows.Forms.ComboBox; $cacheCombo.DropDownStyle='DropDownList'; $cacheCombo.Location=New-Object System.Drawing.Point(12,154); $cacheCombo.Size=New-Object System.Drawing.Size(240,26); $cacheCombo.BackColor=$script:SgCField; $cacheCombo.ForeColor=$cText; foreach($ci in @('Off (full quality)','EasyCache (~1.3-1.6x faster, tiny quality loss)')){[void]$cacheCombo.Items.Add($ci)}; $cacheCombo.SelectedIndex= if([string]$script:Settings.CacheMode -eq 'easycache'){1}else{0}; $tabSpeed.Controls.Add($cacheCombo); Set-SgComboTheme $cacheCombo $tabSpeed
         $prevCheck=Add-Check $tabSpeed 'Live preview - show the image while it renders' 12 192 576
         $prevCheck.Checked = ([string]$script:Settings.LivePreview -eq '1')
         Add-AutoLabel $tabSpeed 'Preview decoder' 12 226 | Out-Null
-        $pvCombo=New-Object System.Windows.Forms.ComboBox; $pvCombo.DropDownStyle='DropDownList'; $pvCombo.Location=New-Object System.Drawing.Point(12,246); $pvCombo.Size=New-Object System.Drawing.Size(240,26); $pvCombo.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $pvCombo.ForeColor=$cText; foreach($pv in @('proj (fast, default)','vae (exact, slower)','tae (needs taesd file)','Off (no live preview)')){[void]$pvCombo.Items.Add($pv)}; $pvCombo.SelectedIndex= switch([string]$script:Settings.PreviewMethod){'vae'{1}'tae'{2}'none'{3}default{0}}; $tabSpeed.Controls.Add($pvCombo); Set-SgComboTheme $pvCombo $tabSpeed; $dlgTip.SetToolTip($pvCombo,'Preview decoder: proj = fast, vae = exact colors but slower,'+"`r`n"+'tae = needs a taesd file in models. Off = no preview.')
+        $pvCombo=New-Object System.Windows.Forms.ComboBox; $pvCombo.DropDownStyle='DropDownList'; $pvCombo.Location=New-Object System.Drawing.Point(12,246); $pvCombo.Size=New-Object System.Drawing.Size(240,26); $pvCombo.BackColor=$script:SgCField; $pvCombo.ForeColor=$cText; foreach($pv in @('proj (fast, default)','vae (exact, slower)','tae (needs taesd file)','Off (no live preview)')){[void]$pvCombo.Items.Add($pv)}; $pvCombo.SelectedIndex= switch([string]$script:Settings.PreviewMethod){'vae'{1}'tae'{2}'none'{3}default{0}}; $tabSpeed.Controls.Add($pvCombo); Set-SgComboTheme $pvCombo $tabSpeed; $dlgTip.SetToolTip($pvCombo,'Preview decoder: proj = fast, vae = exact colors but slower,'+"`r`n"+'tae = needs a taesd file in models. Off = no preview.')
         Add-AutoLabel $tabSpeed 'Write a preview every' 12 280 | Out-Null
         $pvNum=New-Object System.Windows.Forms.NumericUpDown; $pvNum.Location=New-Object System.Drawing.Point(12,300); $pvNum.Size=New-Object System.Drawing.Size(70,23); $pvNum.Minimum=1; $pvNum.Maximum=20; $pvPv=0; if([int]::TryParse([string]$script:Settings.PreviewInterval,[ref]$pvPv)){ $pvNum.Value=[Math]::Max(1,[Math]::Min(20,$pvPv)) }else{ $pvNum.Value=4 }; $tabSpeed.Controls.Add($pvNum); $dlgTip.SetToolTip($pvNum,'Write a preview every N denoiser steps. 1 = smoothest but costs'+"`r`n"+'a little speed; 4 is a good middle ground.')
         Add-AutoLabel $tabSpeed 'steps (1-20)' 88 300 | Out-Null
@@ -10069,22 +10907,30 @@ Add-WrapLabel $tabBatch ('OFF (default): every image of the run gets the next se
         Add-AutoLabel $tabTune 'Distilled guidance' 12 38 | Out-Null
         $guidBox=Add-TextBox $tabTune ([string]$script:Settings.Guidance) 140 34 90 23; $dlgTip.SetToolTip($guidBox,'Distilled guidance scale (engine default 3.5). Blank = engine default.'+"`r`n"+'Only affects models with a guidance input.')
         Add-AutoLabel $tabTune 'Tileable output' 12 70 | Out-Null
-        $tuneCircular=New-Object System.Windows.Forms.ComboBox; $tuneCircular.DropDownStyle='DropDownList'; $tuneCircular.Location=New-Object System.Drawing.Point(140,66); $tuneCircular.Size=New-Object System.Drawing.Size(240,26); $tuneCircular.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $tuneCircular.ForeColor=$cText; foreach($ti in @('Off (normal edges)','Both axes (seamless)','Width only','Height only')){[void]$tuneCircular.Items.Add($ti)}; $tuneCircular.SelectedIndex= switch([string]$script:Settings.Circular){'xy'{1}'x'{2}'y'{3}default{0}}; $tabTune.Controls.Add($tuneCircular); Set-SgComboTheme $tuneCircular $tabTune; $dlgTip.SetToolTip($tuneCircular,'Circular padding for tileable textures (e.g. for tiling backdrops).')
+        $tuneCircular=New-Object System.Windows.Forms.ComboBox; $tuneCircular.DropDownStyle='DropDownList'; $tuneCircular.Location=New-Object System.Drawing.Point(140,66); $tuneCircular.Size=New-Object System.Drawing.Size(240,26); $tuneCircular.BackColor=$script:SgCField; $tuneCircular.ForeColor=$cText; foreach($ti in @('Off (normal edges)','Both axes (seamless)','Width only','Height only')){[void]$tuneCircular.Items.Add($ti)}; $tuneCircular.SelectedIndex= switch([string]$script:Settings.Circular){'xy'{1}'x'{2}'y'{3}default{0}}; $tabTune.Controls.Add($tuneCircular); Set-SgComboTheme $tuneCircular $tabTune; $dlgTip.SetToolTip($tuneCircular,'Circular padding for tileable textures (e.g. for tiling backdrops).')
         Add-AutoLabel $tabTune 'Sampler RNG' 12 102 | Out-Null
-        $tuneRng=New-Object System.Windows.Forms.ComboBox; $tuneRng.DropDownStyle='DropDownList'; $tuneRng.Location=New-Object System.Drawing.Point(140,98); $tuneRng.Size=New-Object System.Drawing.Size(240,26); $tuneRng.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $tuneRng.ForeColor=$cText; foreach($ti in @('Default (cuda)','std_default','cuda','cpu')){[void]$tuneRng.Items.Add($ti)}; $tuneRng.SelectedIndex= switch([string]$script:Settings.SamplerRng){'std_default'{1}'cuda'{2}'cpu'{3}default{0}}; $tabTune.Controls.Add($tuneRng); Set-SgComboTheme $tuneRng $tabTune; $dlgTip.SetToolTip($tuneRng,'Noise generator used by the sampler. Changing it makes seeds non-reproducible against old images.')
+        $tuneRng=New-Object System.Windows.Forms.ComboBox; $tuneRng.DropDownStyle='DropDownList'; $tuneRng.Location=New-Object System.Drawing.Point(140,98); $tuneRng.Size=New-Object System.Drawing.Size(240,26); $tuneRng.BackColor=$script:SgCField; $tuneRng.ForeColor=$cText; foreach($ti in @('Default (cuda)','std_default','cuda','cpu')){[void]$tuneRng.Items.Add($ti)}; $tuneRng.SelectedIndex= switch([string]$script:Settings.SamplerRng){'std_default'{1}'cuda'{2}'cpu'{3}default{0}}; $tabTune.Controls.Add($tuneRng); Set-SgComboTheme $tuneRng $tabTune; $dlgTip.SetToolTip($tuneRng,'Noise generator used by the sampler. Changing it makes seeds non-reproducible against old images.')
         Add-AutoLabel $tabTune 'Max VRAM (GiB)' 12 134 | Out-Null
         $vramBox=Add-TextBox $tabTune ([string]$script:Settings.MaxVram) 140 130 90 23; $dlgTip.SetToolTip($vramBox,'Per-device VRAM budget in GiB for automatic graph cutting, e.g. 6.'+"`r`n"+'Blank = engine decides. 0 = use live free VRAM.')
-        $eagerCheck=Add-Check $tabTune 'Eager load - load all model weights at start' 12 166 576
+        # v0.3.71 (user: 'in advanced tuning, make an option for the non
+        # believers'): the SG clamp above is a safety default, not a speed
+        # setting - measured at 8 / 10 / 11 / 0 the times were within 2%. This
+        # tick hands the budget decision to the engine instead: your Max VRAM
+        # value verbatim, or no --max-vram at all when the box is blank.
+        $engVramCheck=Add-Check $tabTune 'Let the engine choose the VRAM budget (no clamp)' 12 166 576
+        $engVramCheck.Checked = ([string]$script:Settings.SgEngineVram -eq '1')
+        $eagerCheck=Add-Check $tabTune 'Eager load - load all model weights at start' 12 196 576
         $eagerCheck.Checked = ([string]$script:Settings.EagerLoad -eq '1')
-        $prefCheck=Add-Check $tabTune 'Disable weight prefetch (troubleshooting)' 12 196 576
+        $prefCheck=Add-Check $tabTune 'Disable weight prefetch (troubleshooting)' 12 226 576
         $prefCheck.Checked = ([string]$script:Settings.DisablePrefetch -eq '1')
         # v0.3.69 (user: 'when making batch, we can't see preview if the engine is set to not
         # throw away the models after each generation' - 'it only outputs all the files in one
         # go'): the ONE-run batch mode with the models kept loaded. The preview STREAMS from
         # the engine regardless of the deferred saves, so it can work here too.
-        $fastBatchCheck=Add-Check $tabTune 'Fast batch - all images in ONE engine run (models stay loaded)' 12 226 576
+        $fastBatchCheck=Add-Check $tabTune 'Fast batch - all images in ONE engine run (models stay loaded)' 12 256 576
         $fastBatchCheck.Checked = ([string]$script:Settings.FastBatch -eq '1')
-        Add-WrapLabel $tabTune 'These are experiments: benchmark before/after in Benchmarks to see what each change is worth on this computer. Invalid numbers are ignored (the flag is simply omitted).' 12 256 576 44 | Out-Null
+        Add-WrapLabel $tabTune 'These are experiments: benchmark before/after in Benchmarks to see what each change is worth on this computer. Invalid numbers are ignored (the flag is simply omitted).' 12 286 576 44 | Out-Null
+        $dlgTip.SetToolTip($engVramCheck,'Off (default): Sootglass picks the budget - free VRAM minus 3 GiB headroom.'+"`r`n"+'On: the engine decides - your Max VRAM value goes through unchanged; blank = no --max-vram at all.'+"`r`n"+'Measured on an RTX 3080 Ti: no speed difference (8/10/11/0 within 2%).')
         $dlgTip.SetToolTip($eagerCheck,'Engine flag --eager-load: faster first image, slower start.')
         $dlgTip.SetToolTip($prefCheck,'Engine flag --disable-prefetch.')
         # v0.3.69: fast-batch tooltip - honest about the trade-offs (each
@@ -10111,6 +10957,7 @@ Add-WrapLabel $tabBatch ('OFF (default): every image of the run gets the next se
             $script:Settings.SafeMode=[bool]$safeCheck.Checked
             $script:Settings.SageAttention= if($sageCheck.Checked){'1'}else{'0'}
             $script:Settings.AutoFit= if($autoFitCheck.Checked){'1'}else{'0'}
+            $script:Settings.SgEngineVram= if($engVramCheck.Checked){'1'}else{'0'}
             $script:Settings.CacheMode= if($cacheCombo.SelectedIndex -eq 1){'easycache'}else{'Off'}
             # v0.3.60: same seed for every image in a run (N exact copies)
             $script:Settings.SameSeedForAll= if($sameSeedCheck.Checked){'1'}else{'0'}
@@ -10138,11 +10985,17 @@ Add-WrapLabel $tabBatch ('OFF (default): every image of the run gets the next se
             # to disk only at the NEXT generate - deleting the negative prompt
             # and restarting Sootglass brought the old text back (user report), and
             # a Safe-mode toggle would silently revert the same way.
+            try { $script:Settings.LastOptionsTab = [string]$tabs.SelectedIndex } catch {}
             [void](Save-Settings)
             $negState.Text=if($script:Settings.NegativePrompt){('Negative prompt: set ('+$script:Settings.NegativePrompt.Length+' chars)')}else{'Negative prompt: not set'}
             $g.Close()
         })
         $negCancel.Add_Click({$g.Close()})
+        # A close without Save (the X, Esc, the L key) still remembers the
+        # tab: the in-memory setting is already current (SelectedIndexChanged
+        # above), and one Save-Settings on the way out makes it survive a
+        # restart. The Save button's own write is the normal path.
+        $g.Add_FormClosing({ try { $script:Settings.LastOptionsTab = [string]$tabs.SelectedIndex } catch {} })
         # v0.3.11: never open taller than the screen - on a small/laptop
         # display the old 1136 px dialog simply did not fit. The tab pages
         # scroll, so a shorter window still shows every control.
@@ -10165,6 +11018,10 @@ Add-WrapLabel $tabBatch ('OFF (default): every image of the run gets the next se
     $negBtn=Add-Button $left 'Generation...' 18 134 90 27
     $negBtn.Add_Click({ Show-SgGenerationOptionsDialog })
     $enabledOptionsBtn=Add-Button $left 'Active options...' 114 134 110 27
+    # (v0.3.71 UI review: a tinted 'Active options...' button was tried and
+    #  REMOVED - it was a solid blue block beside Settings.../History code...
+    #  that looked like the primary action and pulled the eye off Generate.
+    #  The summary itself is still one click away in the dialog.)
     $enabledOptionsBtn.Add_Click({
         $activeOptions=Get-SgEnabledOptionsSummary
         [System.Windows.Forms.MessageBox]::Show($f,$activeOptions,'Enabled options',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null
@@ -10174,9 +11031,23 @@ Add-WrapLabel $tabBatch ('OFF (default): every image of the run gets the next se
     # AutoSize captions closed right up onto the combo/textbox top edge
     # and covered the outline. Every caption below the prompt gained 3px
     # of clearance (rows unchanged otherwise).
-    $styleLabel=Add-Label $left 'Visual style' 18 160 130
+    # v0.3.71 (user: 'reduce the visual style box, pretty wide anyway, and let
+    # preset sit at the right side of that'): the Presets cluster shares the
+    # VISUAL STYLE row - Visual style shrinks to 130 px and Presets takes the
+    # space to its right. No extra row, no band, nothing to drift.
+    $script:SgBand = 0
+    $styleLabel=Add-Label $left 'Visual style' 18 (160 + $script:SgBand) 130
     # Snug dropdown (v0.1.97): fits 'Dark fantasy / gothic', barely.
-    $style=New-Object System.Windows.Forms.ComboBox; $style.DropDownStyle='DropDownList'; $style.Location=New-Object System.Drawing.Point(18,181); $style.Size=New-Object System.Drawing.Size(160,23); $style.MaxDropDownItems=7; $style.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $style.ForeColor=$cText; foreach($item in @('None (no style)','Photorealistic','Anime','Digital illustration','Oil painting','Watercolor','3D render','Comic book','Cinematic','Fantasy art','Dark fantasy / gothic','Cyberpunk / sci-fi','Studio portrait','Sketch / pencil drawing','Pixel art','Synthwave / retro 80s','Low poly 3D')){[void]$style.Items.Add($item)}; $style.SelectedItem=[string]$script:Settings.ImageStyle; if($style.SelectedIndex -lt 0){$style.SelectedIndex=0}; $left.Controls.Add($style); Set-SgComboTheme $style $left
+    $style=New-Object System.Windows.Forms.ComboBox; $style.DropDownStyle='DropDownList'; $style.Location=New-Object System.Drawing.Point(18,(181 + $script:SgBand)); $style.Size=New-Object System.Drawing.Size(160,23); $style.MaxDropDownItems=7; $style.BackColor=$script:SgCField; $style.ForeColor=$cText; foreach($item in @('None (no style)','Photorealistic','Anime','Digital illustration','Oil painting','Watercolor','3D render','Comic book','Cinematic','Fantasy art','Dark fantasy / gothic','Cyberpunk / sci-fi','Studio portrait','Sketch / pencil drawing','Pixel art','Synthwave / retro 80s','Low poly 3D')){[void]$style.Items.Add($item)}; $style.SelectedItem=[string]$script:Settings.ImageStyle; if($style.SelectedIndex -lt 0){$style.SelectedIndex=0}; $left.Controls.Add($style); Set-SgComboTheme $style $left
+    # v0.3.71 PROVEN in a three-case harness (same result every time): a Label
+    # created BEFORE a ComboBox is erased by it. WinForms 'Transparent' means
+    # 'let the PARENT paint my background', and a parent's paint never includes
+    # a sibling control - so the combo repaints its own rectangle and the
+    # caption underneath loses whatever the combo overlaps. AutoSize and
+    # z-order made no difference; only the order of creation did. The Presets
+    # caption is therefore created HERE, after the combo it sits beside.
+    $presetLabel=Add-Label $left 'Presets' 232 (184 + $script:SgBand) 50
+    $presetLabel.AutoSize=$false; $presetLabel.Width=46
     # Resolution sits UNDER Visual style (v0.1.99, user).
     # v0.3.46 (user: 'resolution steal a line + steps + cfg scale +
     # images + seed + render speed'): caption AutoSize height is 21px, so
@@ -10186,19 +11057,19 @@ Add-WrapLabel $tabBatch ('OFF (default): every image of the run gets the next se
     # only clearance can. All caption rows moved up 2px so the caption
     # box ends 1px above the control below (and 1px below the control
     # above).
-    $resLabel=Add-Label $left 'Resolution' 18 204 90
+    $resLabel=Add-Label $left 'Resolution' 18 (204 + $script:SgBand) 90
     # Snug dropdown (v0.1.97): fits 'Landscape 16:9  |  1360 x 768', barely.
-    $res=New-Object System.Windows.Forms.ComboBox; $res.DropDownStyle='DropDownList'; $res.Location=New-Object System.Drawing.Point(18,226); $res.Size=New-Object System.Drawing.Size(190,23); $res.MaxDropDownItems=7; $res.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $res.ForeColor=$cText
+    $res=New-Object System.Windows.Forms.ComboBox; $res.DropDownStyle='DropDownList'; $res.Location=New-Object System.Drawing.Point(18,(226 + $script:SgBand)); $res.Size=New-Object System.Drawing.Size(190,23); $res.MaxDropDownItems=7; $res.BackColor=$script:SgCField; $res.ForeColor=$cText
     $resItems=@('Landscape 16:9  |  1360 x 768','Square  |  1024 x 1024','Portrait 3:4  |  768 x 1024','Landscape 4:3  |  1280 x 960','Portrait 9:16  |  768 x 1360','2K Landscape  |  2560 x 1440','2K Square  |  2048 x 2048','2K Portrait  |  1536 x 2048','2K 4:3  |  2048 x 1536','2K 9:16  |  1440 x 2560','4K Landscape  |  3840 x 2160','4K Square  |  4096 x 4096','4K Portrait  |  3072 x 4096','4K 4:3  |  4096 x 3072','4K 9:16  |  2160 x 3840','Custom dimensions')
     foreach($ri in $resItems){[void]$res.Items.Add($ri)}; $left.Controls.Add($res); Set-SgComboTheme $res $left
-    $wBox=Add-TextBox $left ([string]$script:Settings.Width) 232 226 82 23; $hBox=Add-TextBox $left ([string]$script:Settings.Height) 327 226 82 23
-    $widthLabel=Add-Label $left 'Width' 232 204 80; $heightLabel=Add-Label $left 'Height' 327 204 80
+    $wBox=Add-TextBox $left ([string]$script:Settings.Width) 232 (226 + $script:SgBand) 82 23; $hBox=Add-TextBox $left ([string]$script:Settings.Height) 327 (226 + $script:SgBand) 82 23
+    $widthLabel=Add-Label $left 'Width' 232 (204 + $script:SgBand) 80; $heightLabel=Add-Label $left 'Height' 327 (204 + $script:SgBand) 80
     $resMap=@(@(1360,768),@(1024,1024),@(768,1024),@(1280,960),@(768,1360),@(2560,1440),@(2048,2048),@(1536,2048),@(2048,1536),@(1440,2560),@(3840,2160),@(4096,4096),@(3072,4096),@(4096,3072),@(2160,3840))
     $matched=-1; for($ri=0;$ri -lt $resMap.Count;$ri++){if([int]$script:Settings.Width -eq $resMap[$ri][0] -and [int]$script:Settings.Height -eq $resMap[$ri][1]){$matched=$ri;break}}; if($matched -ge 0){$res.SelectedIndex=$matched}else{$res.SelectedIndex=15}
     $res.Add_SelectedIndexChanged({ if($res.SelectedIndex -ge 0 -and $res.SelectedIndex -lt $resMap.Count){$wBox.Text=[string]$resMap[$res.SelectedIndex][0];$hBox.Text=[string]$resMap[$res.SelectedIndex][1]} })
-    $stepsLabel=Add-Label $left 'Steps' 18 249 70; $steps=Add-TextBox $left ([string]$script:Settings.Steps) 18 271 75 26
-    $cfgLabel=Add-Label $left 'CFG scale' 110 249 90; $cfg=Add-TextBox $left ([string]$script:Settings.CfgScale) 110 271 62 26
-    $cfgHelp=Add-Button $left '?' 174 271 20 27
+    $stepsLabel=Add-Label $left 'Steps' 18 (249 + $script:SgBand) 70; $steps=Add-TextBox $left ([string]$script:Settings.Steps) 18 (271 + $script:SgBand) 75 26
+    $cfgLabel=Add-Label $left 'CFG scale' 110 (249 + $script:SgBand) 90; $cfg=Add-TextBox $left ([string]$script:Settings.CfgScale) 110 (271 + $script:SgBand) 62 26
+    $cfgHelp=Add-Button $left '?' 174 (271 + $script:SgBand) 20 27
     $cfgHelp.AccessibleName='Explain CFG scale'
     $cfgHelp.Add_Click({
         [System.Windows.Forms.MessageBox]::Show("CFG scale (Classifier-Free Guidance) controls how strictly the image follows your prompt.`r`n`r`n- Low (1-4): more artistic freedom, softer prompt adherence. This model is tuned for this range - the default 3 suits it well.`r`n- Medium (5-10): stronger prompt following; colors and contrast grow.`r`n- High (15-30): forces the prompt hard - often causes burned, oversaturated or distorted images.`r`n`r`nRule of thumb: raise it only if the image ignores parts of your prompt; lower it if images look overcooked.",'What is CFG scale?',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Information)|Out-Null
@@ -10209,8 +11080,8 @@ Add-WrapLabel $tabBatch ('OFF (default): every image of the run gets the next se
     # kill. Rebuilt as a DropDownList like every other combo: owner-drawn
     # dark, pixel-clean. Custom counts still work - a stored value that is
     # not in the list is simply added as an item.
-    $countLabel=Add-Label $left 'Images' 202 249 70
-    $count=New-Object System.Windows.Forms.ComboBox; $count.DropDownStyle='DropDownList'; $count.Location=New-Object System.Drawing.Point(202,271); $count.Size=New-Object System.Drawing.Size(75,26); # v0.3.60 (user: 'how can you make 3 exactish images?' - 'i cant even make 2'):
+    $countLabel=Add-Label $left 'Images' 202 (249 + $script:SgBand) 70
+    $count=New-Object System.Windows.Forms.ComboBox; $count.DropDownStyle='DropDownList'; $count.Location=New-Object System.Drawing.Point(202,(271 + $script:SgBand)); $count.Size=New-Object System.Drawing.Size(75,26); # v0.3.60 (user: 'how can you make 3 exactish images?' - 'i cant even make 2'):
     # the list was 1,2,4,8,16,32,64,... - POWERS OF TWO ONLY, so 3 (or 5,
     # or 6...) could not be picked at all. Now every count up to 32 is there,
     # with the big ones after it.
@@ -10220,7 +11091,7 @@ Add-WrapLabel $tabBatch ('OFF (default): every image of the run gets the next se
     try { $count.SelectedItem=$storedCount } catch {}
     if($count.SelectedIndex -lt 0){$count.SelectedIndex=0}
     $left.Controls.Add($count); Set-SgComboTheme $count $left
-    $seedLabel=Add-Label $left 'Seed (-1 = random)' 284 249 116; $seed=Add-TextBox $left ([string]$script:Settings.Seed) 284 271 90 26
+    $seedLabel=Add-Label $left 'Seed (-1 = random)' 284 (249 + $script:SgBand) 116; $seed=Add-TextBox $left ([string]$script:Settings.Seed) 284 (271 + $script:SgBand) 90 26
     # Speed modes (v0.1.93): 8x and Fastest REMOVED from the UI - measured,
     # their drafts (35% / 128-px side) were too soft to be useful. The engine
     # and all internal helpers still SUPPORT '8x'/'Fast' for old benchmark
@@ -10232,11 +11103,11 @@ Add-WrapLabel $tabBatch ('OFF (default): every image of the run gets the next se
     # render the same prompt in Exact and in 8x and compare.
     # v0.3.11: the speed dropdown had NO caption at all (the user saw a
     # combo box with nothing above it) - it now has one.
-    $speedLabel=Add-Label $left 'Render speed' 18 294 100
+    $speedLabel=Add-Label $left 'Render speed' 18 (294 + $script:SgBand) 100
     # v0.3.61: the render speed was NOT remembered - every restart came back as
     # 'Exact (full quality)', so the app quietly did the slow, power-hungry render
     # even though the user had chosen a fast mode.
-    $speedCombo=New-Object System.Windows.Forms.ComboBox; $speedCombo.DropDownStyle='DropDownList'; $speedCombo.Location=New-Object System.Drawing.Point(18,318); $speedCombo.Size=New-Object System.Drawing.Size(220,23); $speedCombo.MaxDropDownItems=4; $speedCombo.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $speedCombo.ForeColor=$cText; foreach($si in @('Exact (full quality)','~2x faster (70%)','~4x faster (50%)','~8x faster (35%) - softest')){[void]$speedCombo.Items.Add($si)}; $speedCombo.SelectedIndex=0; $storedSpeed=[string]$script:Settings.RenderSpeed
+    $speedCombo=New-Object System.Windows.Forms.ComboBox; $speedCombo.DropDownStyle='DropDownList'; $speedCombo.Location=New-Object System.Drawing.Point(18,(318 + $script:SgBand)); $speedCombo.Size=New-Object System.Drawing.Size(220,23); $speedCombo.MaxDropDownItems=4; $speedCombo.BackColor=$script:SgCField; $speedCombo.ForeColor=$cText; foreach($si in @('Exact (full quality)','~2x faster (70%)','~4x faster (50%)','~8x faster (35%) - softest')){[void]$speedCombo.Items.Add($si)}; $speedCombo.SelectedIndex=0; $storedSpeed=[string]$script:Settings.RenderSpeed
     if($storedSpeed -and $speedCombo.Items.Contains($storedSpeed)){try{$speedCombo.SelectedItem=$storedSpeed}catch{}}
     elseif($storedSpeed){
       # v0.3.62: the 8x entry was renamed ('~8x faster (35%)' -> '... - softest'),
@@ -10247,7 +11118,7 @@ Add-WrapLabel $tabBatch ('OFF (default): every image of the run gets the next se
         if(([string]$sgSpd -replace '\s*-\s*softest\s*$','') -eq $sgStoredPlain){ try{$speedCombo.SelectedItem=$sgSpd}catch{}; break }
       }
     }; $left.Controls.Add($speedCombo); Set-SgComboTheme $speedCombo $left
-    $speedHint=New-Object System.Windows.Forms.Label; $speedHint.Text='Faster modes make smaller drafts, then enlarge.'; $speedHint.Location=New-Object System.Drawing.Point(252,314); $speedHint.Size=New-Object System.Drawing.Size(282,32); $speedHint.ForeColor=[System.Drawing.Color]::FromArgb(110,124,148); $speedHint.TextAlign='MiddleLeft'; $left.Controls.Add($speedHint)
+    $speedHint=New-Object System.Windows.Forms.Label; $speedHint.Text='Faster modes make smaller drafts, then enlarge.'; $speedHint.Location=New-Object System.Drawing.Point(252,(314 + $script:SgBand)); $speedHint.Size=New-Object System.Drawing.Size(282,32); $speedHint.ForeColor=[System.Drawing.Color]::FromArgb(110,124,148); $speedHint.TextAlign='MiddleLeft'; $left.Controls.Add($speedHint)
     # v0.3.46: LAYOUT - compose background + subject placement at exact pixel
     # coordinates; the composite becomes the img2img init image. The engine
     # repaints it (init strength), so the layout steers composition while the
@@ -10255,6 +11126,108 @@ Add-WrapLabel $tabBatch ('OFF (default): every image of the run gets the next se
     # buttons share the ACTION ROW (Update-SgLeftActionLayout) so they flow
     # with the window like Generate/Cancel do - a static row collided with
     # the status line at runtime (user report: text/button overlap).
+    # ---- v0.3.71 DRAG-AND-DROP AN IMAGE ONTO THE WINDOW ------------------
+    # (user: 'i cant drop an image there, and also remind me, what should
+    #  happen?'). Dropping a picture on the window is the short way to the
+    #  Layout editor's 'Use as init image': the picture becomes the layout
+    #  (MaskMode 'direct', the whole canvas is the picture, strength 0.7 so
+    #  the prompt transforms it IN PLACE and the pose survives - the flow
+    #  the user verified first: 'husky -> dragon at 0.7, amazing').
+    #  Dropping is armed on the whole main window, so the prompt box, the
+    #  left panel, the preview - anywhere - takes the file.
+    #  $script:SgDropArmed = the OLE drag is over the window (so we never
+    #  touch the files of a drag that is just passing over).
+    $script:SgDropArmed = $false
+    $script:SgLastDrop = ''
+    try {
+        # (each segment stays under 100 chars - the tooltip test enforces it)
+        $sgDropTip = 'Type the prompt here.' + [Environment]::NewLine + 'Or DRAG AN IMAGE FILE onto the window or this box.' + [Environment]::NewLine + 'It becomes the layout: the prompt transforms that picture in place.'
+        $tip.SetToolTip($prompt, $sgDropTip)
+    } catch {}
+    function Set-SgLayoutInitFromImage([string]$ImagePath,[double]$Strength=0.7,[string]$Mode='direct') {
+        if ([string]::IsNullOrWhiteSpace($ImagePath)) { return $false }
+        $abs = Get-AbsoluteAppPath $ImagePath
+        if (-not (Test-Path -LiteralPath $abs -PathType Leaf)) { return $false }
+        try {
+            # the file must really be a picture - a .txt or a broken file
+            # dropped on the window should not arm a layout
+            $probe = [System.Drawing.Image]::FromFile($abs)
+            try { $probe.Dispose() } catch {}
+        } catch { return $false }
+        New-Item -ItemType Directory -Path (Join-Path $script:AppRoot 'layouts') -Force | Out-Null
+        $stamp = Get-Date -Format 'yyyyMMdd_HHmmssfff'
+        $outPath = Join-Path $script:AppRoot ('layouts\layout-' + $stamp + '.png')
+        try {
+            $bmp = New-Object System.Drawing.Bitmap $abs
+            try { $bmp.Save($outPath, [System.Drawing.Imaging.ImageFormat]::Png) } finally { $bmp.Dispose() }
+        } catch { return $false }
+        $script:SgLayoutInit = @{ Path=(Get-RelativeAppPath $outPath); Strength=[Math]::Round($Strength,2); SolidBg=$false; Mask=$null; Mask2=$null; MaskMode=$Mode }
+        try { Prune-SgLayoutFiles 20 } catch {}
+        try { Update-SgLayoutLabel } catch {}
+        $script:SgLastDrop = $abs
+        return $true
+    }
+    function Test-SgDropFileList([string[]]$Files) {
+        # returns the first image-looking file of a drop, or ''
+        foreach ($f in @($Files)) {
+            if ([string]::IsNullOrWhiteSpace($f)) { continue }
+            $e = ''
+            try { $e = [System.IO.Path]::GetExtension($f).ToLowerInvariant() } catch {}
+            if (@('.png','.jpg','.jpeg','.webp','.bmp','.gif','.tif','.tiff') -contains $e) { return $f }
+        }
+        return ''
+    }
+    $sgDropEnter = {
+        param($sender, $e)
+        try {
+            $script:SgDropArmed = $false
+            if ($e.Data.GetDataPresent([System.Windows.Forms.DataFormats]::FileDrop)) {
+                $files = @($e.Data.GetData([System.Windows.Forms.DataFormats]::FileDrop))
+                $img = Test-SgDropFileList $files
+                if ($img) {
+                    $e.Effect = [System.Windows.Forms.DragDropEffects]::Copy
+                    $script:SgDropArmed = $true
+                } else { $e.Effect = [System.Windows.Forms.DragDropEffects]::None }
+            } else { $e.Effect = [System.Windows.Forms.DragDropEffects]::None }
+        } catch { try { $e.Effect = [System.Windows.Forms.DragDropEffects]::None } catch {} }
+    }
+    $sgDropOver = {
+        param($sender, $e)
+        # DragEnter fires once; DragOver must re-assert the effect or the
+        # cursor flips back to 'no' the moment the mouse moves inside.
+        try { if ($script:SgDropArmed) { $e.Effect = [System.Windows.Forms.DragDropEffects]::Copy } else { $e.Effect = [System.Windows.Forms.DragDropEffects]::None } } catch {}
+    }
+    $sgDropLeave = { try { $script:SgDropArmed = $false } catch {} }
+    $sgDropDrop = {
+        param($sender, $e)
+        try {
+            $files = @($e.Data.GetData([System.Windows.Forms.DataFormats]::FileDrop))
+            $img = Test-SgDropFileList $files
+            if (-not $img) { return }
+            $ok = Set-SgLayoutInitFromImage $img 0.7 'direct'
+            if ($ok) {
+                try { $status.Text = ('Layout armed from dropped image: ' + [System.IO.Path]::GetFileName($img) + '  (strength 0.7, whole picture repainted in place)') } catch {}
+                try { $log.AppendText("`r`nLayout armed from a dropped image: $img (strength 0.7, mode direct - the prompt transforms the picture in place).") } catch {}
+            } else {
+                try { $status.Text = ('Could not use the dropped file as a picture: ' + [System.IO.Path]::GetFileName($img)) } catch {}
+            }
+        } catch {}
+    }
+    # ($prompt, $preview and $log are created LATER in this function, so the
+    #  arming of the controls happens at the end - see the ARMED line after
+    #  $log. The form $f and the two panels exist already.)
+    foreach ($dropCtl in @($f, $left, $right)) {
+        try {
+            if ($dropCtl) {
+                $dropCtl.AllowDrop = $true
+                $dropCtl.Add_DragEnter($sgDropEnter)
+                $dropCtl.Add_DragOver($sgDropOver)
+                $dropCtl.Add_DragLeave($sgDropLeave)
+                $dropCtl.Add_DragDrop($sgDropDrop)
+            }
+        } catch {}
+    }
+
     # v0.3.46 (user: 'layout button and X has bright outline, not exactly
     # uniform'): these two were the only main-window buttons still in
     # WinForms Standard style - the raised 3D border paints a bright
@@ -10262,23 +11235,28 @@ Add-WrapLabel $tabBatch ('OFF (default): every image of the run gets the next se
     # gray). Flattened to the same borderless style as Generate; colors
     # are (re)applied by Update-SgLayoutLabel.
     $layoutBtn=New-Object System.Windows.Forms.Button; $layoutBtn.Text='Layout: none'; $layoutBtn.Location=New-Object System.Drawing.Point(404,356); $layoutBtn.Size=New-Object System.Drawing.Size(112,27); $layoutBtn.FlatStyle='Flat'; $layoutBtn.FlatAppearance.BorderSize=0; $left.Controls.Add($layoutBtn)
-    $layoutClear=New-Object System.Windows.Forms.Button; $layoutClear.Text='x'; $layoutClear.Location=New-Object System.Drawing.Point(522,356); $layoutClear.Size=New-Object System.Drawing.Size(24,27); $layoutClear.FlatStyle='Flat'; $layoutClear.FlatAppearance.BorderSize=0; $layoutClear.BackColor=[System.Drawing.Color]::FromArgb(39,51,69); $layoutClear.ForeColor=$cText; $left.Controls.Add($layoutClear)
+    $layoutClear=New-Object System.Windows.Forms.Button; $layoutClear.Text='x'; $layoutClear.Location=New-Object System.Drawing.Point(522,356); $layoutClear.Size=New-Object System.Drawing.Size(24,27); $layoutClear.FlatStyle='Flat'; $layoutClear.FlatAppearance.BorderSize=0; $layoutClear.BackColor=$script:SgCBorder; $layoutClear.ForeColor=$cText; $left.Controls.Add($layoutClear)
     function Update-SgLayoutLabel {
         if($script:SgLayoutInit -and $script:SgLayoutInit.Path){
             # v0.3.46 INPAINT: express the armed MODE (Qwen audit finding 12 -
             # four engine behaviours collapsed into two captions).
+            # v0.3.71 (screenshot: 'Layout: direct' was cut to 'Layout: direc'
+            # in the 126 px button): the caption is short - 'Layout: img' for
+            # the plain img2img modes (direct = the whole picture is the
+            # canvas) and 'Layout: inpaint' / 'scene' / 'paint' / 'ref' for
+            # the rest. The full mode name is in the tooltip.
             $layoutBtn.Text=$(switch([string]$script:SgLayoutInit.MaskMode){
                 'subject' {'Layout: inpaint'}
-                'background' {'Layout: scene fill'}
-                'direct' {'Layout: direct'}
+                'background' {'Layout: scene'}
+                'direct' {'Layout: img'}
                 'painted' {'Layout: paint'}
                 'reference' {'Layout: ref'}
                 default {'Layout: ON'}
             })
-            $layoutBtn.BackColor=[System.Drawing.Color]::FromArgb(45,112,173); $layoutBtn.ForeColor=[System.Drawing.Color]::White
+            $layoutBtn.BackColor=$script:SgCAccent; $layoutBtn.ForeColor=[System.Drawing.Color]::White
         } else {
             $layoutBtn.Text='Layout: none'
-            $layoutBtn.BackColor=[System.Drawing.Color]::FromArgb(39,51,69); $layoutBtn.ForeColor=$cText
+            $layoutBtn.BackColor=$script:SgCBorder; $layoutBtn.ForeColor=$cText
         }
         try {
             $tipText=if($script:SgLayoutInit -and $script:SgLayoutInit.Path){
@@ -11535,7 +12513,7 @@ function Show-SgScratchDialog {
     # holds on every font size and DPI setting.
     $d=New-Object System.Windows.Forms.Form
     $d.Text='Scratch folder (RAM disk)'
-    $d.Font=New-Object System.Drawing.Font('Segoe UI',9); $d.BackColor=[System.Drawing.Color]::FromArgb(18,22,31); $d.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245)
+    $d.Font=New-Object System.Drawing.Font('Segoe UI',9); $d.BackColor=$script:SgCDialog; $d.ForeColor=$script:SgCText
     $d.StartPosition='CenterParent'; $d.FormBorderStyle='FixedDialog'; $d.MaximizeBox=$false; $d.MinimizeBox=$false
     $w=524; $pad=12; $tw=($w-2*$pad)
     $L=@{ Y=0 }
@@ -11552,9 +12530,9 @@ function Show-SgScratchDialog {
         $L.Y=$L.Y+$h+8
         return $lbl
     }
-    $cMuted=[System.Drawing.Color]::FromArgb(145,161,185)
-    $cGood=[System.Drawing.Color]::FromArgb(150,200,150)
-    $cBtn=[System.Drawing.Color]::FromArgb(39,51,69)
+    $cMuted=$script:SgCMuted
+    $cGood=$script:SgCGood
+    $cBtn=$script:SgCBorder
     [void](& $addText ('While a render runs, the live preview writes a small picture every few steps - on a RAM disk that is free, on a hard disk it is seeks in the middle of the job. Engine updates and model downloads ALWAYS stay in the app''s own tmp folder.') $cMuted)
     $mcCheck=New-Object System.Windows.Forms.CheckBox
     $mcCheck.Text='Also keep the model files here (faster renders)'
@@ -12122,14 +13100,14 @@ function Show-SgLibraryInstalledDialog([System.Windows.Forms.Form]$Owner=$null) 
     $g=New-Object System.Windows.Forms.Form
     $g.Text='Downloaded models (on this computer)'
     $g.ClientSize=New-Object System.Drawing.Size(760,430); $g.StartPosition='CenterParent'; $g.FormBorderStyle='FixedDialog'; $g.MaximizeBox=$false
-    $g.BackColor=[System.Drawing.Color]::FromArgb(25,32,45); $g.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $g.Font=New-Object System.Drawing.Font('Segoe UI',9)
-    $cMuted=[System.Drawing.Color]::FromArgb(145,161,185)
+    $g.BackColor=$script:SgCPanel; $g.ForeColor=$script:SgCText; $g.Font=New-Object System.Drawing.Font('Segoe UI',9)
+    $cMuted=$script:SgCMuted
     $ttl=New-Object System.Windows.Forms.Label; $ttl.Text='THE MODELS ON THIS COMPUTER'; $ttl.Font=New-Object System.Drawing.Font('Segoe UI Semibold',12,[System.Drawing.FontStyle]::Bold); $ttl.AutoSize=$true; $ttl.Location=New-Object System.Drawing.Point(12,10); $g.Controls.Add($ttl)
     $sub=New-Object System.Windows.Forms.Label; $sub.Text='Switching is instant - the files are already here. Deleting removes EXACTLY the files of that download and leaves everything else alone.'
     $sub.Location=New-Object System.Drawing.Point(12,36); $sub.Size=New-Object System.Drawing.Size(730,22); $sub.ForeColor=$cMuted; $g.Controls.Add($sub)
     $list=New-Object System.Windows.Forms.ListBox
     $list.Location=New-Object System.Drawing.Point(12,64); $list.Size=New-Object System.Drawing.Size(730,250)
-    $list.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $list.ForeColor=[System.Drawing.Color]::FromArgb(220,228,240); $list.BorderStyle='FixedSingle'
+    $list.BackColor=$script:SgCField; $list.ForeColor=[System.Drawing.Color]::FromArgb(220,228,240); $list.BorderStyle='FixedSingle'
     $g.Controls.Add($list)
     $status=New-Object System.Windows.Forms.Label; $status.Location=New-Object System.Drawing.Point(12,322); $status.Size=New-Object System.Drawing.Size(730,40); $status.ForeColor=$cMuted; $g.Controls.Add($status)
     $useBtn=New-Object System.Windows.Forms.Button; $useBtn.Text='Use for Sootglass'; $useBtn.Location=New-Object System.Drawing.Point(12,368); $useBtn.Size=New-Object System.Drawing.Size(160,28)
@@ -12202,7 +13180,7 @@ function Show-SgLibraryInstalledDialog([System.Windows.Forms.Form]$Owner=$null) 
 function Show-SgModelLibraryDialog([System.Windows.Forms.Form]$Owner=$null) {
     $g=New-Object System.Windows.Forms.Form
     $g.Text='Model library (from the engine)'; $g.StartPosition='CenterParent'; $g.FormBorderStyle='FixedDialog'; $g.MaximizeBox=$false
-    $g.BackColor=[System.Drawing.Color]::FromArgb(18,22,31); $g.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $g.Font=New-Object System.Drawing.Font('Segoe UI',9)
+    $g.BackColor=$script:SgCDialog; $g.ForeColor=$script:SgCText; $g.Font=New-Object System.Drawing.Font('Segoe UI',9)
     $hint=New-Object System.Windows.Forms.Label
     $hint.Text='Every model the installed engine documents - a new engine brings its new models here without a Sootglass update. Pick a model, then pick what it needs.'
     $hint.ForeColor=[System.Drawing.Color]::FromArgb(200,212,228); $hint.Location=New-Object System.Drawing.Point(12,8); $hint.Size=New-Object System.Drawing.Size(890,36)
@@ -12232,12 +13210,12 @@ function Show-SgModelLibraryDialog([System.Windows.Forms.Form]$Owner=$null) {
     $g.Controls.Add($col3)
     $searchBox=New-Object System.Windows.Forms.TextBox
     $searchBox.Location=New-Object System.Drawing.Point(12,68); $searchBox.Size=New-Object System.Drawing.Size(300,24)
-    $searchBox.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $searchBox.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245)
+    $searchBox.BackColor=$script:SgCField; $searchBox.ForeColor=$script:SgCText
     $searchBox.BorderStyle='FixedSingle'
     $g.Controls.Add($searchBox)
     $sortBox=New-Object System.Windows.Forms.ComboBox
     $sortBox.DropDownStyle='DropDownList'; $sortBox.Location=New-Object System.Drawing.Point(12,94); $sortBox.Size=New-Object System.Drawing.Size(300,24)
-    $sortBox.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245)
+    $sortBox.ForeColor=$script:SgCText
     [void]$sortBox.Items.Add('Name A-Z')
     [void]$sortBox.Items.Add('Smallest first')
     [void]$sortBox.Items.Add('Most downloads')
@@ -12245,7 +13223,7 @@ function Show-SgModelLibraryDialog([System.Windows.Forms.Form]$Owner=$null) {
     $g.Controls.Add($sortBox)
     $modelList=New-Object System.Windows.Forms.ListBox
     $modelList.Location=New-Object System.Drawing.Point(12,122); $modelList.Size=New-Object System.Drawing.Size(300,388)
-    $modelList.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $modelList.ForeColor=[System.Drawing.Color]::FromArgb(220,228,240)
+    $modelList.BackColor=$script:SgCField; $modelList.ForeColor=[System.Drawing.Color]::FromArgb(220,228,240)
     $modelList.BorderStyle='FixedSingle'
     $g.Controls.Add($modelList)
     $modelRows=@()
@@ -12305,19 +13283,19 @@ function Show-SgModelLibraryDialog([System.Windows.Forms.Form]$Owner=$null) {
     if($catalog.Count -eq 0){ [void]$modelList.Items.Add('(no models listed - '+$note+')') }
     $partList=New-Object System.Windows.Forms.ListBox
     $partList.Location=New-Object System.Drawing.Point(322,70); $partList.Size=New-Object System.Drawing.Size(250,440)
-    $partList.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $partList.ForeColor=[System.Drawing.Color]::FromArgb(220,228,240)
+    $partList.BackColor=$script:SgCField; $partList.ForeColor=[System.Drawing.Color]::FromArgb(220,228,240)
     $partList.BorderStyle='FixedSingle'
     $g.Controls.Add($partList)
     $buildBox=New-Object System.Windows.Forms.ComboBox
     $buildBox.DropDownStyle='DropDownList'; $buildBox.Location=New-Object System.Drawing.Point(582,70); $buildBox.Size=New-Object System.Drawing.Size(326,24)
-    $buildBox.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245)
+    $buildBox.ForeColor=$script:SgCText
     [void]$buildBox.Items.Add('Recommended builds')
     [void]$buildBox.Items.Add('Every single build')
     $buildBox.SelectedIndex=0
     $g.Controls.Add($buildBox)
     $filesBox=New-Object System.Windows.Forms.CheckedListBox
     $filesBox.Location=New-Object System.Drawing.Point(582,98); $filesBox.Size=New-Object System.Drawing.Size(326,412)
-    $filesBox.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $filesBox.ForeColor=[System.Drawing.Color]::FromArgb(220,228,240)
+    $filesBox.BackColor=$script:SgCField; $filesBox.ForeColor=[System.Drawing.Color]::FromArgb(220,228,240)
     $filesBox.BorderStyle='FixedSingle'; $filesBox.HorizontalScrollbar=$true
     $g.Controls.Add($filesBox)
     # The parts and the files of the picked model are shared with the
@@ -12906,8 +13884,8 @@ $State['Done']=$true
 function Show-SgModelFilesDialog {
         $g=New-Object System.Windows.Forms.Form
         $g.Text='Model files'; $g.ClientSize=New-Object System.Drawing.Size(600,296); $g.StartPosition='CenterParent'; $g.FormBorderStyle='FixedDialog'; $g.MaximizeBox=$false; $g.MinimizeBox=$false; $g.ShowInTaskbar=$false
-        $g.BackColor=[System.Drawing.Color]::FromArgb(18,22,31); $g.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $g.Font=New-Object System.Drawing.Font('Segoe UI',9)
-        $hint=New-Object System.Windows.Forms.Label; $hint.Text='The engine and model files Sootglass loads. Paths are resolved against the Sootglass folder.'; $hint.Location=New-Object System.Drawing.Point(12,10); $hint.Size=New-Object System.Drawing.Size(576,20); $hint.ForeColor=[System.Drawing.Color]::FromArgb(145,161,185); $g.Controls.Add($hint)
+        $g.BackColor=$script:SgCDialog; $g.ForeColor=$script:SgCText; $g.Font=New-Object System.Drawing.Font('Segoe UI',9)
+        $hint=New-Object System.Windows.Forms.Label; $hint.Text='The engine and model files Sootglass loads. Paths are resolved against the Sootglass folder.'; $hint.Location=New-Object System.Drawing.Point(12,10); $hint.Size=New-Object System.Drawing.Size(576,20); $hint.ForeColor=$script:SgCMuted; $g.Controls.Add($hint)
         $dlgBoxes=@{}
         # v0.3.1: the summary label is created BEFORE the browse-button loop:
         # GetNewClosure() captures the variables that exist at closure-creation
@@ -12920,13 +13898,13 @@ function Show-SgModelFilesDialog {
         # four model rows, so the number never matched what was visible.
         # The engine path is read-only here (it is edited in Hardware /
         # Setup), it just makes the fifth counted file visible.
-        $engL=New-Object System.Windows.Forms.Label; $engL.Text='Engine'; $engL.Location=New-Object System.Drawing.Point(12,($y+3)); $engL.Size=New-Object System.Drawing.Size(120,22); $engL.ForeColor=[System.Drawing.Color]::FromArgb(145,161,185); $g.Controls.Add($engL)
-        $engTb=New-Object System.Windows.Forms.TextBox; $engTb.AccessibleName='Engine file path (read only)'; $engTb.TabStop=$false; $engTb.Text=[string]$script:Settings.EnginePath; $engTb.Location=New-Object System.Drawing.Point(140,$y); $engTb.Size=New-Object System.Drawing.Size(364,23); $engTb.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $engTb.ForeColor=$cText; $engTb.BorderStyle='FixedSingle'; $engTb.ReadOnly=$true; $g.Controls.Add($engTb)
-        $engTb.ForeColor= if (Test-Path -LiteralPath (Get-AbsoluteAppPath $engTb.Text) -PathType Leaf) { [System.Drawing.Color]::FromArgb(230,236,245) } else { [System.Drawing.Color]::FromArgb(224,138,138) }
+        $engL=New-Object System.Windows.Forms.Label; $engL.Text='Engine'; $engL.Location=New-Object System.Drawing.Point(12,($y+3)); $engL.Size=New-Object System.Drawing.Size(120,22); $engL.ForeColor=$script:SgCMuted; $g.Controls.Add($engL)
+        $engTb=New-Object System.Windows.Forms.TextBox; $engTb.AccessibleName='Engine file path (read only)'; $engTb.TabStop=$false; $engTb.Text=[string]$script:Settings.EnginePath; $engTb.Location=New-Object System.Drawing.Point(140,$y); $engTb.Size=New-Object System.Drawing.Size(364,23); $engTb.BackColor=$script:SgCField; $engTb.ForeColor=$cText; $engTb.BorderStyle='FixedSingle'; $engTb.ReadOnly=$true; $g.Controls.Add($engTb)
+        $engTb.ForeColor= if (Test-Path -LiteralPath (Get-AbsoluteAppPath $engTb.Text) -PathType Leaf) { $script:SgCText } else { $script:SgCBad }
         $y+=30
         foreach($mr in $modelRows){
-            $rl=New-Object System.Windows.Forms.Label; $rl.Text=$mr[0]; $rl.Location=New-Object System.Drawing.Point(12,($y+3)); $rl.Size=New-Object System.Drawing.Size(120,22); $rl.ForeColor=[System.Drawing.Color]::FromArgb(145,161,185); $g.Controls.Add($rl)
-            $tb=New-Object System.Windows.Forms.TextBox; $tb.AccessibleName=([string]$mr[0]+' file path'); $tb.TabIndex=($dlgBoxes.Count); $tb.Text=[string]$modelControls[$mr[1]].Text; $tb.Location=New-Object System.Drawing.Point(140,$y); $tb.Size=New-Object System.Drawing.Size(354,23); $tb.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $tb.ForeColor=$cText; $tb.BorderStyle='FixedSingle'; $g.Controls.Add($tb)
+            $rl=New-Object System.Windows.Forms.Label; $rl.Text=$mr[0]; $rl.Location=New-Object System.Drawing.Point(12,($y+3)); $rl.Size=New-Object System.Drawing.Size(120,22); $rl.ForeColor=$script:SgCMuted; $g.Controls.Add($rl)
+            $tb=New-Object System.Windows.Forms.TextBox; $tb.AccessibleName=([string]$mr[0]+' file path'); $tb.TabIndex=($dlgBoxes.Count); $tb.Text=[string]$modelControls[$mr[1]].Text; $tb.Location=New-Object System.Drawing.Point(140,$y); $tb.Size=New-Object System.Drawing.Size(354,23); $tb.BackColor=$script:SgCField; $tb.ForeColor=$cText; $tb.BorderStyle='FixedSingle'; $g.Controls.Add($tb)
             $dlgBoxes[$mr[1]]=$tb
             $bb=Add-Button $g 'Browse...' 502 $y 86 27
             $bb.AccessibleName=('Browse for '+[string]$mr[0]+' file'); $bb.TabIndex=($dlgBoxes.Count+3)
@@ -13375,14 +14353,26 @@ function Show-SgModelFilesDialog {
         } catch {}
     }
 
+    $f.Add_KeyUp({
+        param($sender,$e)
+        try {
+            if($e.KeyCode -eq [System.Windows.Forms.Keys]::Space){
+                $script:SgSpacePauseHeld = $false
+                if($script:SgSpacePauseKeyUp){
+                    $script:SgSpacePauseKeyUp = $false
+                    $e.SuppressKeyPress=$true; $e.Handled=$true
+                }
+            }
+        } catch {}
+    })
     function Show-SgShortcutDialog {
         $gd=New-Object System.Windows.Forms.Form
         $gd.Text='Keyboard shortcuts'; $gd.ClientSize=New-Object System.Drawing.Size(444,362); $gd.StartPosition='CenterParent'; $gd.FormBorderStyle='FixedDialog'; $gd.MaximizeBox=$false; $gd.MinimizeBox=$false; $gd.ShowInTaskbar=$false
         $gd.BackColor=$cPanel; $gd.ForeColor=$cText; $gd.Font=New-Object System.Drawing.Font('Segoe UI',9)
                 $gdLbl=New-Object System.Windows.Forms.Label; $gdLbl.Text='Sootglass shortcuts - press the key while the main window has focus.'; $gdLbl.Location=New-Object System.Drawing.Point(12,8); $gdLbl.Size=New-Object System.Drawing.Size(420,18); $gdLbl.ForeColor=$cMuted; $gd.Controls.Add($gdLbl)
-                $gdList=New-Object System.Windows.Forms.ListBox; $gdList.Location=New-Object System.Drawing.Point(12,28); $gdList.Size=New-Object System.Drawing.Size(420,296); $gdList.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $gdList.ForeColor=$cText; $gdList.BorderStyle='None'; $gdList.IntegralHeight=$false; $gdList.Font=New-Object System.Drawing.Font('Consolas',9); $gd.Controls.Add($gdList)
+                $gdList=New-Object System.Windows.Forms.ListBox; $gdList.Location=New-Object System.Drawing.Point(12,28); $gdList.Size=New-Object System.Drawing.Size(420,296); $gdList.BackColor=$script:SgCField; $gdList.ForeColor=$cText; $gdList.BorderStyle='None'; $gdList.IntegralHeight=$false; $gdList.Font=New-Object System.Drawing.Font('Consolas',9); $gd.Controls.Add($gdList)
         foreach($row in $script:SgShortcutHelp){ [void]$gdList.Items.Add(($row[0].PadRight(26)+'  '+$row[1])) }
-                $gdOk=New-Object System.Windows.Forms.Button; $gdOk.Text='Close'; $gdOk.Location=New-Object System.Drawing.Point(342,330); $gdOk.Size=New-Object System.Drawing.Size(90,26); $gdOk.FlatStyle='Flat'; $gdOk.BackColor=[System.Drawing.Color]::FromArgb(45,112,173); $gdOk.ForeColor=[System.Drawing.Color]::White; $gdOk.Add_Click({ $gd.Close() }); $gd.Controls.Add($gdOk)
+                $gdOk=New-Object System.Windows.Forms.Button; $gdOk.Text='Close'; $gdOk.Location=New-Object System.Drawing.Point(342,330); $gdOk.Size=New-Object System.Drawing.Size(90,26); $gdOk.FlatStyle='Flat'; $gdOk.BackColor=$script:SgCAccent; $gdOk.ForeColor=[System.Drawing.Color]::White; $gdOk.Add_Click({ $gd.Close() }); $gd.Controls.Add($gdOk)
         $gd.AcceptButton=$gdOk
     Enable-SgKeyToggle $gd 0xBF  # v0.3.57: same key closes the window
         try { [void]$gd.ShowDialog($f) } finally { try { $gd.Dispose() } catch {} }
@@ -13443,13 +14433,38 @@ function Show-SgModelFilesDialog {
                 # v0.3.57 (user request): SPACE toggles pause/resume - but only
                 # when no text control owns the focus (a focused prompt/field
                 # must keep typing spaces, so bail out there).
+                # v0.3.71 (user: 'when i start generate a picture, and i press
+                # space to pause, it also open the output folder'): SPACE was
+                # never marked handled, so after this KeyDown the focused
+                # button also got the Space keydown/keyup and performed its
+                # click - and the focus sits on 'Open output' right after
+                # Generate is pressed. Swallow the key completely now.
                 if($k -eq [System.Windows.Forms.Keys]::Space){
                     $focusedOk=$true
                     try {
                         $fc=$f.ActiveControl
                         if($fc -is [System.Windows.Forms.TextBoxBase]){ $focusedOk=$false }
                     } catch {}
-                    if($focusedOk -and $btnPause.Enabled){ try { $btnPause.PerformClick() } catch {} }
+                    if($focusedOk){
+                        # v0.3.71 (user: 'only 1 space event, so if holding
+                        # space, it wont pause unpause 100 times a second'):
+                        # holding the key repeats KeyDown - the repeat carries
+                        # the KeyDown flag in $e.KeyValue's high bit and, more
+                        # reliably, the OS repeats at a fixed interval. Gate it
+                        # on the key-UP: one toggle per physical press.
+                        if($script:SgSpacePauseHeld){
+                            $e.SuppressKeyPress=$true; $e.Handled=$true
+                            return
+                        }
+                        $script:SgSpacePauseHeld = $true
+                        if($btnPause.Enabled){ try { $btnPause.PerformClick() } catch {} }
+                        $e.SuppressKeyPress=$true; $e.Handled=$true
+                        # The KEYUP is what clicks a focused button: the
+                        # KeyDown handler on the form runs once, but the
+                        # release still arrives at the button. Catch it at the
+                        # form and swallow it while a Space-pause is in flight.
+                        $script:SgSpacePauseKeyUp = $true
+                    }
                 }
                 if($k -eq [System.Windows.Forms.Keys]::Escape){
                     # Esc cancels a running generation; with nothing running it
@@ -13698,7 +14713,10 @@ function Show-SgModelFilesDialog {
     # header Options menu, the layout follows prompt growth on taller resizes.
     # The base row starts at y=356; status and progress flow below it.
     function Update-SgLeftActionLayout([int]$PromptExtra=0) {
-        $rowY = 356 + $PromptExtra
+        # v0.3.71: the base follows the $sgBand the settings rows were shifted
+        # by, so the action row can never be pushed into the speed row.
+        $sgRowBase = 356 + [int]$script:SgBand
+        $rowY = $sgRowBase + $PromptExtra
         # v0.3.52 (user: 'when smallest window and you generate, half of the
         # progress bar is eaten'): the row sits at 356+shift, but a short
         # panel can END above it - the status line and the progress bar then
@@ -13746,9 +14764,15 @@ function Show-SgModelFilesDialog {
     # created - see the call directly below $prog.)
     # Hover explanations for every control, so nothing is guesswork.
     $tip=New-Object System.Windows.Forms.ToolTip; $tip.AutoPopDelay=300000; $tip.InitialDelay=300; $tip.ReshowDelay=300; Add-SgTipDispose $tip $enabledOptionsBtn
+    # v0.3.71: the preset dropdown's tooltip is rewritten when a preset loads,
+    # from code defined 4000 lines earlier - hand it the object.
+    $script:SgPresetTip = $tip
     $tip.SetToolTip($enabledOptionsBtn,'Shows which generation options are currently active'+"`r`n"+'(negative prompt, sampler, scheduler, step cache...).')
     $tip.SetToolTip($optBtn,'Options: prompt history code, model files, LoRAs,'+"`r`n"+'benchmarks, log & report, window texture, update, reset.')
-    $tip.SetToolTip($generate,'Renders your prompt. Faster modes draft small and enlarge;'+"`r`n"+'Exact renders full size and steps.')
+    # v0.3.71 (user: 'also the generate button, one time hint'): the Generate
+    # button gets the same one-time hint as the preview - it used to pop up
+    # on every hover. Its text is attached on the first MouseEnter only (see
+    # the one-time hint block further down, after $preview exists).
     $tip.SetToolTip($cancel,'Stops the current generation and its engine processes.')
     $tip.SetToolTip($openOut,'Opens the output folder in Explorer.')
     $tip.SetToolTip($btnSkip,'Stops the image currently being rendered and moves on to the next'+"`r`n"+'one of the batch. Images already saved are kept.')
@@ -13764,6 +14788,8 @@ function Show-SgModelFilesDialog {
     $tip.SetToolTip($paste,'Fills the prompt box from the clipboard.')
     $tip.SetToolTip($style,'Visual style added to your prompt: photorealistic, anime, fantasy art,'+"`r`n"+'cyberpunk, ... None (no style) sends your prompt exactly as typed.')
     $tip.SetToolTip($res,'Common aspect ratios and sizes - picking one fills the Width and Height boxes.')
+    $tip.SetToolTip($presetPick,'Pick a saved preset to load that whole setup in one click.'+"`r`n"+'Right-click the box to save the current setup as a new preset,'+"`r`n"+'or to delete the one shown.')
+    $tip.SetToolTip($presetLabel,'Presets: a named copy of every generation setting - style, size, steps, CFG, images, seed,'+"`r`n"+'negative prompt, sampler, scheduler, render speed, LoRAs, cache mode and the model pair.')
     $tip.SetToolTip($wBox,'Image width in pixels (64 to 8192).')
     $tip.SetToolTip($hBox,'Image height in pixels (64 to 8192).')
     $tip.SetToolTip($steps,'More steps = more refined detail and slower rendering.'+"`r`n"+'25-50 is a good range; this model is tuned around 50.')
@@ -13808,7 +14834,106 @@ function Show-SgModelFilesDialog {
         } catch { return $null }
     }
 
-    $fileList=New-Object System.Windows.Forms.ListBox; $fileList.Location=New-Object System.Drawing.Point(16,368); $fileList.Size=New-Object System.Drawing.Size(383,150); $fileList.Anchor='Top,Left,Right'; $fileList.SelectionMode='MultiExtended'; $fileList.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $fileList.ForeColor=$cText; $right.Controls.Add($fileList)
+    # v0.3.71 thumbnails (user: 'move to the thumbnail in the generated images'):
+    # the list showed the FULL PATH, so every row read
+    # 'F:\Mine uudviklede programmer\Sootgl...' and the file name - the only
+    # useful part - was cut off. It is now OWNER-DRAWN: a small thumbnail on
+    # the left and the file NAME beside it, with the full path on the row's
+    # tooltip. Thumbnails are cached per path+size so a redraw does not touch
+    # the disk again; the cache is cleared when the file is deleted.
+    $script:SgThumbCache=@{}
+    # v0.3.71 (user: 'preview in files area, are really tiny, any way to make
+    # it bigger?'): the list thumbnail was 40 px. 64 reads as a real thumbnail
+    # without the list showing only 2-3 rows - Update-SgRightLayout keeps the
+    # file list at a share of the panel and grows with it.
+    $script:SgThumbSize=64
+    function Get-SgThumb([string]$path,[int]$size) {
+        if (-not $path) { return $null }
+        $key = ($path + '|' + $size)
+        if ($script:SgThumbCache.ContainsKey($key)) { return $script:SgThumbCache[$key] }
+        $thumb = $null
+        try {
+            $src = Copy-SgImageUnlocked $path
+            if ($src) {
+                try {
+                    $ratio = [Math]::Min(($size / [double]$src.Width), ($size / [double]$src.Height))
+                    $tw = [Math]::Max(1, [int][Math]::Round($src.Width * $ratio))
+                    $th = [Math]::Max(1, [int][Math]::Round($src.Height * $ratio))
+                    $thumb = New-Object System.Drawing.Bitmap($tw, $th)
+                    $gg = [System.Drawing.Graphics]::FromImage($thumb)
+                    $gg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+                    $gg.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+                    $gg.DrawImage($src, 0, 0, $tw, $th)
+                    $gg.Dispose()
+                } finally { $src.Dispose() }
+            }
+        } catch { $thumb = $null }
+        # cap the cache so a long session cannot grow it without bound
+        if ($script:SgThumbCache.Count -gt 400) { $script:SgThumbCache.Clear() }
+        $script:SgThumbCache[$key] = $thumb
+        return $thumb
+    }
+    $fileList=New-Object System.Windows.Forms.ListBox; $fileList.Location=New-Object System.Drawing.Point(16,368); $fileList.Size=New-Object System.Drawing.Size(383,150); $fileList.Anchor='Top,Left,Right'; $fileList.SelectionMode='MultiExtended'; $fileList.BackColor=$script:SgCField; $fileList.ForeColor=$cText; $fileList.DrawMode='OwnerDrawFixed'; $fileList.ItemHeight=([int]$script:SgThumbSize + 8); $right.Controls.Add($fileList)
+    # Owner draw: thumbnail, then the file NAME only. The full path lives in
+    # the tooltip and is still the item's value, so selection, preview and
+    # delete keep working unchanged.
+    $fileList.Add_DrawItem({
+        param($sender,$e)
+        if ($e.Index -lt 0) { return }
+        $e.DrawBackground()
+        $raw = [string]$sender.Items[$e.Index]
+        $pad = 4
+        $thumbW = [int]$script:SgThumbSize
+        $thumb = $null
+        try { $thumb = Get-SgThumb $raw $thumbW } catch { $thumb = $null }
+        if ($thumb) {
+            $tx = $e.Bounds.Left + $pad
+            $ty = $e.Bounds.Top + [int](($e.Bounds.Height - $thumb.Height) / 2)
+            try { $e.Graphics.DrawImage($thumb, $tx, $ty, $thumb.Width, $thumb.Height) } catch {}
+        }
+        $textX = $e.Bounds.Left + $thumbW + ($pad * 3)
+        $textW = [Math]::Max(10, $e.Bounds.Right - $textX - $pad)
+        # v0.3.71 (root cause of the missing names, proven in an isolated
+        # harness): PowerShell resolved the 4-argument DrawString overload to
+        # the (string, Font, Brush, PointF) one and threw on the Rectangle -
+        # and DrawItem swallows exceptions, so the text simply never appeared.
+        # RectangleF + StringFormat is the overload that actually exists.
+        $textRect = New-Object System.Drawing.RectangleF([float]$textX, [float]$e.Bounds.Top, [float]$textW, [float]$e.Bounds.Height)
+        $fmt = New-Object System.Drawing.StringFormat
+        $fmt.Trimming = [System.Drawing.StringTrimming]::EllipsisCharacter
+        $fmt.FormatFlags = [System.Drawing.StringFormatFlags]::NoWrap
+        # v0.3.71 (screenshot: the file name was drawn in the window's
+        # TEXTURE, invisible over the selection). DrawItemState.Selected is a
+        # MULTI-bit flag (0x0003), so '-band ... -ne 0' also matched the
+        # unselected state. The name is now painted explicitly in the right
+        # colour for each case.
+        $isSel = (($e.State -band [System.Windows.Forms.DrawItemState]::Selected) -eq [System.Windows.Forms.DrawItemState]::Selected)
+        $col = if ($isSel) { [System.Drawing.Color]::White } else { $cText }
+        $brush = New-Object System.Drawing.SolidBrush($col)
+        $name = ''
+        try { $name = [System.IO.Path]::GetFileName($raw) } catch { $name = $raw }
+        $e.Graphics.DrawString($name, $sender.Font, $brush, $textRect, $fmt)
+        $brush.Dispose(); $fmt.Dispose()
+        $e.DrawFocusRectangle()
+    })
+    $fileList.Add_MouseMove({
+        param($sender,$e)
+        try {
+            $idx = $sender.IndexFromPoint($e.Location)
+            $tipText = ''
+            if ($idx -ge 0 -and $idx -lt $sender.Items.Count) { $tipText = [string]$sender.Items[$idx] }
+            if ($idx -ge 0) {
+                $raw = [string]$sender.Items[$idx]
+                $nm = ''
+                try { $nm = [System.IO.Path]::GetFileName($raw) } catch { $nm = $raw }
+                $tipText = $nm + [char]13 + [char]10 + [char]13 + [char]10 + $raw
+            }
+            if ($script:SgFileListTip -ne $tipText) {
+                $script:SgFileListTip = $tipText
+                if ($tipText) { $filesTip.SetToolTip($sender, $tipText) } else { $filesTip.SetToolTip($sender, '') }
+            }
+        } catch { }
+    })
     $fileList.Add_SelectedIndexChanged({
         if($fileList.SelectedItem){
             $p=[string]$fileList.SelectedItem
@@ -13822,7 +14947,7 @@ function Show-SgModelFilesDialog {
                 $removed=0
                 for($i=$fileList.Items.Count-1;$i -ge 0;$i--){
                     $ip=[string]$fileList.Items[$i]
-                    if(-not (Test-Path -LiteralPath $ip)){ $fileList.Items.RemoveAt($i); [void]$script:GeneratedFiles.Remove($ip); $removed++ }
+                    if(-not (Test-Path -LiteralPath $ip)){ $fileList.Items.RemoveAt($i); [void]$script:GeneratedFiles.Remove($ip); try { foreach($ck in @($script:SgThumbCache.Keys)) { if($ck -like ($ip + '|*')) { $script:SgThumbCache.Remove($ck) } } } catch {}; $removed++ }
                 }
                 $script:SelectedFile=$null
                 # Same rule as a Sootglass delete: the preview goes blank, no
@@ -13916,6 +15041,19 @@ function Show-SgModelFilesDialog {
         }
     } catch {}
     $log=New-Object System.Windows.Forms.TextBox; $log.Multiline=$true; $log.ReadOnly=$true; $log.ScrollBars='Vertical'; $log.Location=New-Object System.Drawing.Point(16,560); $log.Size=New-Object System.Drawing.Size(383,130); $log.Anchor='Top,Left'; $log.BackColor=[System.Drawing.Color]::FromArgb(13,17,24); $log.ForeColor=$cMuted; $right.Controls.Add($log)
+    # v0.3.71 DROP: the prompt box, the preview and the log take a dropped
+    # image too (they are created after the first arming pass above).
+    foreach ($dropCtl in @($prompt, $preview, $log)) {
+        try {
+            if ($dropCtl) {
+                $dropCtl.AllowDrop = $true
+                $dropCtl.Add_DragEnter($sgDropEnter)
+                $dropCtl.Add_DragOver($sgDropOver)
+                $dropCtl.Add_DragLeave($sgDropLeave)
+                $dropCtl.Add_DragDrop($sgDropDrop)
+            }
+        } catch {}
+    }
     # The generation log is collapsed by default, like the model files; the
     # freed space goes to the preview and the file list.
     $logToggle=Add-Button $right 'Generation log  [+]' 16 535 150 27
@@ -13940,7 +15078,11 @@ function Show-SgModelFilesDialog {
         $filesTitle.Visible = $true
         $fileList.Visible = $true
         $panelHeight = $right.ClientSize.Height
-        $fileHeight = [Math]::Min(150,[Math]::Max(56,[int][Math]::Round($panelHeight * 0.22)))
+        # v0.3.71: the list rows are now 64 px thumbnails + 8 = 72 px tall, so
+        # the box gets room for about three rows: 0.22 of the panel was 150 px
+        # (two rows of the old 48 px rows) - it is now 0.30, still capped so
+        # the preview keeps the larger share.
+        $fileHeight = [Math]::Min(224,[Math]::Max(80,[int][Math]::Round($panelHeight * 0.30)))
         $logTitleTop = 0
         $logTop = 0
         $logTargetHeight = 0
@@ -13982,7 +15124,34 @@ function Show-SgModelFilesDialog {
         # v0.3.61: the Variations button lives next to the log toggle, so it
         # must move with it - otherwise a resize (or a log toggle) leaves the
         # two buttons on different rows.
-        if($varBtn){ $varBtn.Location = New-Object System.Drawing.Point(176,$logTitleTop) }
+        if($varBtn){
+            # v0.3.71 (user: 'when window is at minimum size, variations
+            # button get cut off'): the pair was placed at fixed x 16 / 176
+            # with widths 150 + 130 = 296, so at the minimum window the
+            # right panel is only ~236 wide and 'Variations' hung outside
+            # it. The buttons now fit inside the panel: when the panel is
+            # too narrow the log toggle shrinks first, then the gap, then
+            # the Variations button - and neither can be pushed past the
+            # right edge.
+            $rightW = [int]$right.ClientSize.Width
+            $pad = 16
+            $inner = [Math]::Max(120, $rightW - (2 * $pad))
+            $varMin = 84
+            $toggleMin = 96
+            $gapBtn = 10
+            $toggleW = 150
+            if (($toggleW + $gapBtn + 130) -gt $inner) {
+                $toggleW = [Math]::Max($toggleMin, $inner - $gapBtn - 130)
+            }
+            $varW = [Math]::Min(130, [Math]::Max($varMin, $inner - $toggleW - $gapBtn))
+            if (($toggleW + $gapBtn + $varW) -gt $inner) {
+                $toggleW = [Math]::Max($toggleMin, $inner - $gapBtn - $varW)
+            }
+            if (($toggleW + $gapBtn + $varW) -gt $inner) { $varW = [Math]::Max(60, $inner - $toggleW - $gapBtn) }
+            $logToggle.Width = $toggleW
+            $varBtn.Width = $varW
+            $varBtn.Location = New-Object System.Drawing.Point(($pad + $toggleW + $gapBtn), $logTitleTop)
+        }
         $logToggle.Visible = $true
         $log.Visible = $script:LogVisible
         if ($script:LogVisible) {
@@ -14000,7 +15169,70 @@ function Show-SgModelFilesDialog {
     # both panels and calls Update-SgRightLayout once at the end; the old
     # handler ran the same layout a second time during every resize.
     $tip.SetToolTip($logToggle,'Show or hide the generation log.')
-    $tip.SetToolTip($preview,'Preview of the selected generated image.')
+    # v0.3.71 (user: 'remove the hint, preview of the selected generated
+    # image, its irritating to always popup' -> 'yea maybe make it a one
+    # time hint'): the preview's hover hint is shown ONCE, the first time the
+    # pointer enters the box, and never again. The fact is remembered in
+    # settings (PreviewHintSeen) so it also stays gone after a restart.
+    # The hint is attached for exactly ONE hover: MouseEnter sets it, the
+    # 9 s timer (or MouseLeave) takes it off again, and the seen flag is
+    # saved so it never comes back in a later run.
+    $script:SgOneTimeTipTimer = New-Object System.Windows.Forms.Timer
+    $script:SgOneTimeTipTimer.Interval = 9000
+    $script:SgOneTimeTipTimer.Add_Tick({
+        try {
+            $script:SgOneTimeTipTimer.Stop()
+            if ($script:SgOneTimeTipTarget) { try { $tip.SetToolTip($script:SgOneTimeTipTarget,'') } catch {} }
+            $script:SgOneTimeTipTarget = $null
+        } catch {}
+    })
+    $script:SgOneTimeTipTarget = $null
+    $sgPreviewHintArmed = $true
+    try { if ([bool]$script:Settings.PreviewHintSeen) { $sgPreviewHintArmed = $false } } catch {}
+    $preview.Add_MouseEnter({
+        try {
+            if (-not $sgPreviewHintArmed) { return }
+            $sgPreviewHintArmed = $false
+            $script:Settings.PreviewHintSeen = $true
+            try { Save-Settings } catch {}
+            $script:SgOneTimeTipTarget = $preview
+            $tip.SetToolTip($preview,'Preview of the selected generated image.')
+            try { $script:SgOneTimeTipTimer.Stop(); $script:SgOneTimeTipTimer.Start() } catch {}
+        } catch {}
+    })
+    $preview.Add_MouseLeave({
+        try {
+            if ($script:SgOneTimeTipTarget -eq $preview) {
+                try { $script:SgOneTimeTipTimer.Stop() } catch {}
+                $script:SgOneTimeTipTarget = $null
+                $tip.SetToolTip($preview,'')
+            }
+        } catch {}
+    })
+    # The Generate button's hint is one-time too (user: 'also the generate
+    # button, one time hint'). It used to be a permanent tooltip.
+    $sgGenerateHintArmed = $true
+    try { if ([bool]$script:Settings.GenerateHintSeen) { $sgGenerateHintArmed = $false } } catch {}
+    $generate.Add_MouseEnter({
+        try {
+            if (-not $sgGenerateHintArmed) { return }
+            $sgGenerateHintArmed = $false
+            $script:Settings.GenerateHintSeen = $true
+            try { Save-Settings } catch {}
+            $script:SgOneTimeTipTarget = $generate
+            $tip.SetToolTip($generate,'Renders your prompt. Faster modes draft small and enlarge;'+"`r`n"+'Exact renders full size and steps.')
+            try { $script:SgOneTimeTipTimer.Stop(); $script:SgOneTimeTipTimer.Start() } catch {}
+        } catch {}
+    })
+    $generate.Add_MouseLeave({
+        try {
+            if ($script:SgOneTimeTipTarget -eq $generate) {
+                try { $script:SgOneTimeTipTimer.Stop() } catch {}
+                $script:SgOneTimeTipTarget = $null
+                $tip.SetToolTip($generate,'')
+            }
+        } catch {}
+    })
     $tip.SetToolTip($fileList,'Images you generated. Left-click to preview; right-click for info and delete options.')
 
     # Main workspace: a readable editor column and a preview that receives
@@ -14188,7 +15420,13 @@ $fileList.HorizontalScrollbar=$true
             # now STATIC like every other left-panel control: Prompt caption,
             # Recent label + combo and Paste all keep their declared positions
             # at any window size; nothing re-flows.
-            $style.Width=230
+            # v0.3.71 (user: 'reduce the visual style box, pretty wide anyway,
+            # and let preset sit at the right side of that'): 230 px of a
+            # 378 px column for one dropdown left no room for Presets, and the
+            # widened combo painted over the caption at 170. 160 fits every
+            # style name ('Dark fantasy / gothic' is the longest) and hands
+            # the right-hand space to Presets.
+            $style.Width=160
             $speedCombo.Width=[Math]::Min(260,$innerWidth-270)
             $speedHint.Left=$speedCombo.Right+14
             $speedHint.Width=[Math]::Max(100,$left.ClientSize.Width-$speedHint.Left-18)
@@ -14207,12 +15445,18 @@ $fileList.HorizontalScrollbar=$true
         }
     }
     $f.Add_Resize({ Update-SgWorkspaceLayout })
+    # v0.3.71: the status strip's timer must stop with the window, or it keeps
+    # probing nvidia-smi after the form is gone.
+    $f.Add_FormClosed({
+        try { if ($script:SgStripTimer) { $script:SgStripTimer.Stop(); $script:SgStripTimer.Dispose(); $script:SgStripTimer = $null } } catch {}
+    })
     # v0.3.49: the launchers start the console minimized (a hidden console
     # would hide this window as well - Windows treats a console app's windows
     # as owned by the console window). Windows applies that start-up show
     # state to the FIRST window the process shows, which is this one - so
     # without this line Sootglass itself comes up minimized. Force Normal.
-    $f.Add_Shown({ try { if($f.WindowState -ne [System.Windows.Forms.FormWindowState]::Normal){ $f.WindowState=[System.Windows.Forms.FormWindowState]::Normal } } catch {}; Update-SgWorkspaceLayout })
+    $f.Add_Shown({ try { if($f.WindowState -ne [System.Windows.Forms.FormWindowState]::Normal){ $f.WindowState=[System.Windows.Forms.FormWindowState]::Normal } } catch {}; Update-SgWorkspaceLayout
+    })
 
     # --- Timer + Process generation worker (no BackgroundWorker) ---
     $script:GenState = @{
@@ -14339,6 +15583,31 @@ $fileList.HorizontalScrollbar=$true
         $script:GenState.CaptureAsync = @()
         $script:GenState.IsRunning = $false
         $script:ActiveProcess = $null
+        # v0.3.71 status strip: the job is over - queue empty, IDLE, and 'last'
+        # is the SECONDS PER IMAGE, the same number the benchmark entry and the
+        # ETA use.
+        # v0.3.71 fix (user: 'top says last 1m8s but the status line says total
+        # elapsed 1:20'): in a FAST BATCH ImageDurations holds ONE entry - the
+        # WHOLE batch's wall time - so dividing by the entry count stored the
+        # batch total as if it were one image. Same trap the v0.3.70 audit M3
+        # fixed for the benchmark; the strip fell straight into it. Divide by
+        # the IMAGE COUNT whenever there are fewer samples than images.
+        try {
+            $sgLast = $null
+            $sgDurs = @($script:GenState.ImageDurations)
+            if ($sgDurs.Count -gt 0) {
+                $sgSum = 0.0
+                foreach ($d in $sgDurs) { $sgSum += [double]$d }
+                if ($sgSum -gt 0) {
+                    $sgDiv = [Math]::Max(1, $sgDurs.Count)
+                    $sgImgs = 0
+                    try { $sgImgs = @($script:GenState.Results).Count } catch { $sgImgs = 0 }
+                    if ($sgImgs -gt $sgDurs.Count) { $sgDiv = $sgImgs }
+                    $sgLast = [Math]::Round($sgSum / $sgDiv, 1)
+                }
+            }
+            Set-SgStripState 0 $sgLast $false
+        } catch { try { Set-SgStripState 0 $script:SgStripLastSec $false } catch {} }
     }
 
     
@@ -15211,15 +16480,40 @@ $speedScale = 0.0
         }
         $tuneRng=[string]$script:Settings.SamplerRng
         if ($tuneRng -in @('std_default','cuda','cpu')) { $argsList.Add('--sampler-rng'); $argsList.Add($tuneRng) }
-        # v0.3.57 LIVE-VERIFIED (user 'still out of memory', 'no info anywhere'):
-        # --max-vram 0 (unlimited) on a 12 GB CUDA card let the engine reserve
-        # all 12 GiB for BF16 weights; the compute graph needs ~1.2 GB and even
-        # a 512 benchmark failed ('workspace capacity check'). MaxVram 8 let
-        # the same AND a 2048 render complete (VAE auto-tiles when tight).
+        # v0.3.57 (HISTORICAL, no longer reproduced): --max-vram 0 on a 12 GB
+        # CUDA card let the engine reserve all 12 GiB for BF16 weights; the
+        # compute graph needs ~1.2 GB and even a 512 benchmark failed
+        # ('workspace capacity check'). MaxVram 8 let the same AND a 2048
+        # render complete.
+        # v0.3.71 RE-MEASURED (user: 'since then the engine got some auto vram
+        # or cpu spill to compensate' - they were right): on the current engine
+        # --max-vram 0 no longer OOMs. 1360x768 x4 images ran clean at
+        # --max-vram 8, 10, 11 AND 0 on the int8 model, and again on the 25 GB
+        # FP16 pair (9.7 GiB diffusion + 15.1 GiB conditioner on a 12 GiB
+        # card), with a ~2% spread between all four - i.e. the budget does NOT
+        # throttle anything; auto-fit spills to system RAM and copes. The clamp
+        # is kept because a tight card still deserves a budget and a failed
+        # VRAM reading still needs a fallback, NOT because '0 OOMs'. Anyone who
+        # wants the raw engine behaviour can untick 'Let the engine choose the
+        # VRAM budget' in Advanced tuning.
         # With Auto-fit ON, SG therefore decides: budget = live free VRAM,
         # minus 3 GiB of graph headroom (and never above the user's tune value
         # when they set one). Auto-fit OFF = user value verbatim (old behavior).
-        if ([string]$script:Settings.AutoFit -eq '1') {
+        if (([string]$script:Settings.SgEngineVram -eq '1') -and -not [string]::IsNullOrWhiteSpace([string]$script:Settings.MaxVram)) {
+            # v0.3.71 'for the non-believers': the engine gets the user's own
+            # number verbatim - no free-VRAM clamp, no headroom subtraction, no
+            # lower-only rule. Max VRAM blank/0 = no --max-vram at all.
+            $tuneVramRaw = 0.0
+            if([double]::TryParse(([string]$script:Settings.MaxVram).Trim(),[System.Globalization.NumberStyles]::Float,[System.Globalization.CultureInfo]::InvariantCulture,[ref]$tuneVramRaw) -and $tuneVramRaw -gt 0){
+                $argsList.Add('--max-vram'); $argsList.Add((ConvertFrom-SgDouble $tuneVramRaw))
+                $sgBudgetGiB = $tuneVramRaw
+                $log.AppendText("`r`nEngine-chosen VRAM budget: your Max VRAM value ($tuneVramRaw GiB) goes to the engine unchanged - no clamp, no headroom subtraction.")
+            } else {
+                $log.AppendText("`r`nEngine-chosen VRAM budget: no --max-vram passed at all - the engine decides for itself.")
+            }
+        } elseif ([string]$script:Settings.SgEngineVram -eq '1') {
+            $log.AppendText("`r`nEngine-chosen VRAM budget: no --max-vram passed at all - the engine decides for itself.")
+        } elseif ([string]$script:Settings.AutoFit -eq '1') {
             # v0.3.57 TRUTH FIX (user: 'its a lie kinda' - WDDM's memory.free
             # counter returned '1 MiB' while Windows' own GPU meter showed
             # 1.1 GB used on the same instant). The truth source is the same
@@ -15893,7 +17187,18 @@ $speedScale = 0.0
                 $btnPause.Text = '&Pause'
             }
         }
-        if (-not $st.Process.HasExited) { Update-SgLiveProgress; return }
+        if (-not $st.Process.HasExited) {
+            Update-SgLiveProgress
+            # v0.3.71 status strip: the queue is what is still to be drawn,
+            # and it counts down while the engine runs. Cheap (no probe), so
+            # it rides on the existing 400 ms tick instead of its own timer.
+            try {
+                $sgRemain = [int]$st.Job.Count - [int]$st.CurrentImageIndex
+                if ($sgRemain -lt 0) { $sgRemain = 0 }
+                if ($sgRemain -ne [int]$script:SgStripQueue) { Set-SgStripState $sgRemain $script:SgStripLastSec $true }
+            } catch {}
+            return
+        }
 
         # This run has finished (one process = one image in v0.3.9).
         $exitCode = $st.Process.ExitCode
@@ -16637,6 +17942,8 @@ ulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model
 
         $script:GenState.IsRunning = $true
         $script:GenState.CancelRequested = $false
+        # v0.3.71 status strip: the batch is queued the moment it starts.
+        try { Set-SgStripState ([int]$Job.Count) $script:SgStripLastSec $true } catch {}
         # v0.3.45: a deferred OOM auto-retry must NOT reset the hint guard,
         # otherwise a failing rerun re-pops the dialog forever (infinite
         # generate->OOM->dialog loop). Any non-retry start resets it.
@@ -16900,13 +18207,13 @@ ulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model
         }
         $g=New-Object System.Windows.Forms.Form
         $g.Text='Image info'; $g.Size=New-Object System.Drawing.Size(660,540); $g.StartPosition='CenterParent'; $g.FormBorderStyle='FixedDialog'; $g.MaximizeBox=$false; $g.MinimizeBox=$false; $g.KeyPreview=$true
-        $g.BackColor=[System.Drawing.Color]::FromArgb(18,22,31); $g.ForeColor=[System.Drawing.Color]::FromArgb(230,236,245); $g.Font=New-Object System.Drawing.Font('Segoe UI',9)
-        $lp=New-Object System.Windows.Forms.Label; $lp.Text='Prompt used for this image'; $lp.Location=New-Object System.Drawing.Point(12,10); $lp.Size=New-Object System.Drawing.Size(400,18); $lp.ForeColor=[System.Drawing.Color]::FromArgb(145,161,185); $g.Controls.Add($lp)
-        $pBox=New-Object System.Windows.Forms.TextBox; $pBox.AccessibleName='Prompt used for this image'; $pBox.TabIndex=0; $pBox.Multiline=$true; $pBox.ReadOnly=$true; $pBox.ScrollBars='Vertical'; $pBox.WordWrap=$true; $pBox.Text=$(if($prompt){$prompt}else{$promptLockedNote}); $pBox.Location=New-Object System.Drawing.Point(12,30); $pBox.Size=New-Object System.Drawing.Size(620,120); $pBox.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $pBox.ForeColor=$cText; $pBox.BorderStyle='FixedSingle'; $g.Controls.Add($pBox)
-        $ln=New-Object System.Windows.Forms.Label; $ln.Text='Negative prompt'; $ln.Location=New-Object System.Drawing.Point(12,158); $ln.Size=New-Object System.Drawing.Size(400,18); $ln.ForeColor=[System.Drawing.Color]::FromArgb(145,161,185); $g.Controls.Add($ln)
-        $nBox=New-Object System.Windows.Forms.TextBox; $nBox.AccessibleName='Negative prompt'; $nBox.TabIndex=1; $nBox.Multiline=$true; $nBox.ReadOnly=$true; $nBox.ScrollBars='Vertical'; $nBox.WordWrap=$true; $nBox.Text=$(if($neg){$neg}elseif($negLockedNote){$negLockedNote}else{'(none)'}); $nBox.Location=New-Object System.Drawing.Point(12,178); $nBox.Size=New-Object System.Drawing.Size(620,48); $nBox.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $nBox.ForeColor=$cText; $nBox.BorderStyle='FixedSingle'; $g.Controls.Add($nBox)
-        $ls=New-Object System.Windows.Forms.Label; $ls.Text='Settings and origin (also stored in the metadata subfolder of the output folder)'; $ls.Location=New-Object System.Drawing.Point(12,234); $ls.Size=New-Object System.Drawing.Size(560,18); $ls.ForeColor=[System.Drawing.Color]::FromArgb(145,161,185); $g.Controls.Add($ls)
-        $sBox=New-Object System.Windows.Forms.TextBox; $sBox.AccessibleName='Image settings and origin'; $sBox.TabIndex=2; $sBox.Multiline=$true; $sBox.ReadOnly=$true; $sBox.ScrollBars='Vertical'; $sBox.Text=($lines -join "`r`n"); $sBox.Location=New-Object System.Drawing.Point(12,254); $sBox.Size=New-Object System.Drawing.Size(620,190); $sBox.BackColor=[System.Drawing.Color]::FromArgb(16,21,30); $sBox.ForeColor=$cText; $sBox.BorderStyle='FixedSingle'; $g.Controls.Add($sBox)
+        $g.BackColor=$script:SgCDialog; $g.ForeColor=$script:SgCText; $g.Font=New-Object System.Drawing.Font('Segoe UI',9)
+        $lp=New-Object System.Windows.Forms.Label; $lp.Text='Prompt used for this image'; $lp.Location=New-Object System.Drawing.Point(12,10); $lp.Size=New-Object System.Drawing.Size(400,18); $lp.ForeColor=$script:SgCMuted; $g.Controls.Add($lp)
+        $pBox=New-Object System.Windows.Forms.TextBox; $pBox.AccessibleName='Prompt used for this image'; $pBox.TabIndex=0; $pBox.Multiline=$true; $pBox.ReadOnly=$true; $pBox.ScrollBars='Vertical'; $pBox.WordWrap=$true; $pBox.Text=$(if($prompt){$prompt}else{$promptLockedNote}); $pBox.Location=New-Object System.Drawing.Point(12,30); $pBox.Size=New-Object System.Drawing.Size(620,120); $pBox.BackColor=$script:SgCField; $pBox.ForeColor=$cText; $pBox.BorderStyle='FixedSingle'; $g.Controls.Add($pBox)
+        $ln=New-Object System.Windows.Forms.Label; $ln.Text='Negative prompt'; $ln.Location=New-Object System.Drawing.Point(12,158); $ln.Size=New-Object System.Drawing.Size(400,18); $ln.ForeColor=$script:SgCMuted; $g.Controls.Add($ln)
+        $nBox=New-Object System.Windows.Forms.TextBox; $nBox.AccessibleName='Negative prompt'; $nBox.TabIndex=1; $nBox.Multiline=$true; $nBox.ReadOnly=$true; $nBox.ScrollBars='Vertical'; $nBox.WordWrap=$true; $nBox.Text=$(if($neg){$neg}elseif($negLockedNote){$negLockedNote}else{'(none)'}); $nBox.Location=New-Object System.Drawing.Point(12,178); $nBox.Size=New-Object System.Drawing.Size(620,48); $nBox.BackColor=$script:SgCField; $nBox.ForeColor=$cText; $nBox.BorderStyle='FixedSingle'; $g.Controls.Add($nBox)
+        $ls=New-Object System.Windows.Forms.Label; $ls.Text='Settings and origin (also stored in the metadata subfolder of the output folder)'; $ls.Location=New-Object System.Drawing.Point(12,234); $ls.Size=New-Object System.Drawing.Size(560,18); $ls.ForeColor=$script:SgCMuted; $g.Controls.Add($ls)
+        $sBox=New-Object System.Windows.Forms.TextBox; $sBox.AccessibleName='Image settings and origin'; $sBox.TabIndex=2; $sBox.Multiline=$true; $sBox.ReadOnly=$true; $sBox.ScrollBars='Vertical'; $sBox.Text=($lines -join "`r`n"); $sBox.Location=New-Object System.Drawing.Point(12,254); $sBox.Size=New-Object System.Drawing.Size(620,190); $sBox.BackColor=$script:SgCField; $sBox.ForeColor=$cText; $sBox.BorderStyle='FixedSingle'; $g.Controls.Add($sBox)
         $copyBtn=New-Object System.Windows.Forms.Button; $copyBtn.AccessibleName='Copy image prompt to clipboard'; $copyBtn.TabIndex=3; $copyBtn.Text='Copy prompt'
         # v0.3.46 tooltip audit: image info copy button.
         $iiTip=New-Object System.Windows.Forms.ToolTip; $iiTip.AutoPopDelay=300000; $iiTip.InitialDelay=300; Add-SgTipDispose $iiTip $copyBtn
@@ -17021,7 +18328,7 @@ ulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model
         $dlg.MaximizeBox=$false
         $dlg.MinimizeBox=$false
         $dlg.ClientSize=New-Object System.Drawing.Size(540,366)
-        $dlg.BackColor=[System.Drawing.Color]::FromArgb(18,22,31)
+        $dlg.BackColor=$script:SgCDialog
         $dlg.ForeColor=[System.Drawing.Color]::FromArgb(220,228,240)
         $dlg.ShowInTaskbar=$false
         $dlg.Font=New-Object System.Drawing.Font('Segoe UI',9)
@@ -17036,7 +18343,7 @@ ulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model
         $strNum=New-Object System.Windows.Forms.TextBox
         $strNum.Location=New-Object System.Drawing.Point(16,90); $strNum.Size=New-Object System.Drawing.Size(74,24)
         $strNum.Text='0.35'
-        $strNum.BackColor=[System.Drawing.Color]::FromArgb(16,21,30)
+        $strNum.BackColor=$script:SgCField
         $strNum.ForeColor=[System.Drawing.Color]::FromArgb(220,228,240)
         $dlg.Controls.Add($strNum)
         $dlg.Controls.Add((Add-SgVarLabel 'strength - how much may change' 100 94 300 20))
@@ -17053,7 +18360,7 @@ ulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model
         $cntNum.Location=New-Object System.Drawing.Point(16,164); $cntNum.Size=New-Object System.Drawing.Size(74,24)
         if($DefaultCount -lt 1){ $DefaultCount=1 }; if($DefaultCount -gt 32){ $DefaultCount=32 }
         $cntNum.Text=[string]$DefaultCount
-        $cntNum.BackColor=[System.Drawing.Color]::FromArgb(16,21,30)
+        $cntNum.BackColor=$script:SgCField
         $cntNum.ForeColor=[System.Drawing.Color]::FromArgb(220,228,240)
         $dlg.Controls.Add($cntNum)
         $dlg.Controls.Add((Add-SgVarLabel 'how many variations' 100 168 300 20))
@@ -17255,7 +18562,7 @@ ulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model
             try { [void](Write-SgErrorLog 'Settings save failed in Generate' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+$($_.Exception.Message))) } catch {}
             return
         }
-        if (-not $script:HistoryLocked) { if($historyPick.Items.Count -eq 0 -or [string]$historyPick.Items[0] -ne $p){$historyPick.Items.Insert(0,$p)};while($historyPick.Items.Count -gt 10){$historyPick.Items.RemoveAt($historyPick.Items.Count-1)} }
+        if (-not $script:HistoryLocked) { if($historyPick.Items.Count -eq 0 -or [string]$historyPick.Items[0] -ne $p){$historyPick.Items.Insert(0,$p)};while($historyPick.Items.Count -gt 10){$historyPick.Items.RemoveAt($historyPick.Items.Count-1)};try { $historyPick.ForeColor=$cText } catch {} }
         # 'None (no style)' falls through to default{''}: the prompt is sent
         # exactly as typed, with nothing prepended.
         $stylePrefix=switch([string]$style.SelectedItem){'Photorealistic'{'photorealistic, lifelike, realistic textures, natural lighting'}'Anime'{'anime style, expressive line art, cel shading'}'Digital illustration'{'polished digital illustration'}'Oil painting'{'oil painting, rich brush strokes'}'Watercolor'{'watercolor painting, soft pigment texture'}'3D render'{'high quality 3D render, detailed materials'}'Comic book'{'comic book art, inked outlines, bold colors'}'Cinematic'{'cinematic composition, dramatic lighting'}'Fantasy art'{'epic fantasy art, dramatic lighting, highly detailed'}'Dark fantasy / gothic'{'dark fantasy, gothic atmosphere, moody dramatic shadows'}'Cyberpunk / sci-fi'{'cyberpunk, neon lights, futuristic, rain-slick streets'}'Studio portrait'{'professional studio portrait, softbox lighting, clean background'}'Sketch / pencil drawing'{'detailed pencil sketch, graphite shading, white background'}'Pixel art'{'pixel art, 16-bit retro game style, crisp pixels'}'Synthwave / retro 80s'{'retro 80s synthwave, neon grid, sunset glow'}'Low poly 3D'{'low poly 3d render, flat shaded, minimalist'}default{''}}

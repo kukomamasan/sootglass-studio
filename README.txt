@@ -1,4 +1,4 @@
-﻿SOOTGLASS STUDIO (v0.3.70)
+﻿SOOTGLASS STUDIO (v0.3.71)
 ===========================
 Generate images with the open MOSS-Image model on your own computer - with
 one download, one window, and zero command line.
@@ -165,6 +165,36 @@ ____________________________________________________________________________
  GOOD TO KNOW
 ____________________________________________________________________________
 
+ - v0.3.71: THE UI RELEASE. The window got a full working-over, and the
+   two things you reach for first - the prompt box and the file list - are
+   much better to live with:
+   - PROMPT BOX: Ctrl+Up / Ctrl+Down nudges a (word:1.2) weight by 0.1
+     without leaving the caret; typing 2+ letters shows a completion list
+     built from your prompt history and the words already in the box
+     (Tab takes the first match, Esc closes it); a token counter sits on the
+     Prompt caption row ('76 tokens - near', '82 tokens - over' - CLIP
+     chunks at 77, so 'over' means the prompt is split).
+   - DRAG AND DROP: drop an image file onto the window and the Layout is
+     armed from it (strength 0.7, the whole picture repainted in place) -
+     no dialog, the prompt text is untouched.
+   - RECENT BOX: it now says why it is empty instead of showing a blank box
+     ('Locked', 'History is off', 'No prompts').
+   - BIGGER THUMBNAILS in the Generated images list (40 -> 64 px, three
+     rows), the list is taller, and the list's scrollbars/names were fixed
+     to draw in the right colour.
+   - PRESET DROPDOWN opens as wide as the longest preset name - a long
+     name is no longer cut off inside the open list.
+   - ONE-TIME HINTS: the Output preview and the Generate button explain
+     themselves on the first hover only, then never again (remembered in
+     settings).
+   - FIXED: every themed drop-down painted blank (the owner-draw brush
+     could not be created - it is built from the palette colour now); the
+     Layout button no longer cuts 'direct' to 'direc'; the minimum window is
+     900 px wide and the Generation log / Variations pair always fits the
+     right panel; Space to pause no longer also clicks whatever button has
+     the focus (it used to open the output folder) and holding Space toggles
+     once per press, not at the key-repeat rate; the last Options tab is
+     remembered.
  - v0.3.70: THE AUDIT REPAIR RELEASE. A full top-to-bottom audit of
    v0.3.69 (audits\AUDIT-2026-12-13.md) found three serious faults and a
    dozen smaller ones; all of them are fixed here. The three that mattered:
