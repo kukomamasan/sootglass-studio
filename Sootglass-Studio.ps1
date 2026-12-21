@@ -136,7 +136,7 @@ try {
 # any UI appears), so the password prompt and every window run without a
 # visible console. Startup problems still surface: a top-level try/catch
 # shows a message box and writes a log file.
-$script:AppVersion = '0.3.71'  # v0.3.71: UI release - prompt box, drag-and-drop, presets, one-time hints (see README)
+$script:AppVersion = '0.3.72'  # v0.3.72: release-integrity rebuild - ships the v0.3.71 pause-state fix (see README)
 # to a scratch folder (Options > Scratch folder), and the engine can read the
 # model files from a verified copy on it, so the ~9 s model load per image
 # becomes a memory copy. Preview only for engine staging; model downloads
@@ -17942,6 +17942,12 @@ ulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model
 
         $script:GenState.IsRunning = $true
         $script:GenState.CancelRequested = $false
+        # v0.3.71 pause fix: defensive reset at every job start (Generate,
+        # Variations, benchmark queue). A stale Paused leaked from a cancelled
+        # run used to freeze image 1 of the next generation.
+        $script:GenState.Paused = $false
+        $script:GenState.PausedAt = $null
+        $script:GenState.PausedTotalSec = 0.0
         # v0.3.71 status strip: the batch is queued the moment it starts.
         try { Set-SgStripState ([int]$Job.Count) $script:SgStripLastSec $true } catch {}
         # v0.3.45: a deferred OOM auto-retry must NOT reset the hint guard,
@@ -18722,6 +18728,15 @@ ulkan\sd-cli.exe*') { $sgModelCompat = 'The Vulkan engine cannot load this model
             $log.AppendText("`r`nCancellation requested. Stopping the engine and any child processes...")
             $f.Refresh()
             Stop-SgGen
+            # v0.3.71 pause fix: cancelling must clear the pause state.
+            # Stop-SgGen disposes the timer, so Complete-SgGen - the only other
+            # place that resets Paused/PausedAt - never runs after a cancel.
+            # Without this, a cancelled run leaves Paused set and the NEXT
+            # generation starts already frozen ("started on pause"). Mirrors
+            # the resume-path precedent in On-SgGenTimerTick.
+            $script:GenState.Paused = $false
+            $script:GenState.PausedAt = $null
+            $btnPause.Text = '&Pause'
             # v0.3.70 audit M5: a cancelled benchmark queue must die with the
             # cancel - otherwise it resurrects after the next generation.
             try { $script:BenchQueue.Clear(); $script:BenchTotal = 0; $script:BenchStartedAt = $null } catch {}

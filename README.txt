@@ -1,4 +1,4 @@
-﻿SOOTGLASS STUDIO (v0.3.71)
+﻿SOOTGLASS STUDIO (v0.3.72)
 ===========================
 Generate images with the open MOSS-Image model on your own computer - with
 one download, one window, and zero command line.
@@ -165,6 +165,10 @@ ____________________________________________________________________________
  GOOD TO KNOW
 ____________________________________________________________________________
 
+ - v0.3.72: RELEASE INTEGRITY. The v0.3.71 package was built before the
+   pause-state fix reached the source, so the published ZIP still froze the
+   next run after you cancelled a paused generation. This release is rebuilt
+   from the fixed source, and the package is byte-checked against it.
  - v0.3.71: THE UI RELEASE. The window got a full working-over, and the
    two things you reach for first - the prompt box and the file list - are
    much better to live with:
