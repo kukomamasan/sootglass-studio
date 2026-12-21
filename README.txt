@@ -1,4 +1,4 @@
-﻿SOOTGLASS STUDIO (v0.3.72)
+﻿SOOTGLASS STUDIO (v0.3.73)
 ===========================
 Generate images with the open MOSS-Image model on your own computer - with
 one download, one window, and zero command line.
@@ -165,10 +165,34 @@ ____________________________________________________________________________
  GOOD TO KNOW
 ____________________________________________________________________________
 
- - v0.3.72: RELEASE INTEGRITY. The v0.3.71 package was built before the
-   pause-state fix reached the source, so the published ZIP still froze the
-   next run after you cancelled a paused generation. This release is rebuilt
-   from the fixed source, and the package is byte-checked against it.
+ - v0.3.73: AUDIT REPAIRS. The full audit of v0.3.71
+   (audits\AUDIT-2026-12-21.md) found one release fault and a set of
+   smaller ones; this release fixes them and ships the pause-state fix that
+   the v0.3.71 package was missing (cancel a paused run, and the next run
+   no longer started frozen). The repairs:
+   - Cancel now also stops the end-of-batch finishing work (upscaling,
+     sidecars, list entries) instead of only changing the status text.
+   - Copying an engine update no longer gets stuck after one cancelled
+     update; a failed first install removes its half-copied folder; the
+     backup ZIP is written completely or not at all.
+   - A failed final move of a downloaded model keeps the previous working
+     file instead of deleting it first; a download with neither a checksum
+     nor a known size is refused unless the caller verifies it another way
+     (the Visual C++ installer checks Microsoft's signature).
+   - Model files dialog: VAE and tokenizer paths are now really saved when
+     you press OK; the Model Library cannot start a second download while
+     one is running; a failed ledger save is reported instead of hidden.
+   - Engine update dialog: the precision you actually use is checked from
+     the start, the drive-space estimate uses one consistent drive root,
+     and a build error can no longer leave the window and its timer behind.
+   - Startup no longer calls a complete Q8/BF16 model set incomplete.
+   - Smaller fixes: prompts shorter than 3 characters are redacted too (and
+     the report footer says "redacted", not "omitted"), a cancelled model
+     cache copy removes its partial file, the changelog retries after a
+     network failure instead of staying empty for the session, the curl
+     fallback quotes paths the same way as the rest of the app, a failed
+     settings merge no longer overwrites the other instance's model choice,
+     and a few leaked handles/timers are released.
  - v0.3.71: THE UI RELEASE. The window got a full working-over, and the
    two things you reach for first - the prompt box and the file list - are
    much better to live with:

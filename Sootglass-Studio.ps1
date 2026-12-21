@@ -136,7 +136,7 @@ try {
 # any UI appears), so the password prompt and every window run without a
 # visible console. Startup problems still surface: a top-level try/catch
 # shows a message box and writes a log file.
-$script:AppVersion = '0.3.72'  # v0.3.72: release-integrity rebuild - ships the v0.3.71 pause-state fix (see README)
+$script:AppVersion = '0.3.73'  # v0.3.73: audit repairs + release integrity - ships the v0.3.71 pause-state fix (see README)
 # to a scratch folder (Options > Scratch folder), and the engine can read the
 # model files from a verified copy on it, so the ~9 s model load per image
 # becomes a memory copy. Preview only for engine staging; model downloads
@@ -763,7 +763,16 @@ function Save-Settings {
     # pair and then both write, the later write erasing the earlier one's
     # change. Hold a named mutex across the whole read-merge-write.
     $sgSaveMutex=$null; $sgSaveHeld=$false
-    try { $sgSaveMutex=New-Object System.Threading.Mutex($false,'Global\SootglassStudio-SettingsSave'); $sgSaveHeld=$sgSaveMutex.WaitOne(15000) } catch { $sgSaveMutex=$null; $sgSaveHeld=$false }
+    try { $sgSaveMutex=New-Object System.Threading.Mutex($false,'Global\SootglassStudio-SettingsSave'); $sgSaveHeld=$sgSaveMutex.WaitOne(15000) }
+    catch [System.Threading.AbandonedMutexException] { $sgSaveHeld=$true }
+    catch { $sgSaveMutex=$null; $sgSaveHeld=$false }
+    # v0.3.73 audit LOW: a mutex timeout used to write anyway - exactly the
+    # race the mutex exists to prevent. Fail closed instead.
+    if($sgSaveMutex -and -not $sgSaveHeld){
+        try { $sgSaveMutex.Dispose() } catch {}
+        throw 'Settings were not saved: another Sootglass instance kept the settings file busy for 15 seconds. Try again in a moment.'
+    }
+    $sgMergeOk=$true
     try {
         if ((-not $script:SgModelPairTouched) -and (Test-Path -LiteralPath $script:ConfigFile)) {
             $sgDisk = Get-Content -LiteralPath $script:ConfigFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
@@ -776,8 +785,16 @@ function Save-Settings {
     } catch {
         # v0.3.70 audit LOW: a failed merge read used to fall through to the
         # write below, which could clobber the other instance's model switch
-        # the merge exists to protect. At minimum, leave a trace.
+        # the merge exists to protect.
+        # v0.3.73 audit LOW: now fail closed - do not write at all below.
+        $sgMergeOk=$false
         try { [void](Write-SgErrorLog 'Settings merge read failed' ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+"`r`n"+$_.Exception.Message)) } catch {}
+    }
+    if(-not $sgMergeOk){
+        try { if($sgSaveMutex -and $sgSaveHeld){ $sgSaveMutex.ReleaseMutex() } } catch {}
+        try { if($sgSaveMutex){ $sgSaveMutex.Dispose() } } catch {}
+        $sgSaveMutex=$null; $sgSaveHeld=$false
+        throw 'Settings were not saved: the settings file could not be read for the merge (another instance may be writing it). Try again in a moment.'
     }
     $persist = [ordered]@{}
     foreach ($key in $script:Settings.Keys) { if ($key -ne 'PromptHistory') { $persist[$key] = $script:Settings[$key] } }
@@ -869,7 +886,11 @@ function Reset-SgSettings([System.Windows.Forms.Form]$Owner) {
         # settings-save mutex and write atomically (temp + rename), so a
         # crash mid-write can never truncate the file (history included).
         $sgResetMutex=$null; $sgResetHeld=$false
-        try { $sgResetMutex=New-Object System.Threading.Mutex($false,'Global\SootglassStudio-SettingsSave'); $sgResetHeld=$sgResetMutex.WaitOne(15000) } catch { $sgResetMutex=$null; $sgResetHeld=$false }
+        try { $sgResetMutex=New-Object System.Threading.Mutex($false,'Global\SootglassStudio-SettingsSave'); $sgResetHeld=$sgResetMutex.WaitOne(15000) }
+        catch [System.Threading.AbandonedMutexException] { $sgResetHeld=$true }
+        catch { $sgResetMutex=$null; $sgResetHeld=$false }
+        # v0.3.73 audit LOW: never reset the file without the mutex.
+        if($sgResetMutex -and -not $sgResetHeld){ try { $sgResetMutex.Dispose() } catch {}; $sgResetMutex=$null; throw 'Another Sootglass instance kept the settings file busy for 15 seconds.' }
         $tmpReset=Join-Path $script:ConfigDir ('settings.json.reset-'+[guid]::NewGuid().ToString('N'))
         try { Set-Content -LiteralPath $tmpReset -Value $json -Encoding UTF8 -ErrorAction Stop; Move-Item -LiteralPath $tmpReset -Destination $script:ConfigFile -Force -ErrorAction Stop } catch { try { Remove-Item -LiteralPath $tmpReset -Force -ErrorAction SilentlyContinue } catch {}; throw }
         finally { if($sgResetMutex){ try { if($sgResetHeld){ $sgResetMutex.ReleaseMutex() } } catch {}; try { $sgResetMutex.Dispose() } catch {} } }
@@ -5481,9 +5502,7 @@ function Test-SgOfferStartupDownload([System.Windows.Forms.Form]$Owner) {
         # lookup (4 network calls to huggingface.co, ~0.9 s) is not needed at
         # all - that was the last slow thing left in Sootglass's startup.
         $knownLocal=@(
-            @{ Name='moss_image_sft_int8_convrot.safetensors'; Setting='DiffusionModelPath' },
             @{ Name='flux2-vae.safetensors'; Setting='VaePath' },
-            @{ Name='Qwen3.5-9B-Q4_K_M.gguf'; Setting='LlmPath' },
             @{ Name='tokenizer_qwen3.5.json'; Setting='TokenizerPath' }
         )
         $allLocal=$true
@@ -5498,6 +5517,14 @@ function Test-SgOfferStartupDownload([System.Windows.Forms.Form]$Owner) {
                 if(Test-Path -LiteralPath (Join-Path $mdir $k.Name) -PathType Leaf){ $found=$true }
             }
             if(-not $found){ $allLocal=$false; break }
+        }
+        # v0.3.73 audit M8: the diffusion model and the LLM come as a
+        # precision PAIR - the old check only knew the int8/Q4 names and
+        # called a valid Q8/BF16 install incomplete.
+        if($allLocal){
+            $pairReady=$false
+            try { $pairReady=[bool](@(Get-SgPrecisionInfo | Where-Object { $_.Ready }) | Select-Object -First 1) } catch {}
+            if(-not $pairReady){ $allLocal=$false }
         }
         if($engineOk -and $allLocal){ return }
         $missing=@()
@@ -6163,13 +6190,16 @@ function Get-SgRemoteSha256([string]$Url,[int]$TimeoutSec){
             $cur=$next
         } catch {
             # a hop that answers with an error may still carry the hash
+            $errResp=$null
             try {
                 $ex=$_.Exception
                 if($ex -and $ex.Response){
-                    $et=[string]$ex.Response.Headers['X-Linked-ETag']
+                    $errResp=$ex.Response
+                    $et=[string]$errResp.Headers['X-Linked-ETag']
                     if($et -match '^"?([0-9a-fA-F]{64})"?$'){ return $Matches[1].ToLowerInvariant() }
                 }
             } catch {}
+            finally { if($errResp){ try { $errResp.Close() } catch {}; try { $errResp.Dispose() } catch {} } }
             break
         }
     }
@@ -6612,8 +6642,8 @@ function Save-SgWebFile([string]$Url,[string]$OutFile,[int]$TimeoutSec,[scriptbl
         # whole --max-time window).
         $psi=New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName=$curlExe; $psi.UseShellExecute=$false; $psi.CreateNoWindow=$true
-        $quotedOut='"'+$OutFile.Replace('"','\"')+'"'
-        $quotedUrl='"'+$Url.Replace('"','\"')+'"'
+        $quotedOut=Quote-ProcessArgument $OutFile
+        $quotedUrl=Quote-ProcessArgument $Url
         # v0.3.54 audit C-8/9: curl resumes from an existing temp with -C -.
         $curlResume=''
         try { if(Test-Path -LiteralPath $OutFile -PathType Leaf){ $curlResume=' -C -' } } catch {}
@@ -6720,8 +6750,11 @@ function Get-SgEngineChangeSummary([string]$FromCommit,[string]$ToCommit,[string
         }
         $text=$sb.ToString()
     } catch {
-        $text=''
+        # v0.3.73 audit LOW: a failed lookup must not be cached for the whole
+        # session - the next click should try again after the network returns.
+        return ''
     }
+    if([string]::IsNullOrWhiteSpace($text)){ return '' }
     $script:SgEngineChangeCache[$key]=$text
     return $text
 }
@@ -6748,7 +6781,9 @@ function Install-SgEngineVariantPackage {
     $stageDir=Join-Path $tempRoot 'stage'
     $oldTarget=''
     $backupZip=''
+    $backupTmp=''
     $targetMoved=$false
+    $createdTarget=$false
     # v0.3.70 audit M7: the copy-update Cancel button sets this flag - every
     # stage below honours it (download callback plus explicit stage checks).
     $sgCancelCheck={ if($script:SgEngineUpdateCancel){ throw 'Engine update cancelled by user.' } }
@@ -6783,7 +6818,11 @@ function Install-SgEngineVariantPackage {
         New-Item -ItemType Directory -Path $parent -Force | Out-Null
         if(Test-Path -LiteralPath $TargetDir -PathType Container){
             $backupZip=Join-Path $parent ('engine-backup-'+$VariantKey+'-'+$stamp+'.zip')
-            $archive=[System.IO.Compression.ZipFile]::Open($backupZip,[System.IO.Compression.ZipArchiveMode]::Create)
+            # v0.3.73 audit M11: write to a temp name and swap into place only
+            # when complete, so a failed backup cannot leave a partial zip in
+            # the restore list.
+            $backupTmp=$backupZip+'.tmp'
+            $archive=[System.IO.Compression.ZipFile]::Open($backupTmp,[System.IO.Compression.ZipArchiveMode]::Create)
             try {
                 foreach($oldFile in @(Get-ChildItem -LiteralPath $TargetDir -File -ErrorAction SilentlyContinue)){
                     & $sgCancelCheck
@@ -6792,10 +6831,15 @@ function Install-SgEngineVariantPackage {
                     try { $fs=[System.IO.File]::OpenRead($oldFile.FullName); try { $fs.CopyTo($es) } finally { $fs.Dispose() } } finally { $es.Dispose() }
                 }
             } finally { $archive.Dispose() }
+            Move-Item -LiteralPath $backupTmp -Destination $backupZip -Force
             $oldTarget=Join-Path $parent ($VariantKey+'.old-'+$stamp)
             Move-Item -LiteralPath $TargetDir -Destination $oldTarget -Force
             $targetMoved=$true
         }
+        # v0.3.73 audit M3: remember a target created by THIS run so a failure
+        # before the first successful install cannot leave a partial engine
+        # folder behind while reporting that nothing changed.
+        $createdTarget = -not $targetMoved
         New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
         foreach($src in @(Get-ChildItem -LiteralPath $sourceDir -File)){
             & $sgCancelCheck
@@ -6816,7 +6860,9 @@ function Install-SgEngineVariantPackage {
             # happened - a failure before it (download, digest, backup) must
             # leave the working copy untouched, never delete it unrestored.
             if($targetMoved -and (Test-Path -LiteralPath $TargetDir -PathType Container)){ Remove-Item -LiteralPath $TargetDir -Recurse -Force -ErrorAction SilentlyContinue }
+            elseif($createdTarget -and (Test-Path -LiteralPath $TargetDir -PathType Container)){ Remove-Item -LiteralPath $TargetDir -Recurse -Force -ErrorAction SilentlyContinue }
             if($oldTarget -and (Test-Path -LiteralPath $oldTarget -PathType Container)){ Move-Item -LiteralPath $oldTarget -Destination $TargetDir -Force }
+            if($backupTmp -and (Test-Path -LiteralPath $backupTmp)){ Remove-Item -LiteralPath $backupTmp -Force -ErrorAction SilentlyContinue }
         } catch { $err=$err+' The automatic restore also failed: '+$_.Exception.Message }
         if($Log){ [void]$Log.Add(('ERROR updating the '+$VariantKey+' engine copy: '+$err)) }
         throw $err
@@ -6964,9 +7010,20 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
     [void]$log.Add(('Latest release: '+$latestTag))
     $script:SgDlgUpToDate=($script:SgDlgInstalledCommit -ne '' -and $latestTag -match [regex]::Escape($script:SgDlgInstalledCommit))
     if($script:SgDlgUpToDate){ [void]$log.Add('The installed engine matches the latest release (up to date) - the dialog also offers changelogs and backup restore') }
+    # v0.3.73 audit M15: the precision must be known BEFORE the first model
+    # check - a Q8/BF16 user used to see the quantized status and could be
+    # offered the wrong downloads until the combo was changed by hand.
+    $script:SgDlgVariant='quantized'
+    if(@('quantized','q8','bf16') -contains $Preselect){ $script:SgDlgVariant=$Preselect }
+    else {
+        try {
+            $llmName=[System.IO.Path]::GetFileName([string]$script:Settings['LlmPath'])
+            if($llmName -like '*BF16*'){ $script:SgDlgVariant='bf16' } elseif($llmName -like '*Q8_0*'){ $script:SgDlgVariant='q8' }
+        } catch {}
+    }
     # Check the model sources at the same time (metadata only - no multi-GB
     # downloads): remote LFS size vs local file size per known source.
-    $modelInfos=@(Get-SgModelUpdateInfo)
+    $modelInfos=@(Get-SgModelUpdateInfo $script:SgDlgVariant)
     $script:SgDlgModels=@($modelInfos | Where-Object { $_.Status -eq 'update available' -or $_.Status -eq 'not installed' })
     $modelFailed=@($modelInfos | Where-Object { $_.Status -eq 'check failed' -or $_.Status -eq 'no matching file at the source' })
     [void]$log.Add(('Model check: '+$modelInfos.Count+' known sources, '+$script:SgDlgModels.Count+' need attention'))
@@ -6981,6 +7038,9 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
 
     # Dialog: release list + changelog reader + variant selection + installer.
     $g=New-Object System.Windows.Forms.Form
+    # v0.3.73 audit M13: the long build below can throw - always dispose the
+    # form, the tooltip and the probe timer instead of leaking them.
+    try {
     try { Add-SgTipDispose $tip $g } catch {}
     $g.Text='Update engine (sd-cli core files)'
     # v0.3.13: widened 730 -> 800 - at 150% DPI the extra-variant checkbox row
@@ -7404,14 +7464,8 @@ function Show-SgEngineUpdateDialog([System.Windows.Forms.Form]$Owner=$null,[stri
     # encoder LLM are quantized. Changing it repopulates the MODELS list
     # above; the existing download/install machinery fetches exactly the
     # files that differ from the local ones and repoints the settings.
-    $script:SgDlgVariant='quantized'
-    if(@('quantized','q8','bf16') -contains $Preselect){ $script:SgDlgVariant=$Preselect }
-    else {
-        try {
-            $llmName=[System.IO.Path]::GetFileName([string]$script:Settings['LlmPath'])
-            if($llmName -like '*BF16*'){ $script:SgDlgVariant='bf16' } elseif($llmName -like '*Q8_0*'){ $script:SgDlgVariant='q8' }
-        } catch {}
-    }
+    # v0.3.73 audit M15: $script:SgDlgVariant was already selected before the
+    # first model check - the combo below just shows it.
     $precLabel=New-Object System.Windows.Forms.Label; $precLabel.Text='MODEL PRECISION:'; $precLabel.Location=New-Object System.Drawing.Point(12,564); $precLabel.Size=New-Object System.Drawing.Size(110,20); $precLabel.ForeColor=$cMuted; $g.Controls.Add($precLabel)
     $precCombo=New-Object System.Windows.Forms.ComboBox;; $precCombo.DropDownStyle='DropDownList'; $precCombo.Location=New-Object System.Drawing.Point(126,560); $precCombo.Size=New-Object System.Drawing.Size(240,26); $precCombo.BackColor=$script:SgCField; $precCombo.ForeColor=$cText; $g.Controls.Add($precCombo); Set-SgComboTheme $precCombo $g
     [void]$precCombo.Items.Add('Quantized  (default, ~11 GB)')
@@ -7535,6 +7589,9 @@ $status.Text='Pick a release above to read its changelog. The engine is backed u
         if($asset.Count -eq 0){ [System.Windows.Forms.MessageBox]::Show($g,('The selected release does not include a '+$key.ToUpperInvariant()+' package. Choose another release.'),'Update installed copy')|Out-Null; return }
         $answer=[System.Windows.Forms.MessageBox]::Show($g,('Update the installed '+$key.ToUpperInvariant()+' engine copy to '+$rel.tag_name+'?`r`n`r`nThe active backend and its engine are not changed. Models, outputs and settings are not touched. A compressed backup of the old copy is kept.' -replace '`r`n',[Environment]::NewLine),'Update installed copy',[System.Windows.Forms.MessageBoxButtons]::YesNo,[System.Windows.Forms.MessageBoxIcon]::Question)
         if($answer -ne [System.Windows.Forms.DialogResult]::Yes){ return }
+        # v0.3.73 audit M2: a cancelled copy update must not poison every
+        # later copy update - clear the flag at entry as well as on exit.
+        $script:SgEngineUpdateCancel=$false
         $script:SgEngineUpdateBusy=$true
         $copyUpdateBtn.Enabled=$false; $copyVariant.Enabled=$false; $releaseList.Enabled=$false; $installBtn.Enabled=$false; $restoreBtn.Enabled=$false; $repairBtn.Enabled=$false
         # v0.3.70 audit M7b: the main install disables the extra-variant
@@ -7557,6 +7614,7 @@ $status.Text='Pick a release above to read its changelog. The engine is backed u
             $status.Text=('The '+$key.ToUpperInvariant()+' engine copy update failed: '+$_.Exception.Message)
             [System.Windows.Forms.MessageBox]::Show($g,('The engine copy was not changed.`r`n`r`n'+$_.Exception.Message),'Installed copy update failed',[System.Windows.Forms.MessageBoxButtons]::OK,[System.Windows.Forms.MessageBoxIcon]::Warning)|Out-Null
         } finally {
+            $script:SgEngineUpdateCancel=$false
             $script:SgEngineUpdateBusy=$false
             $copyUpdateBtn.Enabled=$true; $copyVariant.Enabled=$true; $releaseList.Enabled=$true; $installBtn.Enabled=$true; $restoreBtn.Enabled=$true; $repairBtn.Enabled=$true
             foreach($kX in @($script:SgDlgExtras.Keys)){ $cbX=$script:SgDlgExtras[$kX]; if($cbX){ $cbX.Enabled=$true } }
@@ -7852,7 +7910,7 @@ $status.Text='Pick a release above to read its changelog. The engine is backed u
         # (it used to be assigned only further down, so the read saw $null).
         $sgBinRoot=''
         if(-not [string]::IsNullOrWhiteSpace($engineBin)){
-            try { $sgBinRoot=([System.IO.Path]::GetPathRoot($engineBin)).TrimEnd('').ToUpperInvariant() } catch { $sgBinRoot='' }
+            try { $sgBinRoot=([System.IO.Path]::GetPathRoot($engineBin)).TrimEnd('\').ToUpperInvariant() } catch { $sgBinRoot='' }
         }
         $modelsByDrive=@{}
         foreach($mi in $modelPlan){
@@ -8754,11 +8812,13 @@ $status.Text='Pick a release above to read its changelog. The engine is backed u
     if($probe.Done){ & $applyInstalledVersion } else { $probeTimer.Start() }
     Enable-SgKeyToggle $g 0x55  # v0.3.57: Ctrl+U closes too
     [void]$g.ShowDialog($Owner)
-    try { $probeTimer.Stop() } catch {}
-    try { $probeTimer.Dispose() } catch {}
-    try { if($probe.Proc -and -not $probe.Proc.HasExited){ try { $probe.Proc.Kill() } catch {} } } catch {}
-    try { $probe.Proc.Dispose() } catch {}
-    $g.Dispose()
+    } finally {
+        try { $probeTimer.Stop() } catch {}
+        try { $probeTimer.Dispose() } catch {}
+        try { if($probe.Proc -and -not $probe.Proc.HasExited){ try { $probe.Proc.Kill() } catch {} } } catch {}
+        try { $probe.Proc.Dispose() } catch {}
+        try { $g.Dispose() } catch {}
+    }
 }
 function Start-SgCaptureReaders($Process,$Capture) {
     $readerScript = {
@@ -12047,8 +12107,8 @@ function Start-SgModelDownload {
     # polled from the shared state table. The file is written to a .part file
     # and only moved into place after the size (and the SHA-256, when the
     # catalogue knows one) checked out.
-    param([string]$Url,[string]$OutFile,[string]$ExpectSha,[int64]$ExpectSize)
-    $job=[pscustomobject]@{ Url=$Url; OutFile=$OutFile; ExpectSha=$ExpectSha; ExpectSize=$ExpectSize }
+    param([string]$Url,[string]$OutFile,[string]$ExpectSha,[int64]$ExpectSize,[switch]$AllowUnverified)
+    $job=[pscustomobject]@{ Url=$Url; OutFile=$OutFile; ExpectSha=$ExpectSha; ExpectSize=$ExpectSize; AllowUnverified=[bool]$AllowUnverified }
     $state=[hashtable]@{ Bytes=[int64]0; Total=[int64]$ExpectSize; Done=$false; Ok=$false; Error='' }
     if(-not $script:SgModelJobStates){ $script:SgModelJobStates=@{} }
     $script:SgModelJobStates[$OutFile]=$state
@@ -12078,8 +12138,25 @@ try {
         $h=(Get-FileHash -LiteralPath $part -Algorithm SHA256).Hash.ToLowerInvariant()
         if($h -ne ([string]$Job.ExpectSha).ToLowerInvariant()){ throw 'SHA-256 mismatch - the file was not accepted' }
     }
-    if(Test-Path -LiteralPath $Job.OutFile){ Remove-Item -LiteralPath $Job.OutFile -Force }
-    Move-Item -LiteralPath $part -Destination $Job.OutFile -Force
+    # v0.3.73 audit M10: fail closed unless the caller explicitly allows an
+    # unverified transfer (the VC++ installer verifies Authenticode instead).
+    if(-not $Job.AllowUnverified -and -not [string]$Job.ExpectSha -and [int64]$Job.ExpectSize -le 0){
+        throw 'download refused: neither a SHA-256 nor a size was supplied to verify this file'
+    }
+    # v0.3.73 audit M4: keep the previous good file until the verified
+    # replacement is in place, then restore it if the final move fails.
+    $oldFile=$null
+    if(Test-Path -LiteralPath $Job.OutFile){
+        $oldFile=[string]$Job.OutFile+'.sgold'
+        try { Remove-Item -LiteralPath $oldFile -Force -ErrorAction SilentlyContinue } catch {}
+        Move-Item -LiteralPath $Job.OutFile -Destination $oldFile -Force
+    }
+    try { Move-Item -LiteralPath $part -Destination $Job.OutFile -Force -ErrorAction Stop }
+    catch {
+        if($oldFile -and (Test-Path -LiteralPath $oldFile)){ Move-Item -LiteralPath $oldFile -Destination $Job.OutFile -Force }
+        throw
+    }
+    if($oldFile -and (Test-Path -LiteralPath $oldFile)){ Remove-Item -LiteralPath $oldFile -Force -ErrorAction SilentlyContinue }
     $State['Ok']=$true
 } catch {
     $State['Error']=$_.Exception.Message
@@ -12848,6 +12925,9 @@ function Get-SgLibraryFilesCached {
             # the server did not answer in time - the window stays usable
             $files=@()
             try { $runner.Stop() } catch {}
+            # v0.3.73 audit LOW: collect the stopped job so its runspace is
+            # released instead of being leaked until Dispose.
+            try { $null=$runner.EndInvoke($job) } catch {}
         }
     } catch {
         $files=@()
@@ -13167,9 +13247,11 @@ function Show-SgLibraryInstalledDialog([System.Windows.Forms.Form]$Owner=$null) 
         $cleared=@(Clear-SgLibraryPathsOf @($s.Files))
         $sets=@(Read-SgLibraryLedger)
         $rest=@($sets | Where-Object { [string]$_.Id -ne [string]$s.Id })
-        [void](Save-SgLibraryLedger $rest)
+        $ledgerOk=$false
+        try { $ledgerOk=[bool](Save-SgLibraryLedger $rest) } catch {}
         Fill-SgInstalledList
         $msg2=('deleted '+@($res.Removed).Count+' file(s)')
+        if(-not $ledgerOk){ $msg2+="`r`n"+'WARNING: the download ledger could not be saved - restart Sootglass before deleting these files again' }
         if(@($res.Kept).Count){ $msg2+=' - '+@($res.Kept).Count+' could not be removed' }
         if($cleared.Count){ $msg2+="`r`n"+'the app used one of these files - that setting is now empty, pick another model' }
         $status.Text=$msg2
@@ -13497,6 +13579,10 @@ function Show-SgModelLibraryDialog([System.Windows.Forms.Form]$Owner=$null) {
     }
     function Invoke-SgLibraryDownload {
         param([object[]]$Targets)
+        # v0.3.73 audit M6: the download loop pumps messages, so a second
+        # Download click could re-enter it and race on the cancel flag,
+        # job states and ledger. One download at a time.
+        if($script:SgLibraryDownloadBusy){ $status.Text='a download is already running'; return }
         if(-not $Targets -or -not $Targets.Count){ $status.Text='nothing to download'; return }
         foreach($t in $Targets){
             if(-not ([string]$t.File.Url).StartsWith('https://huggingface.co/')){ $status.Text='refused: only huggingface.co links are downloaded'; return }
@@ -13525,7 +13611,11 @@ function Show-SgModelLibraryDialog([System.Windows.Forms.Form]$Owner=$null) {
         }
         $done=@()
         $script:SgLibraryDownloadCancel=$false
+        $script:SgLibraryDownloadBusy=$true
+        $useBtnWasEnabled=$useBtn.Enabled
+        $setBtn.Enabled=$false; $dlBtn.Enabled=$false; $instBtn.Enabled=$false; $useBtn.Enabled=$false
         $cancelBtn.Enabled=$true; $cancelBtn.Visible=$true; $closeBtn.Visible=$false
+        try {
         foreach($t in $Targets){
             if($script:SgLibraryDownloadCancel){ $status.Text='download cancelled'; break }
             $status.Text=('downloading '+[System.IO.Path]::GetFileName([string]$t.File.File)+' ...')
@@ -13606,6 +13696,11 @@ function Show-SgModelLibraryDialog([System.Windows.Forms.Form]$Owner=$null) {
             $script:SgLibraryInstalledNames=@((Get-SgLibraryInstalledSets | ForEach-Object { [string]$_.Model }))
             if($sgLedgerEntry){ $status.Text=('saved '+@($done).Count+' file(s). Press ''Use for Sootglass'' to point the app at them.'+$(if($sgUnverified -gt 0){' Note: '+$sgUnverified+' file(s) have no checksum proof - neither the catalogue nor the server gave a hash.'})) }
             else { $status.Text=('downloaded '+@($done).Count+' file(s), but they could NOT be remembered (the library ledger could not be saved - see logs\error-*.txt).') }
+        }
+        } finally {
+            $script:SgLibraryDownloadBusy=$false
+            $setBtn.Enabled=$true; $dlBtn.Enabled=$true; $instBtn.Enabled=$true
+            if(-not $done.Count){ $useBtn.Enabled=$useBtnWasEnabled }
         }
     }
     $modelList.Add_SelectedIndexChanged({
@@ -13831,6 +13926,10 @@ $State['Done']=$true
                 $scanStatus.Text='reading the models ...'
             } catch {
                 $scanTimer.Stop()
+                # v0.3.73 audit LOW: a failed init left the half-built runner
+                # in the script variable - the next dialog reused it broken.
+                try { if($script:SgLibraryScanRunner){ $script:SgLibraryScanRunner.Dispose() } } catch {}
+                $script:SgLibraryScanRunner=$null; $script:SgLibraryScanJob=$null
                 $scanStatus.Text='could not read the model details'
             }
             return
@@ -13936,7 +14035,16 @@ function Show-SgModelFilesDialog {
  try { $changedPair=((Get-AbsoluteAppPath $newDiff) -ne (Get-AbsoluteAppPath ([string]$script:Settings['DiffusionModelPath']))) -or ((Get-AbsoluteAppPath $newLlm) -ne (Get-AbsoluteAppPath ([string]$script:Settings['LlmPath']))) } catch {}
  if($newDiff){ $script:Settings['DiffusionModelPath']=Get-RelativeAppPath (Get-AbsoluteAppPath $newDiff) }
  if($newLlm){ $script:Settings['LlmPath']=Get-RelativeAppPath (Get-AbsoluteAppPath $newLlm) }
- if($changedPair){ $script:SgModelPairTouched=$true }
+ # v0.3.73 audit M5: VAE and tokenizer edits reached the textboxes but never
+ # $script:Settings, so closing without generating silently lost them.
+ $sgPathsTouched=$changedPair
+ foreach($pk in @('VaePath','TokenizerPath')){
+     $pv=[string]$dlgBoxes[$pk].Text
+     if(-not $pv){ continue }
+     try { if((Get-AbsoluteAppPath $pv) -ne (Get-AbsoluteAppPath ([string]$script:Settings[$pk]))){ $sgPathsTouched=$true } } catch {}
+     $script:Settings[$pk]=Get-RelativeAppPath (Get-AbsoluteAppPath $pv)
+ }
+ if($sgPathsTouched){ $script:SgModelPairTouched=$true }
             $g.Close()
         })
         $cancel.Add_Click({$g.Close()})
@@ -15669,7 +15777,7 @@ $fileList.HorizontalScrollbar=$true
                 $j = $st.Job
                 if ($j) {
                     foreach ($secret in @([string]$j.Prompt, [string]$j.NegativePrompt, [string]$j.Pass2Prompt)) {
-                        if ($secret.Length -ge 3) { $t = $t.Replace($secret, '[PROMPT REDACTED]').Replace(($secret -replace '(\\*)"','$1$1\\"'), '[PROMPT REDACTED]') }
+                        if ($secret.Length -gt 0) { $t = $t.Replace($secret, '[PROMPT REDACTED]').Replace(($secret -replace '(\\*)"','$1$1\\"'), '[PROMPT REDACTED]') }
                     }
                 }
             } catch {}
@@ -15694,14 +15802,14 @@ $fileList.HorizontalScrollbar=$true
                 $tail = $tail -replace '(-n ")[^"]*(")', '$1[NEGATIVE REDACTED]$2'
                 try {
                     $j = $st.Job
-                    if ($j) { foreach ($secret in @([string]$j.Prompt, [string]$j.NegativePrompt, [string]$j.Pass2Prompt)) { if ($secret.Length -ge 3) { $tail = $tail.Replace($secret, '[PROMPT REDACTED]').Replace(($secret -replace '(\\*)"','$1$1\\"'), '[PROMPT REDACTED]') } } }
+                    if ($j) { foreach ($secret in @([string]$j.Prompt, [string]$j.NegativePrompt, [string]$j.Pass2Prompt)) { if ($secret.Length -gt 0) { $tail = $tail.Replace($secret, '[PROMPT REDACTED]').Replace(($secret -replace '(\\*)"','$1$1\\"'), '[PROMPT REDACTED]') } } }
                 } catch {}
                 $lines.Add($tail)
             } else { $lines.Add('(log empty)') }
         } catch { $lines.Add('(could not read log)') }
         $lines.Add('')
         $lines.Add('--- End of report ---')
-        $lines.Add('Paste this report into ChatGPT, Grok, or another AI coding assistant and ask it to diagnose the error and suggest a fix for this PowerShell script. Personal folder paths are anonymised and prompts are omitted.')
+        $lines.Add('Paste this report into ChatGPT, Grok, or another AI coding assistant and ask it to diagnose the error and suggest a fix for this PowerShell script. Personal folder paths are anonymised and prompts are redacted.')
         return ($lines -join "`r`n")
     }
 
@@ -16168,6 +16276,9 @@ $fileList.HorizontalScrollbar=$true
             try { Set-Content -LiteralPath ($dst+'.sgmeta') -Value ([string]$si.Length+'|'+[string]$si.LastWriteTimeUtc.Ticks) -Encoding ASCII } catch {}
             return $dst
         } catch {
+            # v0.3.73 audit LOW: a cancelled copy leaves a partial file on the
+            # scratch disk - remove it so repeated cancels do not eat RAM disk.
+            try { if($part -and (Test-Path -LiteralPath $part)){ Remove-Item -LiteralPath $part -Force } } catch {}
             # v0.3.70 audit H3: a user cancel is not a cache failure - stay
             # silent here; Start-SgBatchEngine aborts on the flag below.
             if(-not ($script:GenState -and $script:GenState.CancelRequested)){ try { [void](Write-SgErrorLog 'Model cache copy failed - reading from the original file' ($Label+': '+$_.Exception.Message)) } catch {} }
@@ -17397,6 +17508,9 @@ $speedScale = 0.0
         $missing = New-Object System.Collections.Generic.List[string]
         $corrupt = New-Object System.Collections.Generic.List[string]
         for ($i = 1; $i -le $job.Count; $i++) {
+            # v0.3.73 audit M1: a Cancel clicked during the message pump below
+            # must stop the remaining post-processing, not just change a label.
+            if ($st.CancelRequested) { break }
             # Already upscaled + registered live while the engine was still
             # rendering the rest (CPU/GPU overlap) - just count it.
             if ($st.LiveCompletedImages -contains $i) { $ok++; continue }
@@ -17415,6 +17529,7 @@ $speedScale = 0.0
                         # for N x upscale duration with no way to cancel.
                         try { $status.Text=('Finishing image '+$i+' of '+$job.Count+' (upscaling)...'); $status.Refresh() } catch {}
                         [System.Windows.Forms.Application]::DoEvents()
+                        if ($st.CancelRequested) { try { $status.Text='Generation cancelled while finishing images'; $status.Refresh() } catch {}; break }
                         Resize-SgImageTo $file ([int]$up.W) ([int]$up.H)
                         $upscaledNote = ('upscaled from {0} x {1}' -f $up.FromW, $up.FromH)
                     } catch {
@@ -17557,7 +17672,10 @@ $speedScale = 0.0
                         # checked as a Windows program file before anything is offered.
                         try {
                             $vcFile=Join-Path $env:TEMP 'vc_redist.x64.exe'
-                            $vcState=Start-SgModelDownload -Url 'https://aka.ms/vs/17/release/vc_redist.x64.exe' -OutFile $vcFile -ExpectSha '' -ExpectSize 0
+                            # v0.3.73 audit M10: this is the one caller with no
+                            # catalogue hash/size - it is verified by the
+                            # Microsoft Authenticode check below instead.
+                            $vcState=Start-SgModelDownload -Url 'https://aka.ms/vs/17/release/vc_redist.x64.exe' -OutFile $vcFile -ExpectSha '' -ExpectSize 0 -AllowUnverified
                             while(-not $vcState['Done']){
                                 Start-Sleep -Milliseconds 300
                                 [System.Windows.Forms.Application]::DoEvents()
